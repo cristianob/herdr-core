@@ -166,6 +166,7 @@ impl Home {
         let (me, key) = (self.endpoint.id(), address.id);
         let prefer_until = tokio::time::Instant::now() + Duration::from_millis(500);
         loop {
+            // Create the waiter before reading the view so notify_waiters covers changes before its first poll.
             let changed = self.link_changed.notified();
             let wait = {
                 let view = self.view.lock().unwrap();

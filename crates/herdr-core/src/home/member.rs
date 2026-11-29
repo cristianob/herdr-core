@@ -480,6 +480,7 @@ impl Home {
     async fn expiry(&self, core: &Arc<Core>) -> ! {
         let mut checked = 0;
         loop {
+            // Create the waiter before reading the view so notify_waiters covers changes before its first poll.
             let changed = self.link_changed.notified();
             let now = clock();
             let deadline = self.view.lock().unwrap().book.next_expiry(checked);
