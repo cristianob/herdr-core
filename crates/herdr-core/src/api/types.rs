@@ -20,6 +20,22 @@ pub struct CoreInfo {
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct Empty {}
 
+#[derive(Serialize, Deserialize, JsonSchema, clap::Args)]
+pub struct HomeBlockParams {
+    /// Home member name or key.
+    pub member: String,
+    /// Allow this member again under the Home's access rules.
+    #[serde(default)]
+    #[arg(long)]
+    pub off: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct HomeBlockResult {
+    pub key: String,
+    pub blocked: bool,
+}
+
 // Request types below are both the API's params (serde, schema) and the CLI's
 // arguments (clap): one definition, one doc comment for `--help` and schema.
 // `#[arg(skip)]` fields are filled in by hc itself.

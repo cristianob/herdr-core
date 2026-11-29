@@ -49,7 +49,8 @@ More
   update [--version X|--from <file>]   latest release, at least X, or a build
   machine add|ls|login|update|rename|rm   other machines, over ssh or a command
                               (--via 'fly ssh console -a x --pty=false -C')
-  home init|serve|invite|ls|rm|stop       run a Home and manage its members
+  home init|serve|invite|ls|access|block|rm|stop
+                               run a Home and manage its members
   join                        join a Home with the invitation token on stdin
   connect                     the API over stdin/stdout (ssh box hc connect)
   schema                      the API as JSON Schema, for app builders
@@ -241,11 +242,46 @@ Commands:
   invite  Print a one-use invitation that expires in ten minutes
   ls      List enrolled devices
   rm      Remove a device and close its relay connections
+  access  See or change a member's terminal access
+  block   Block a member on this core even when the Home is offline
   stop    Stop this Home process
   help    Print this message or the help of the given subcommand(s)
 
 Options:
       --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc home access
+
+```text
+See or change a member's terminal access
+
+Usage: hc home access [OPTIONS] <MEMBER>
+
+Arguments:
+  <MEMBER>  Member name or key
+
+Options:
+      --inbound <INBOUND>    Who can open terminals here: everyone, nobody, or comma-separated members
+      --json                 JSON output even in a terminal
+      --outbound <OUTBOUND>  Whether this member can open terminals on other machines [possible values: on, off]
+  -h, --help                 Print help
+```
+
+## hc home block
+
+```text
+Block a member on this core even when the Home is offline
+
+Usage: hc home block [OPTIONS] <MEMBER>
+
+Arguments:
+  <MEMBER>  Home member name or key
+
+Options:
+      --json  JSON output even in a terminal
+      --off   Allow this member again under the Home's access rules
   -h, --help  Print help
 ```
 
@@ -257,11 +293,12 @@ Create and start a Home on this machine
 Usage: hc home init [OPTIONS]
 
 Options:
-      --ip <IP>              IPv4 address clients will use
+      --ip <IP>              IPv4 or IPv6 address clients will use
       --json                 JSON output even in a terminal
       --host <HOST>          DNS name clients will use
       --port <PORT>          HTTPS and relay port [default: 443]
       --qad-port <QAD_PORT>  Optional UDP port for QUIC address discovery
+      --relay-off            Use a Tailscale network without running a relay
   -h, --help                 Print help
 ```
 
@@ -273,8 +310,11 @@ Print a one-use invitation that expires in ten minutes
 Usage: hc home invite [OPTIONS]
 
 Options:
-      --json  JSON output even in a terminal
-  -h, --help  Print help
+      --json               JSON output even in a terminal
+      --temp               Enroll a sandbox that cannot open terminals on other machines
+      --ttl <TTL>          Sandbox lifetime from joining, e.g. 30m or 4h
+      --inbound <INBOUND>  Who can open terminals here: everyone, nobody, or comma-separated members
+  -h, --help               Print help
 ```
 
 ## hc home ls

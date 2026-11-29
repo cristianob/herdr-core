@@ -23,7 +23,7 @@ use persistence::RegistryWriter;
 
 pub struct Core {
     pub info: CoreInfo,
-    pub(crate) home: std::sync::OnceLock<Arc<crate::home::Home>>,
+    pub(crate) home: Mutex<Option<Arc<crate::home::Home>>>,
     pub login_session: Option<platform::LoginSession>,
     pub started: Instant,
     pub stop: Notify,

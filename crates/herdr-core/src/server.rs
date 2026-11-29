@@ -281,6 +281,7 @@ pub(crate) async fn serve_home_peer(
         || params["framed"] != true
         || core_id != identity.map(|info| info.id.as_str())
         || (identity.is_none() && !params["core"].is_null())
+        || identity.is_some_and(|identity| !crate::home::identity_available(&core, identity))
     {
         return Err(io::Error::other("invalid Home hello"));
     }
@@ -288,7 +289,10 @@ pub(crate) async fn serve_home_peer(
     if let Some(reply) = &handled.reply {
         tx.write_all(format!("{reply}\n").as_bytes()).await?;
     }
-    if !handled.framed || !peer.trusted() {
+    if !handled.framed
+        || !peer.trusted()
+        || identity.is_some_and(|identity| !crate::home::identity_available(&core, identity))
+    {
         return Ok(());
     }
     if let Some(identity) = identity {
@@ -305,12 +309,16 @@ async fn framed_connection(
     write: impl tokio::io::AsyncWrite + Send + Unpin + 'static,
 ) -> io::Result<()> {
     let conn = Arc::new(if home.is_some() { Conn::for_home() } else { Conn::default() });
+    let register = || crate::remote::peer_joined(&core, &conn, &hello);
+    if !home.map_or_else(register, |peer| peer.while_trusted(register).unwrap_or(false)) {
+        return Ok(());
+    }
     let mut writer = tokio::spawn(write_frames(core.clone(), conn.clone(), write));
-    crate::remote::peer_joined(&core, &conn, &hello);
     // It ends when it closes, can't be written to, or stopped reading so long
     // that its replies passed `MAX_CONTROL`.
     let result = tokio::select! {
         result = read_frames(&core, &conn, &mut read, home) => result,
+        () = crate::home::peer_closed(home) => Ok(()),
         _ = &mut writer => Ok(()),
         () = conn.end.notified() => Ok(()),
         () = conn.overflowed.notified() => {
@@ -486,10 +494,10 @@ async fn read_frames(
                     call.await;
                     continue;
                 }
-                let home = home.map(|peer| peer.conn.clone());
+                let home = home.map(crate::home::Peer::closed);
                 inflight.spawn(request, |_| async move {
                     if let Some(home) = home {
-                        tokio::select! { biased; _ = home.closed() => {}, () = call => {} }
+                        tokio::select! { biased; () = home => {}, () = call => {} }
                     } else {
                         call.await;
                     }

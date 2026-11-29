@@ -399,6 +399,21 @@
         ],
         "type": "object"
       },
+      "HomeBlockResult": {
+        "properties": {
+          "blocked": {
+            "type": "boolean"
+          },
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "blocked"
+        ],
+        "type": "object"
+      },
       "IdleOrWorking": {
         "enum": [
           "idle",
@@ -1714,6 +1729,68 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/StopResult"
+        }
+      }
+    },
+    {
+      "description": "Block or unblock a Home member on this core.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "home.block",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Home member name or key.",
+          "name": "member",
+          "required": true,
+          "schema": {
+            "description": "Home member name or key.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Allow this member again under the Home's access rules.",
+          "name": "off",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Allow this member again under the Home's access rules.",
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HomeBlockResult"
         }
       }
     },

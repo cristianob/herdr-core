@@ -311,8 +311,9 @@ async fn supervise(core: Arc<Core>, id: String) {
         };
         let hello = json!({"framed": true, "core": core.info, "calls_you": m.name, "features": crate::api::FEATURES});
         let dialed = if !m.via && crate::home::is_target(&m.target) {
-            match core.home.get() {
-                Some(home) => home.dial(&m, hello).await,
+            let home = core.home.lock().unwrap().clone();
+            match home {
+                Some(home) => home.dial(&core, &m, hello).await,
                 None => Err(RpcError::new("unavailable", "Home is unavailable", "see core.log")),
             }
         } else {
@@ -362,7 +363,7 @@ async fn supervise(core: Arc<Core>, id: String) {
     }
 }
 
-async fn refresh_status(core: &Arc<Core>, m: &Machine, line: &Arc<Line>) {
+async fn refresh_status(core: &Arc<Core>, m: &Machine, line: &Arc<Line>, interval: Duration) {
     loop {
         if let Ok(status) = line.call(&m.name, "server.status", json!({}), Duration::from_secs(2)).await {
             let mut st = core.lock();
@@ -370,7 +371,7 @@ async fn refresh_status(core: &Arc<Core>, m: &Machine, line: &Arc<Line>) {
             saved.keeps_running_after_logout = status["keeps_running_after_logout"].as_bool();
             saved.logout_linger_user = status["logout_linger_user"].as_str().map(String::from);
         }
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::time::sleep(interval).await;
     }
 }
 
@@ -387,7 +388,8 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     }
     core.changed.notify_waiters();
     tokio::spawn(reattach(core.clone(), m.clone(), line.clone()));
-    let refresh = refresh_status(core, m, &line);
+    let home = d.home.is_some();
+    let refresh = refresh_status(core, m, &line, Duration::from_secs(if home { 300 } else { 3 }));
     tokio::pin!(refresh);
     // Everything that happens there, to keep its mirror here and tell subscribers.
     let id = line.next.fetch_add(1, Ordering::Relaxed);
@@ -413,6 +415,8 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     let heard = wire::Heard::default();
     let mut stdout = heard.watch(&mut d.stdout);
     let mut inflight = crate::server::Inflight::default();
+    let closed = crate::home::peer_closed(d.home.as_ref());
+    tokio::pin!(closed);
     loop {
         let (channel, kind, payload) = tokio::select! {
             () = &mut refresh => break,
@@ -421,7 +425,8 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
                 _ => break,
             },
             () = line.retired.notified() => break,
-            () = heard.silent_for(silence) => {
+            () = &mut closed => break,
+            () = heard.silent_for(silence), if !home => {
                 let _ = writeln!(io::stderr(), "core: {} sent nothing for {} s: line given up", m.name, silence.as_secs());
                 break;
             }
@@ -448,11 +453,12 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
                         inflight.cancel(Some(&id));
                     }
                     Some(_) => {
-                        let work = from_machine(core.clone(), m.clone(), line.clone(), message.clone());
-                        let home = d.home.as_ref().map(|peer| peer.conn.clone());
-                        inflight.spawn(message, |_| async move {
+                        let home = d.home.as_ref().map(crate::home::Peer::closed);
+                        let (core, m, line) = (core.clone(), m.clone(), line.clone());
+                        inflight.spawn(message, |message| async move {
+                            let work = from_machine(core, m, line, message);
                             if let Some(home) = home {
-                                tokio::select! { biased; _ = home.closed() => {}, () = work => {} }
+                                tokio::select! { biased; () = home => {}, () = work => {} }
                             } else {
                                 work.await;
                             }
@@ -525,8 +531,8 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     if let Some(mut child) = d.child {
         let _ = child.start_kill();
     }
-    if let Some(peer) = d.home {
-        peer.conn.close(0u32.into(), b"Home line closed");
+    if let Some(peer) = &d.home {
+        peer.finish();
     }
 }
 
@@ -715,6 +721,9 @@ pub struct Peer {
     /// What it must hear and couldn't yet (notes for its terminals), oldest first.
     #[serde(default)]
     pub outbox: Vec<Value>,
+    /// Only Home membership can keep this reverse route around.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    home: bool,
 }
 
 fn save_peers(core: &Core, st: &State) {
@@ -724,10 +733,39 @@ fn save_peers(core: &Core, st: &State) {
     }
 }
 
+pub(crate) fn forget_home_peers(core: &Core, st: &mut State, permitted: &std::collections::BTreeSet<&str>) {
+    let removed: Vec<_> = st
+        .peers
+        .iter()
+        .filter(|(id, peer)| peer.home && !permitted.contains(id.as_str()))
+        .map(|(id, _)| id.clone())
+        .collect();
+    if removed.is_empty() {
+        return;
+    }
+    for id in removed {
+        st.peers.remove(&id);
+        if let Some((_, line)) = st.peer_lines.remove(&id) {
+            line.close();
+        }
+    }
+    save_peers(core, st);
+}
+
 /// A core dialed in on `conn`: calls to it go out on the same connection,
 /// and whatever waited in its outbox goes now.
-pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) {
-    let (Some(id), Some(name)) = (hello["core"]["id"].as_str(), hello["core"]["name"].as_str()) else { return };
+pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) -> bool {
+    let (Some(id), Some(name)) = (hello["core"]["id"].as_str(), hello["core"]["name"].as_str()) else { return true };
+    let mut st = core.lock();
+    if conn.home
+        && (id == core.info.id
+            || st
+                .machines
+                .iter()
+                .any(|machine| machine.id == id && (machine.via || !crate::home::is_target(&machine.target))))
+    {
+        return false;
+    }
     let (frames, mut out) = mpsc::unbounded_channel::<Vec<u8>>();
     let line = Line::new(frames, hello);
     let c = conn.clone();
@@ -736,13 +774,13 @@ pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) {
             c.with(|o| o.control(frame));
         }
     });
-    let mut st = core.lock();
     // Its name must mean it alone here; else it goes by its id.
     let name = crate::addr::clean_name(name);
     let taken = name == core.info.name
         || st.machines.iter().any(|m| m.name == name)
         || st.peers.iter().any(|(other, p)| other != id && p.name == name);
     let peer = st.peers.entry(id.into()).or_default();
+    peer.home = conn.home;
     peer.name = if taken { id.into() } else { name };
     peer.calls_me = hello["calls_you"].as_str().unwrap_or(&core.info.name).into();
     for message in std::mem::take(&mut peer.outbox) {
@@ -752,6 +790,7 @@ pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) {
         old.close();
     }
     save_peers(core, &st);
+    true
 }
 
 /// A call from a peer: its callers (`<its id>/t3`) as this core calls them.

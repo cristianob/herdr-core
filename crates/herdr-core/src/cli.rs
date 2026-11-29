@@ -345,6 +345,13 @@ fn bare(paths: &Paths, json: bool) -> Result<Option<Out>, RpcError> {
 /// `json`: print JSON (asked, or piped). `asked`: `--json` itself, not a
 /// program's argument that happens to read `--json`.
 fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcError> {
+    if let Some(Cmd::Home { action }) = cmd {
+        let value = crate::home::run(action).map_err(|e| RpcError::new("home", e.to_string(), ""))?;
+        return Ok((!value.is_null()).then(|| {
+            let human = value["token"].as_str().map_or_else(|| value.to_string(), String::from);
+            Out { json: value, human }
+        }));
+    }
     let paths = Paths::from_env()?;
     if !matches!(&cmd, Some(Cmd::Serve | Cmd::Hold { .. } | Cmd::Connect { .. })) {
         crate::platform::legacy_bundle_notice(&paths.state);
@@ -358,16 +365,12 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
     let pick = |given: String| target((!given.is_empty()).then_some(given));
     let pick_finished = |given: String| crate::cli::target(&paths, (!given.is_empty()).then_some(given), json, true);
     Ok(Some(match cmd {
-        Cmd::Home { action } => {
-            let value = crate::home::run(&paths, action).map_err(|e| RpcError::new("home", e.to_string(), ""))?;
-            if value.is_null() {
-                return Ok(None);
-            }
-            let human = value["token"].as_str().map_or_else(|| value.to_string(), String::from);
-            Out { json: value, human }
-        }
+        Cmd::Home { .. } => unreachable!(),
         Cmd::Join(args) => {
-            let value = crate::home::join(&paths, args).map_err(|e| RpcError::new("home", e.to_string(), ""))?;
+            let value = crate::home::join(&paths, args).map_err(|e| {
+                let kind = if crate::home::was_removed(&e) { "home_removed" } else { "home" };
+                RpcError::new(kind, e.to_string(), "")
+            })?;
             let human = format!("joined Home as {}", value["joined"].as_str().unwrap_or_default());
             Out { json: value, human }
         }
@@ -868,6 +871,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("server status", "server.status"),
     ("server stop", "server.stop"),
     ("server restart", "server.restart"),
+    ("home block", "home.block"),
     ("machine add", "machine.add"),
     ("machine ls", "machine.list"),
     ("machine login", "machine.connect"),

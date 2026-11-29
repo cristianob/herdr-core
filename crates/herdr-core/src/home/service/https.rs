@@ -1,5 +1,5 @@
 use super::{Shared, State, book};
-use crate::home::book::{Enroll, HomeAddr, Snapshot};
+use crate::home::book::{Enroll, HomeAddr, RemovalProbe, Snapshot};
 use crate::home::net::{ca_config, error};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -14,46 +14,125 @@ use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 const JOIN_PATH: &str = "/join";
 
-pub(super) fn certificates(host: &str) -> io::Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+pub(super) struct JoinLimit {
+    slots: Semaphore,
+    window: Mutex<(Instant, u32)>,
+}
+
+impl Default for JoinLimit {
+    fn default() -> Self {
+        Self { slots: Semaphore::new(8), window: Mutex::new((Instant::now(), 0)) }
+    }
+}
+
+impl JoinLimit {
+    fn enter(&self) -> Option<SemaphorePermit<'_>> {
+        let permit = self.slots.try_acquire().ok()?;
+        let mut window = self.window.lock().unwrap();
+        if window.0.elapsed() >= Duration::from_secs(1) {
+            *window = (Instant::now(), 0);
+        }
+        if window.1 >= 64 {
+            return None;
+        }
+        window.1 += 1;
+        Some(permit)
+    }
+}
+
+fn ca_params() -> CertificateParams {
     let mut ca = CertificateParams::default();
     ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
     ca.distinguished_name.push(DnType::CommonName, "Herdr Home CA");
-    let ca_key = KeyPair::generate().map_err(error)?;
-    let ca_cert = ca.self_signed(&ca_key).map_err(error)?;
-    let mut leaf = CertificateParams::new(vec![host.into()]).map_err(error)?;
-    leaf.distinguished_name.push(DnType::CommonName, "Herdr Home");
-    leaf.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-    let key = KeyPair::generate().map_err(error)?;
-    let cert = leaf.signed_by(&key, &Issuer::new(ca, ca_key)).map_err(error)?;
-    Ok((cert.der().to_vec(), ca_cert.der().to_vec(), key.serialize_der()))
+    ca
 }
 
-pub(super) fn server_tls(state: &State) -> io::Result<Arc<rustls::ServerConfig>> {
+pub(super) fn authority() -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let key = KeyPair::generate().map_err(error)?;
+    let cert = ca_params().self_signed(&key).map_err(error)?;
+    Ok((cert.der().to_vec(), key.serialize_der()))
+}
+
+pub(super) fn issue_leaf(state: &mut State) -> io::Result<()> {
+    let key = state.ca_key.as_deref().ok_or_else(|| error("this Home has no saved certificate authority key"))?;
+    let issuer = Issuer::new(ca_params(), KeyPair::try_from(key).map_err(error)?);
+    let names = state
+        .addr
+        .servers()
+        .map(|server| server.host.clone())
+        .chain(["127.0.0.1".into(), "::1".into()])
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut leaf = CertificateParams::new(names.into_iter().collect::<Vec<_>>()).map_err(error)?;
+    leaf.distinguished_name.push(DnType::CommonName, "Herdr Home");
+    leaf.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let now = time::OffsetDateTime::now_utc();
+    leaf.not_before = now - time::Duration::minutes(5);
+    leaf.not_after = now + time::Duration::days(90);
+    let key = KeyPair::generate().map_err(error)?;
+    let cert = leaf.signed_by(&key, &issuer).map_err(error)?;
+    state.cert = cert.der().to_vec();
+    state.leaf_key = key.serialize_der();
+    state.leaf_expires_at = Some(leaf.not_after.unix_timestamp() as u64);
+    Ok(())
+}
+
+fn certified(state: &State) -> io::Result<Arc<rustls::sign::CertifiedKey>> {
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(state.leaf_key.clone()));
     let chain = vec![state.cert.clone().into(), state.ca.clone().into()];
+    Ok(Arc::new(rustls::sign::CertifiedKey::from_der(chain, key, &iroh_relay::tls::default_provider()).map_err(error)?))
+}
+
+#[derive(Debug)]
+pub(super) struct Leaf(RwLock<Arc<rustls::sign::CertifiedKey>>);
+
+impl Leaf {
+    pub fn reload(&self, state: &State) -> io::Result<()> {
+        *self.0.write().unwrap() = certified(state)?;
+        Ok(())
+    }
+}
+
+impl rustls::server::ResolvesServerCert for Leaf {
+    fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.0.read().unwrap().clone())
+    }
+}
+
+pub(super) fn server_tls(state: &State) -> io::Result<(Arc<rustls::ServerConfig>, Arc<Leaf>)> {
+    let leaf = Arc::new(Leaf(RwLock::new(certified(state)?)));
     let tls = rustls::ServerConfig::builder_with_provider(iroh_relay::tls::default_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(error)?
         .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .map_err(error)?;
-    Ok(Arc::new(tls))
+        .with_cert_resolver(leaf.clone());
+    Ok((Arc::new(tls), leaf))
 }
 
 pub(super) async fn listen(
     shared: Arc<Shared>,
     tls: &rustls::ServerConfig,
-    bind: SocketAddr,
+    binds: &[SocketAddr],
     qad: Option<u16>,
-) -> io::Result<(TcpListener, RelayService, Option<Server>)> {
-    let http = TcpListener::bind(bind).await?;
+) -> io::Result<(Vec<TcpListener>, RelayService, Option<Server>)> {
+    let mut http = Vec::new();
+    for bind in binds {
+        match listener(*bind) {
+            Ok(listener) => http.push(listener),
+            Err(err)
+                if bind.is_ipv6()
+                    && binds.iter().any(SocketAddr::is_ipv4)
+                    && err.kind() == io::ErrorKind::AddrNotAvailable => {}
+            Err(err) => return Err(err),
+        }
+    }
     let relay = RelayService::new(
         Handlers::default(),
         Default::default(),
@@ -64,7 +143,13 @@ pub(super) async fn listen(
     );
     let qad = if let Some(port) = qad {
         let mut config = ServerConfig::default();
-        let mut quic = QuicConfig::new(SocketAddr::new(bind.ip(), port));
+        let ip = binds
+            .iter()
+            .find(|addr| addr.is_ipv6())
+            .or_else(|| binds.first())
+            .map(SocketAddr::ip)
+            .ok_or_else(|| error("no addresses for the Home listener"))?;
+        let mut quic = QuicConfig::new(SocketAddr::new(ip, port));
         quic.server_config = Some(tls.clone());
         config.quic = Some(quic);
         Some(Server::spawn(config).await.map_err(error)?)
@@ -72,6 +157,29 @@ pub(super) async fn listen(
         None
     };
     Ok((http, relay, qad))
+}
+
+fn listener(bind: SocketAddr) -> io::Result<TcpListener> {
+    let sock =
+        socket2::Socket::new(socket2::Domain::for_address(bind), socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    if bind.is_ipv6() {
+        sock.set_only_v6(true)?;
+    }
+    sock.set_reuse_address(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&bind.into())?;
+    sock.listen(128)?;
+    TcpListener::from_std(sock.into())
+}
+
+pub(super) async fn accept(listeners: &[TcpListener]) -> io::Result<TcpStream> {
+    match listeners {
+        [a, b] => {
+            tokio::select! { result = a.accept() => result.map(|(stream, _)| stream), result = b.accept() => result.map(|(stream, _)| stream) }
+        }
+        [a] => a.accept().await.map(|(stream, _)| stream),
+        _ => Err(error("no Home HTTPS listener")),
+    }
 }
 
 pub(super) fn acceptor(tls: &Arc<rustls::ServerConfig>) -> tokio_rustls::TlsAcceptor {
@@ -101,21 +209,34 @@ pub(super) async fn connection(
 
 async fn dispatch(req: Request<Incoming>, shared: &Shared, relay: RelayService) -> Response<BytesBody> {
     match (req.method(), req.uri().path().strip_prefix('/').unwrap_or_default()) {
-        (&Method::GET, RELAY_RELATIVE_PATH) => RelayServiceWithNotify::new(relay, Arc::new(tokio::sync::Notify::new()))
-            .call(req)
-            .await
-            .expect("relay returns an HTTP response"),
-        (&Method::GET, RELAY_PROBE_RELATIVE_PATH) => response(StatusCode::OK, Bytes::new()),
-        (&Method::POST, "join") => {
-            let body = Limited::new(req.into_body(), book::MAX_JOIN).collect();
-            let request: Option<Enroll> = tokio::time::timeout(Duration::from_secs(5), body)
+        (&Method::GET, RELAY_RELATIVE_PATH) if !shared.relay_off => {
+            RelayServiceWithNotify::new(relay, Arc::new(tokio::sync::Notify::new()))
+                .call(req)
                 .await
-                .ok()
-                .and_then(Result::ok)
-                .and_then(|body| serde_json::from_slice(&body.to_bytes()).ok());
-            let Some(request) = request else { return response(StatusCode::BAD_REQUEST, "invalid enrollment request") };
-            match shared.enroll(request).and_then(|snapshot| serde_json::to_vec(&snapshot).map_err(error)) {
-                Ok(bytes) => response(StatusCode::OK, bytes),
+                .expect("relay returns an HTTP response")
+        }
+        (&Method::GET, RELAY_PROBE_RELATIVE_PATH) => response(StatusCode::OK, Bytes::new()),
+        (&Method::POST, route @ ("join" | "removed")) => {
+            let joining = route == "join";
+            let Some(_permit) = shared.join_limit.enter() else {
+                return response(StatusCode::TOO_MANY_REQUESTS, "Home is busy, try again shortly");
+            };
+            let body =
+                tokio::time::timeout(Duration::from_secs(5), Limited::new(req.into_body(), book::MAX_JOIN).collect())
+                    .await;
+            let Ok(Ok(body)) = body else { return response(StatusCode::BAD_REQUEST, "invalid Home request") };
+            let body = body.to_bytes();
+            let result = if joining {
+                serde_json::from_slice(&body).map_err(error).and_then(|request| shared.enroll(request).map(Some))
+            } else {
+                serde_json::from_slice(&body).map_err(error).and_then(|probe| shared.removed(probe))
+            };
+            match result
+                .and_then(|snapshot| snapshot.map(|snapshot| serde_json::to_vec(&snapshot).map_err(error)).transpose())
+            {
+                Ok(Some(bytes)) => response(StatusCode::OK, bytes),
+                Ok(None) => response(StatusCode::NOT_FOUND, "not found"),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => response(StatusCode::GONE, e.to_string()),
                 Err(e) => response(StatusCode::FORBIDDEN, e.to_string()),
             }
         }
@@ -130,26 +251,67 @@ fn response(status: StatusCode, body: impl Into<Bytes>) -> Response<BytesBody> {
 }
 
 pub(super) async fn enroll(home: &HomeAddr, request: Enroll) -> io::Result<Snapshot> {
-    let name = home.server.tls_name()?;
+    let (status, body) = post(home, JOIN_PATH, &request).await?;
+    match status {
+        StatusCode::OK => Ok(serde_json::from_slice(&body)?),
+        StatusCode::GONE => Err(crate::home::removed_error()),
+        _ => Err(error(String::from_utf8_lossy(&body))),
+    }
+}
+
+pub(super) async fn removed(home: &HomeAddr, probe: RemovalProbe) -> io::Result<Option<Snapshot>> {
+    let (status, body) = post(home, "/removed", &probe).await?;
+    match status {
+        StatusCode::OK => Ok(Some(serde_json::from_slice(&body)?)),
+        StatusCode::NOT_FOUND => Ok(None),
+        _ => Err(error(String::from_utf8_lossy(&body))),
+    }
+}
+
+async fn post(home: &HomeAddr, path: &str, body: &impl serde::Serialize) -> io::Result<(StatusCode, Bytes)> {
+    let mut servers = home.servers();
+    let mut latest = None;
+    for server in &mut servers {
+        match tokio::time::timeout(Duration::from_secs(2), post_to(home, server, path, body)).await {
+            Ok(Ok(response)) => return Ok(response),
+            Ok(Err(err)) => latest = Some(err),
+            Err(err) => latest = Some(error(err)),
+        }
+    }
+    Err(latest.unwrap_or_else(|| error("no Home address")))
+}
+
+async fn post_to(
+    home: &HomeAddr,
+    server: &super::Server,
+    path: &str,
+    body: &impl serde::Serialize,
+) -> io::Result<(StatusCode, Bytes)> {
+    let name = server.tls_name()?;
     let tls =
         ca_config(name.clone(), home.ca_sha256).client_config(iroh_relay::tls::default_provider()).map_err(error)?;
-    let stream = TcpStream::connect((home.server.host.as_str(), home.server.port)).await?;
+    let stream = if home.relay_off && !home.loopback() {
+        let addresses: Vec<_> = tokio::net::lookup_host((server.host.as_str(), server.port))
+            .await?
+            .filter(|address| super::net::tailnet(address.ip()))
+            .collect();
+        TcpStream::connect(addresses.as_slice()).await?
+    } else {
+        TcpStream::connect((server.host.as_str(), server.port)).await?
+    };
     let stream = tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(name, stream).await?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.map_err(error)?;
     let driver = tokio::spawn(conn);
     let result = async {
-        let request = Request::post(JOIN_PATH)
-            .header(hyper::header::HOST, home.server.to_string())
+        let request = Request::post(path)
+            .header(hyper::header::HOST, server.to_string())
             .header(hyper::header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(serde_json::to_vec(&request)?)))
+            .body(Full::new(Bytes::from(serde_json::to_vec(&body)?)))
             .map_err(error)?;
         let response = sender.send_request(request).await.map_err(error)?;
         let status = response.status();
         let body = Limited::new(response.into_body(), book::MAX_BOOK).collect().await.map_err(error)?.to_bytes();
-        if !status.is_success() {
-            return Err(error(String::from_utf8_lossy(&body)));
-        }
-        Ok(serde_json::from_slice(&body)?)
+        Ok((status, body))
     }
     .await;
     driver.abort();
@@ -160,23 +322,26 @@ pub(super) async fn enroll(home: &HomeAddr, request: Enroll) -> io::Result<Snaps
 mod tests {
     use super::*;
     use rustls::pki_types::ServerName;
+    use std::net::IpAddr;
 
     #[tokio::test]
     async fn the_pinned_ca_still_requires_the_correct_ip_san() {
         let running = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = running.local_addr().unwrap();
-        let state = State::new(super::super::Server::try_from("127.0.0.2:443".to_string()).unwrap(), None).unwrap();
-        let tls = server_tls(&state).unwrap();
+        let state =
+            State::new(super::super::Server::try_from("127.0.0.2:443".to_string()).unwrap(), None, false).unwrap();
+        let (tls, _) = server_tls(&state).unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = running.accept().await.unwrap();
             assert!(acceptor(&tls).accept(stream).await.is_err());
         });
-        let config = ca_config(ServerName::from(addr.ip()), state.addr.ca_sha256)
+        let wrong: IpAddr = "127.0.0.3".parse().unwrap();
+        let config = ca_config(ServerName::from(wrong), state.addr.ca_sha256)
             .client_config(iroh_relay::tls::default_provider())
             .unwrap();
         let stream = TcpStream::connect(addr).await.unwrap();
         let rejected = tokio_rustls::TlsConnector::from(Arc::new(config))
-            .connect(ServerName::from(addr.ip()), stream)
+            .connect(ServerName::from(wrong), stream)
             .await
             .unwrap_err();
         assert!(rejected.to_string().contains("not valid for name"), "{rejected}");

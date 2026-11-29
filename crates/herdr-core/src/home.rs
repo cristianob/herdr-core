@@ -6,5 +6,20 @@ mod member;
 mod net;
 mod service;
 
-pub(crate) use member::{Home, Peer, is_target, start};
+pub(crate) use member::{Home, Peer, identity_available, is_target, start};
 pub use service::{HomeCmd, Join, join, run};
+
+pub(crate) async fn peer_closed(peer: Option<&Peer>) {
+    match peer {
+        Some(peer) => peer.closed().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn removed_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Home membership removed")
+}
+
+pub(crate) fn was_removed(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied && err.to_string() == "Home membership removed"
+}

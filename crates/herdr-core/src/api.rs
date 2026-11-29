@@ -79,6 +79,9 @@ methods! { Ctx<'_>;
     "server.restart" => server_restart, RestartParams => StopResult,
         "Planned restart (e.g. after an update): screens are saved, programs keep running, the next core adopts them.",
         errors ["invalid_params"];
+    "home.block" => home_block, HomeBlockParams => HomeBlockResult,
+        "Block or unblock a Home member on this core.",
+        errors ["denied", "invalid_params", "unavailable", "internal"];
     "terminal.run" => terminal_run, RunParams => RunResult,
         "Start a program in a new terminal; or, when argv[0] names a template, start its command and send its body plus the rest of argv as the first message once the agent is ready. Returns once it runs (and the first message is sent or not).",
         errors ["invalid_params", "name_taken", "spawn_failed", "unavailable", "invalid_template", "not_found", "machine_unknown", "config"];
@@ -614,8 +617,10 @@ async fn events_subscribe(core: Ctx<'_>, p: SubscribeParams) -> Result<Subscribe
         core.subscribe(&mut st, filter, sink);
         (st.events.seq, terminals)
     };
-    if let Some(channel) = channel {
-        crate::server::heartbeat(core.core.clone(), core.conn.expect("framed").clone(), channel);
+    if let (Some(channel), Some(conn)) = (channel, core.conn)
+        && !conn.home
+    {
+        crate::server::heartbeat(core.core.clone(), conn.clone(), channel);
     }
     Ok(SubscribeResult { seq, terminals, channel })
 }
@@ -656,6 +661,10 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
     name(&core.lock())?;
     let hello = crate::machines::hello(&core.paths, to, p.session.as_deref()).await?;
     let text = |k: &str| hello["core"][k].as_str().unwrap_or_default().to_string();
+    let id = text("id");
+    if core.home.lock().unwrap().as_ref().is_some_and(|home| home.has_core(&id)) {
+        return Err(RpcError::new("already_added", "that core already belongs to this Home", "hc machine ls"));
+    }
     let mut st = core.lock();
     let machine = crate::machines::Machine {
         name: name(&st)?,
@@ -663,7 +672,7 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
         via,
         temporary: p.temporary,
         session: p.session,
-        id: text("id"),
+        id,
         host: text("name"),
         version: hello["version"].as_str().unwrap_or_default().into(),
         keeps_running_after_logout: hello["keeps_running_after_logout"].as_bool(),
@@ -694,6 +703,19 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
     drop(st);
     crate::remote::keep_up(core.core, machine.id.clone());
     Ok(machine)
+}
+
+async fn home_block(core: Ctx<'_>, p: HomeBlockParams) -> Result<HomeBlockResult, RpcError> {
+    if from_afar(core) {
+        return Err(RpcError::new("denied", "change blocks from this core's console", ""));
+    }
+    let home = core
+        .home
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| RpcError::new("unavailable", "this core is not connected to a Home", "hc join"))?;
+    home.block(core.core, &p.member, p.off)
 }
 
 async fn machine_list(core: Ctx<'_>, _: Empty) -> Result<MachineListResult, RpcError> {

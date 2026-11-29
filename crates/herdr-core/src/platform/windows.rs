@@ -378,6 +378,32 @@ pub fn endpoints(_state: &Path) -> (PathBuf, String) {
     (PathBuf::from(r"\\.\pipe\"), format!("herdr-core-{user}-"))
 }
 
+pub(crate) fn home_endpoint(state: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let (run, prefix) = endpoints(state);
+    // Encode the per-user state folder so isolated test/user profiles can serve independently.
+    let digest = Sha256::digest(state.as_os_str().as_encoded_bytes());
+    let suffix: String = digest[..12].iter().map(|byte| format!("{byte:02x}")).collect();
+    run.join(format!("home-{prefix}{suffix}"))
+}
+
+pub(crate) fn open_secret_temp(path: &Path) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL};
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let name = wide(path.as_os_str());
+    let handle = unsafe {
+        CreateFileW(name.as_ptr(), GENERIC_WRITE, 0, pipe_security()?, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, null_mut())
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_handle(handle as RawHandle) })
+}
+
 pub fn private_dir(path: &Path) -> io::Result<()> {
     if path.as_os_str().to_string_lossy().starts_with(r"\\.\pipe") {
         return Ok(());
