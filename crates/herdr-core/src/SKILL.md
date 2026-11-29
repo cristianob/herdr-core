@@ -193,6 +193,15 @@ a core sending the whole file to a relay applies its machine timeout to that cal
 
 ## Other machines and files
 
+`hc home init --ip <public-ip>` starts a separate Home process on TCP 443.
+Use `--host <dns-name>` if the Home has a name.
+`hc home invite` prints an invitation for one device, valid for ten minutes.
+Feed it to `hc join --name <device>` over stdin. Joined cores appear as Home
+machines in `hc machine ls` and use the same `--on <machine>` and `machine/t7`
+addresses as SSH machines. The Home forwards encrypted traffic when peers
+cannot connect directly. Run `hc home ls` and `hc home rm <name>` on the
+Home machine as the user who runs the Home.
+
 Your harness's own file tools touch only the machine you run on. Use hc for
 remote files and commands. On Linux with systemd, hc tries to enable lingering.
 If denied and logind has a finite stop delay, machine add warns and machine ls

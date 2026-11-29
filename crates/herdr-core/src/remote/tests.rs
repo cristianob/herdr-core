@@ -29,10 +29,11 @@ async fn removing_or_replacing_a_machine_drops_its_status_poll() {
             .spawn()
             .unwrap();
         let dialed = crate::machines::Dialed {
-            stdin: child.stdin.take().unwrap(),
-            stdout: tokio::io::BufReader::new(child.stdout.take().unwrap()),
-            stderr: child.stderr.take().unwrap(),
-            child,
+            stdin: Box::new(child.stdin.take().unwrap()),
+            stdout: tokio::io::BufReader::new(Box::new(child.stdout.take().unwrap())),
+            stderr: Some(child.stderr.take().unwrap()),
+            child: Some(child),
+            home: None,
             hello: json!({}),
         };
         let owner = core.clone();

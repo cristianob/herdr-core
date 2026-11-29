@@ -23,6 +23,7 @@ use persistence::RegistryWriter;
 
 pub struct Core {
     pub info: CoreInfo,
+    pub(crate) home: std::sync::OnceLock<Arc<crate::home::Home>>,
     pub login_session: Option<platform::LoginSession>,
     pub started: Instant,
     pub stop: Notify,
@@ -188,6 +189,7 @@ impl Core {
         let (jobs, jobs_rx) = tokio::sync::mpsc::unbounded_channel();
         let core = Arc::new(Core {
             info,
+            home: Default::default(),
             login_session: platform::login_session(),
             started: Instant::now(),
             stop: Notify::new(),

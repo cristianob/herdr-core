@@ -538,7 +538,7 @@ async fn machine_exec(core: Ctx<'_>, p: ExecParams) -> Result<ExecResult, RpcErr
 }
 
 fn from_afar(core: Ctx<'_>) -> bool {
-    core.conn.is_some_and(|conn| crate::remote::is_peer(core, conn))
+    core.conn.is_some_and(|conn| conn.home || crate::remote::is_peer(core, conn))
 }
 
 async fn file_read(core: Ctx<'_>, p: FileReadParams) -> Result<FileReadResult, RpcError> {
@@ -725,6 +725,9 @@ async fn machine_rename(core: Ctx<'_>, p: MachineRenameParams) -> Result<crate::
         .iter()
         .position(|m| m.name == p.machine)
         .ok_or_else(|| crate::machines::unknown(&st.machines, &p.machine))?;
+    if !st.machines[i].via && crate::home::is_target(&st.machines[i].target) {
+        return Err(RpcError::new("denied", "this machine's name comes from the Home", "hc home ls"));
+    }
     if p.new_name != p.machine {
         free_name(core, &st, &p.new_name)?;
     }
@@ -744,6 +747,9 @@ async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, Rpc
         .iter()
         .position(|m| m.name == p.machine)
         .ok_or_else(|| crate::machines::unknown(&st.machines, &p.machine))?;
+    if !st.machines[i].via && crate::home::is_target(&st.machines[i].target) {
+        return Err(RpcError::new("denied", "this machine is a member of the Home", "hc home rm"));
+    }
     let gone = st.machines.remove(i);
     crate::remote::forget(core, &mut st, &gone.id);
     crate::machines::save(&core.paths.state, &st.machines);

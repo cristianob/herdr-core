@@ -83,11 +83,18 @@ enum Cmd {
         #[command(subcommand)]
         action: ServerCmd,
     },
-    /// Other machines, reached over ssh.
+    /// Other machines, reached over SSH or through your Home.
     Machine {
         #[command(subcommand)]
         action: MachineCmd,
     },
+    /// Run a Home and manage its members.
+    Home {
+        #[command(subcommand)]
+        action: crate::home::HomeCmd,
+    },
+    /// Join a Home with an invitation read from stdin.
+    Join(crate::home::Join),
     /// Follow fact changes as they happen (one JSON line each when piped).
     Events(SubscribeParams),
     /// Templates you can run by name (~/.config/herdr-core/templates).
@@ -351,6 +358,19 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
     let pick = |given: String| target((!given.is_empty()).then_some(given));
     let pick_finished = |given: String| crate::cli::target(&paths, (!given.is_empty()).then_some(given), json, true);
     Ok(Some(match cmd {
+        Cmd::Home { action } => {
+            let value = crate::home::run(&paths, action).map_err(|e| RpcError::new("home", e.to_string(), ""))?;
+            if value.is_null() {
+                return Ok(None);
+            }
+            let human = value["token"].as_str().map_or_else(|| value.to_string(), String::from);
+            Out { json: value, human }
+        }
+        Cmd::Join(args) => {
+            let value = crate::home::join(&paths, args).map_err(|e| RpcError::new("home", e.to_string(), ""))?;
+            let human = format!("joined Home as {}", value["joined"].as_str().unwrap_or_default());
+            Out { json: value, human }
+        }
         Cmd::Serve => {
             // Serving starts single-threaded. Never pass this core's parent pane token on.
             unsafe { std::env::remove_var(crate::resume::TOKEN) };

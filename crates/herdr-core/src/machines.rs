@@ -99,7 +99,8 @@ pub fn unknown(machines: &[Machine], name: &str) -> crate::rpc::RpcError {
 }
 
 pub fn save(state: &Path, machines: &[Machine]) {
-    let bytes = serde_json::to_vec_pretty(machines).expect("machines serialize");
+    let ssh: Vec<_> = machines.iter().filter(|m| m.via || !crate::home::is_target(&m.target)).collect();
+    let bytes = serde_json::to_vec_pretty(&ssh).expect("machines serialize");
     if let Err(e) = crate::paths::write_atomic(&state.join("machines.json"), &bytes) {
         let _ = writeln!(io::stderr(), "core: cannot save machines: {e}");
     }
@@ -155,6 +156,9 @@ pub fn check_target(to: Reach) -> Result<(), RpcError> {
         }
         return crate::platform::check_via(target)
             .map_err(|e| RpcError::invalid_params(format!("bad command {target:?}: {e}")));
+    }
+    if crate::home::is_target(target) {
+        return Err(RpcError::invalid_params("Home machines are added by invitation"));
     }
     if target.is_empty() || target.starts_with('-') || target.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(RpcError::invalid_params(format!("bad ssh target {target:?}")));
@@ -289,13 +293,16 @@ fn wants_login(err: &str) -> bool {
 
 /// An open pipe to the core there, past its hello.
 pub struct Dialed {
-    pub child: tokio::process::Child,
-    pub stdin: tokio::process::ChildStdin,
+    pub child: Option<tokio::process::Child>,
+    pub stdin: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
     /// Framed from here on (when dialed framed); may hold bytes already read.
-    pub stdout: BufReader<tokio::process::ChildStdout>,
-    pub stderr: tokio::process::ChildStderr,
+    pub stdout: BufReader<Reader>,
+    pub stderr: Option<tokio::process::ChildStderr>,
     pub hello: Value,
+    pub(crate) home: Option<crate::home::Peer>,
 }
+
+pub(crate) type Reader = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
 
 /// Dials, says hello and hangs up: the other core's hello, or why not.
 pub async fn hello(paths: &crate::paths::Paths, to: Reach<'_>, session: Option<&str>) -> Result<Value, RpcError> {
@@ -337,7 +344,7 @@ async fn dial_once(
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": params});
     let _ = stdin.write_all(format!("{req}\n").as_bytes()).await;
     // A login may print a banner first: the reply is the first line that is one.
-    let mut lines = BufReader::new(stdout);
+    let mut lines = BufReader::new(Box::new(stdout) as Reader);
     let reply = async {
         let mut line = String::new();
         loop {
@@ -411,7 +418,14 @@ async fn dial_once(
             format!("in a terminal, `{}` offers to update it", to.add()),
         )),
         Some(e) => Err(RpcError::from_json(e)),
-        None => Ok(Dialed { child, stdin, stdout: lines, stderr, hello: reply["result"].clone() }),
+        None => Ok(Dialed {
+            child: Some(child),
+            stdin: Box::new(stdin),
+            stdout: lines,
+            stderr: Some(stderr),
+            hello: reply["result"].clone(),
+            home: None,
+        }),
     }
 }
 

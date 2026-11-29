@@ -216,6 +216,9 @@ pub enum LineState {
 pub struct MachineView {
     #[serde(flatten)]
     pub machine: Machine,
+    /// This machine is enrolled in the Home.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub home: bool,
     /// connecting, connected, needs_login or unreachable.
     pub state: String,
     /// Since when it is not connected (ms since the epoch).
@@ -233,7 +236,13 @@ pub fn view(st: &State, m: &Machine) -> MachineView {
         Some(LineState::NeedsUpdate { since_ms }) => ("needs_update", Some(*since_ms), None),
         Some(LineState::Unreachable { since_ms, why }) => ("unreachable", Some(*since_ms), Some(why.clone())),
     };
-    MachineView { machine: m.clone(), state: state.into(), since_ms, why }
+    MachineView {
+        machine: m.clone(),
+        home: !m.via && crate::home::is_target(&m.target),
+        state: state.into(),
+        since_ms,
+        why,
+    }
 }
 
 fn reconnect_max() -> Duration {
@@ -301,7 +310,15 @@ async fn supervise(core: Arc<Core>, id: String) {
             core.changed.notify_waiters();
         };
         let hello = json!({"framed": true, "core": core.info, "calls_you": m.name, "features": crate::api::FEATURES});
-        match crate::machines::dial(&core.paths, m.reach(), m.session.as_deref(), hello).await {
+        let dialed = if !m.via && crate::home::is_target(&m.target) {
+            match core.home.get() {
+                Some(home) => home.dial(&m, hello).await,
+                None => Err(RpcError::new("unavailable", "Home is unavailable", "see core.log")),
+            }
+        } else {
+            crate::machines::dial(&core.paths, m.reach(), m.session.as_deref(), hello).await
+        };
+        match dialed {
             Ok(d) if d.hello["core"]["id"] != m.id.as_str() => {
                 down(&mut core.lock(), format!("a different core answers there ({})", d.hello["core"]["id"]));
             }
@@ -314,7 +331,9 @@ async fn supervise(core: Arc<Core>, id: String) {
                     if let Some(saved) = st.machines.iter_mut().find(|x| x.id == id) {
                         saved.version = v.into();
                     }
-                    crate::machines::save(&core.paths.state, &st.machines);
+                    if d.home.is_none() {
+                        crate::machines::save(&core.paths.state, &st.machines);
+                    }
                 }
                 hold(&core, &m, d).await;
                 // Dial again at once: most drops are a restart there. Calls meanwhile
@@ -383,8 +402,10 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
         }
     });
     // ssh's own messages must not fill its pipe.
-    let mut stderr = d.stderr;
-    let drain = tokio::spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await });
+    let drain = d
+        .stderr
+        .take()
+        .map(|mut stderr| tokio::spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await }));
     // It sends heartbeats: a machine silent this long is stuck, not quiet.
     let silence = crate::config::load(&core.paths.config).unwrap_or_default().machine_timeout()
         + crate::server::heartbeat_every();
@@ -405,6 +426,9 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
                 break;
             }
         };
+        if d.home.as_ref().is_some_and(|peer| !peer.trusted()) {
+            break;
+        }
         match (channel, kind) {
             (0, wire::DATA) => {
                 let Ok(message) = serde_json::from_slice::<Value>(&payload) else { continue };
@@ -424,7 +448,15 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
                         inflight.cancel(Some(&id));
                     }
                     Some(_) => {
-                        inflight.spawn(message, |message| from_machine(core.clone(), m.clone(), line.clone(), message));
+                        let work = from_machine(core.clone(), m.clone(), line.clone(), message.clone());
+                        let home = d.home.as_ref().map(|peer| peer.conn.clone());
+                        inflight.spawn(message, |_| async move {
+                            if let Some(home) = home {
+                                tokio::select! { biased; _ = home.closed() => {}, () = work => {} }
+                            } else {
+                                work.await;
+                            }
+                        });
                     }
                 }
             }
@@ -456,7 +488,9 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
         }
     }
     writer.abort();
-    drain.abort();
+    if let Some(drain) = drain {
+        drain.abort();
+    }
     // No longer the line to use, before anyone waiting hears it is lost (a
     // retry must not pick this dead line up again).
     {
@@ -488,7 +522,12 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     }
     // Killed, not waited for: a Mac core once never heard the old ssh had
     // died and stayed "connecting" for good. It is reaped in the background.
-    let _ = d.child.start_kill();
+    if let Some(mut child) = d.child {
+        let _ = child.start_kill();
+    }
+    if let Some(peer) = d.home {
+        peer.conn.close(0u32.into(), b"Home line closed");
+    }
 }
 
 /// CAN first: the line may have dropped mid-sequence, which would swallow this.

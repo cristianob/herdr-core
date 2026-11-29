@@ -604,6 +604,10 @@
       "MachineView": {
         "description": "A machine as `machine ls` and `ls` show it: its profile and its line now.",
         "properties": {
+          "home": {
+            "description": "This machine is enrolled in the Home.",
+            "type": "boolean"
+          },
           "host": {
             "description": "What that core calls itself (its hostname).",
             "type": "string"
