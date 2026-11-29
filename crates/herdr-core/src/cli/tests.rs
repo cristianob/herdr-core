@@ -6,6 +6,18 @@ fn parsed(args: &[&str]) -> Cmd {
 }
 
 #[test]
+fn home_output_shows_member_names_and_access() {
+    let list = json!({"members": [
+        {"name": "boat", "core": {"id": "boat"}},
+        {"name": "phone", "core": null},
+        {"name": "sandbox", "core": {"id": "sandbox"}, "policy": {"expires_at": 100}}
+    ]});
+    assert_eq!(home_output(&list), "boat (core)\nphone (client)\nsandbox (sandbox)");
+    let access = json!({"member": {"name": "sandbox"}, "policy": {"inbound": "nobody", "outbound_off": true}});
+    assert_eq!(home_output(&access), "sandbox can receive connections from nobody. Outbound access is off.");
+}
+
+#[test]
 fn the_picker_orders_by_last_change_by_what_needs_you_and_by_name() {
     let t = |address: &str, name: &str, state: Option<&str>, ms: u64| {
         let status = state.map(|s| serde_json::json!({"state": s}));

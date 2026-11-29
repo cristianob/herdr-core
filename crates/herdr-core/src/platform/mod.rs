@@ -322,7 +322,7 @@ pub fn verify_release_bundle(path: &std::path::Path) -> std::io::Result<()> {
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 pub fn spawn_core_job(cmd: &mut std::process::Command, log: &std::path::Path, clean: bool) -> bool {
     #[cfg(target_os = "macos")]
-    if cmd.get_args().next() == Some(std::ffi::OsStr::new("serve")) {
+    if cmd.get_args().eq(["serve"]) || cmd.get_args().eq(["home", "serve"]) {
         return macos_launchd::spawn(cmd, log, clean);
     }
     false

@@ -6,7 +6,7 @@ use std::pin::Pin;
 #[derive(Debug, Clone, Copy)]
 pub(super) struct System;
 
-fn ipv6_alias(host: &str) -> Option<Ipv6Addr> {
+pub(super) fn ipv6_alias(host: &str) -> Option<Ipv6Addr> {
     let hex = host.strip_prefix("ip6-")?.strip_suffix(".herdr-home.invalid")?;
     Some(Ipv6Addr::from_bits(u128::from_str_radix(hex, 16).ok()?))
 }

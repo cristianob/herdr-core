@@ -150,7 +150,15 @@ pub fn main() -> i32 {
     }
     let daemon = crate::platform::daemon_startup();
     client::remember_exe();
-    let args: Vec<_> = if daemon { vec!["serve".into()] } else { std::env::args_os().skip(1).collect() };
+    let args: Vec<_> = if daemon {
+        if std::env::args_os().nth(3).is_some_and(|arg| arg == "home") {
+            vec!["home".into(), "serve".into()]
+        } else {
+            vec!["serve".into()]
+        }
+    } else {
+        std::env::args_os().skip(1).collect()
+    };
     match args.iter().map(|a| a.to_str()).collect::<Vec<_>>().as_slice() {
         [Some("--help" | "-h" | "help")] => {
             print!("{HELP}");
@@ -346,9 +354,14 @@ fn bare(paths: &Paths, json: bool) -> Result<Option<Out>, RpcError> {
 /// program's argument that happens to read `--json`.
 fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcError> {
     if let Some(Cmd::Home { action }) = cmd {
+        let removal = match &action {
+            crate::home::HomeCmd::Rm { member } => Some(member.clone()),
+            _ => None,
+        };
         let value = crate::home::run(action).map_err(|e| RpcError::new("home", e.to_string(), ""))?;
         return Ok((!value.is_null()).then(|| {
-            let human = value["token"].as_str().map_or_else(|| value.to_string(), String::from);
+            let human =
+                if let Some(member) = removal { format!("Removed {member} from Home.") } else { home_output(&value) };
             Out { json: value, human }
         }));
     }
@@ -671,6 +684,59 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
 }
 
 /// A request as the JSON the API takes.
+fn home_output(value: &Value) -> String {
+    if let Some(token) = value["token"].as_str() {
+        return token.into();
+    }
+    if let Some(address) = value["listening"].as_str() {
+        return format!("Home is listening on {address}.");
+    }
+    if let Some(members) = value["members"].as_array() {
+        return if members.is_empty() {
+            "No devices are enrolled.".into()
+        } else {
+            members
+                .iter()
+                .map(|member| {
+                    let kind = if member["core"].is_null() {
+                        "client"
+                    } else if member["policy"]["expires_at"].is_number() {
+                        "sandbox"
+                    } else {
+                        "core"
+                    };
+                    format!("{} ({kind})", member["name"].as_str().unwrap_or_default())
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+    }
+    if let Some(name) = value["member"]["name"].as_str() {
+        let outbound = if value["policy"]["outbound_off"] == true { "off" } else { "on" };
+        let inbound = &value["policy"]["inbound"];
+        let inbound = inbound.as_str().map_or_else(
+            || {
+                inbound["selected"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+            String::from,
+        );
+        return format!("{name} can receive connections from {inbound}. Outbound access is {outbound}.");
+    }
+    if let Some(blocked) = value["blocked"].as_bool() {
+        return if blocked { "Member blocked." } else { "Member unblocked." }.into();
+    }
+    if value["stopped"] == true {
+        return "Home stopped.".into();
+    }
+    value.to_string()
+}
+
 fn to(params: &impl serde::Serialize) -> Value {
     serde_json::to_value(params).unwrap_or_default()
 }

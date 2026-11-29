@@ -27,32 +27,33 @@ pub(crate) fn is_target(target: &str) -> bool {
 }
 
 pub(crate) fn identity_available(core: &Core, identity: &crate::api::CoreInfo) -> bool {
-    identity.id != core.info.id
-        && !core.lock().machines.iter().any(|m| m.id == identity.id && (m.via || !is_target(&m.target)))
+    identity.id != core.info.id && !core.lock().machines.iter().any(|m| m.id == identity.id && !m.is_home())
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Local {
     home: HomeAddr,
     key: [u8; 32],
     request_id: [u8; 32],
     snapshot: Option<Snapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revoked: Option<book::Revocation>,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(untagged)]
-enum Ports {
-    Dual { v4: u16, v6: u16 },
-    V4(u16),
+#[derive(Default, Deserialize, Serialize)]
+struct Ports {
+    v4: u16,
+    v6: u16,
 }
 
-impl Ports {
-    fn numbers(self) -> (u16, u16) {
-        match self {
-            Self::Dual { v4, v6 } => (v4, v6),
-            Self::V4(v4) => (v4, 0),
-        }
+#[derive(Default)]
+pub(crate) struct Enrollment(Mutex<Option<tokio::sync::watch::Sender<()>>>);
+
+fn notify_core(paths: &Paths) -> io::Result<()> {
+    if let Ok(stream) = crate::platform::connect(&paths.socket) {
+        crate::client::call(&stream, "home.reload", json!({})).map_err(|e| error(e.message))?;
     }
+    Ok(())
 }
 
 fn save_local(path: &Path, data: &Local) -> io::Result<()> {
@@ -68,8 +69,12 @@ async fn save_current(paths: &Paths, data: &Local) -> io::Result<()> {
     };
     let path = paths.state.join("home-member.json");
     let current: Option<Local> = read_state(&path)?;
-    if current.is_none_or(|current| current.key != data.key || current.request_id != data.request_id) {
+    let Some(current) = current.filter(|current| current.key == data.key && current.request_id == data.request_id)
+    else {
         return Err(error("Home enrollment changed on this core"));
+    };
+    if let (Some(next), Some(previous)) = (&data.snapshot, &current.snapshot) {
+        next.book.verify_update(data.home.key, &previous.book)?;
     }
     save_local(&path, data)
 }
@@ -106,22 +111,24 @@ pub(super) fn designate(
             request_id: book::hash(addr.key.as_bytes()),
             home: addr.clone(),
             snapshot: None,
+            revoked: None,
         },
     };
     if local.snapshot.is_none() {
         save_local(&file, &local)?;
     }
     let key = SecretKey::from_bytes(&local.key).public();
-    let member = Member { key, name: info.name.clone(), core: Some(info), policy: Default::default(), multiplex: true };
+    let member = Member { key, name: info.name.clone(), core: Some(info), policy: Default::default() };
     let mut snapshot = record(member)?;
     if let Some(previous) = local.snapshot {
-        let book = snapshot.book.verify_update(addr.key, &previous.book, 0)?;
-        snapshot.hints = previous.hints;
-        snapshot.hints.retain(|key, _| book.members.contains_key(key));
+        let book = snapshot.book.verify_update(addr.key, &previous.book)?;
+        merge_hints(&mut snapshot.hints, &previous.hints, &book);
     }
     local.home = addr.clone();
     local.snapshot = Some(snapshot);
-    save_local(&file, &local)
+    save_local(&file, &local)?;
+    drop(_lock);
+    notify_core(paths)
 }
 
 pub(super) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Value> {
@@ -133,19 +140,33 @@ pub(super) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Valu
     let mut enrolled = None;
     let mut local = match previous {
         Some(local) if local.request_id == request_id && local.home.identity_matches(&invite.home) => local,
-        Some(local) if local.snapshot.is_some() => {
+        Some(local) if local.snapshot.is_some() && local.revoked.is_none() => {
             let book = local.snapshot.as_ref().unwrap().book.verify(local.home.key)?;
-            if let Some(member) = book.members.get(&SecretKey::from_bytes(&local.key).public()) {
+            if let Some(member) =
+                book.members.get(&SecretKey::from_bytes(&local.key).public()).filter(|m| m.policy.live(clock()))
+            {
                 if !local.home.identity_matches(&invite.home) || local.home.server == invite.home.server {
                     return Err(error("this session already joined a Home"));
                 }
                 enrolled = Some(member.clone());
                 local
             } else {
-                Local { home: invite.home.clone(), key: SecretKey::generate().to_bytes(), request_id, snapshot: None }
+                Local {
+                    home: invite.home.clone(),
+                    key: SecretKey::generate().to_bytes(),
+                    request_id,
+                    snapshot: None,
+                    revoked: None,
+                }
             }
         }
-        _ => Local { home: invite.home.clone(), key: SecretKey::generate().to_bytes(), request_id, snapshot: None },
+        _ => Local {
+            home: invite.home.clone(),
+            key: SecretKey::generate().to_bytes(),
+            request_id,
+            snapshot: None,
+            revoked: None,
+        },
     };
     let key = SecretKey::from_bytes(&local.key);
     let core = if args.client { None } else { Some(core_info(paths)?) };
@@ -154,6 +175,9 @@ pub(super) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Valu
     if let Some(snapshot) = &local.snapshot
         && enrolled.is_none()
     {
+        if local.revoked.is_some() {
+            return Err(removed_error());
+        }
         let book = snapshot.book.verify(local.home.key)?;
         let member =
             book.members.get(&key.public()).filter(|member| member.policy.live(clock())).ok_or_else(removed_error)?;
@@ -169,22 +193,12 @@ pub(super) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Valu
     {
         return Err(error("Home enrollment does not belong to this session"));
     }
-    let member = enrolled.unwrap_or(Member {
-        key: key.public(),
-        name,
-        multiplex: core.is_some(),
-        core,
-        policy: Default::default(),
-    });
+    let member = enrolled.unwrap_or(Member { key: key.public(), name, core, policy: Default::default() });
     let request = Enroll::new(invite, member, &key)?;
     let mut snapshot = service::runtime()?.block_on(service::enroll(&addr, request))?;
     let book = if let Some(previous) = &local.snapshot {
-        let book = snapshot.book.verify_update(addr.key, &previous.book, 0)?;
-        for (key, hints) in &previous.hints {
-            if book.members.contains_key(key) {
-                snapshot.hints.entry(*key).or_insert_with(|| hints.clone());
-            }
-        }
+        let book = snapshot.book.verify_update(addr.key, &previous.book)?;
+        merge_hints(&mut snapshot.hints, &previous.hints, &book);
         book
     } else {
         snapshot.book.verify(addr.key)?
@@ -194,7 +208,20 @@ pub(super) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Valu
     local.request_id = request_id;
     local.snapshot = Some(snapshot);
     save_local(&file, &local)?;
+    drop(_lock);
+    if !args.client {
+        notify_core(paths)?;
+    }
     Ok(json!({"joined": member.name, "key": member.key}))
+}
+
+fn merge_hints(hints: &mut Hints, previous: &Hints, book: &Book) {
+    hints.retain(|key, _| book.members.contains_key(key));
+    for (key, addresses) in previous {
+        if book.members.contains_key(key) {
+            hints.entry(*key).or_insert_with(|| addresses.clone());
+        }
+    }
 }
 
 pub(crate) struct Home {
@@ -285,8 +312,7 @@ impl Home {
         let mut st = core.lock();
         let mut removed = Vec::new();
         st.machines.retain(|m| {
-            let keep = m.via
-                || !is_target(&m.target)
+            let keep = !m.is_home()
                 || m.target[TARGET.len()..].parse::<EndpointId>().ok().is_some_and(|key| view.trusts(me, key, true));
             if !keep {
                 removed.push(m.id.clone());
@@ -304,7 +330,7 @@ impl Home {
                     continue;
                 }
                 if let Some(existing) = st.machines.iter_mut().find(|m| m.id == info.id) {
-                    if !existing.via && is_target(&existing.target) {
+                    if existing.is_home() {
                         existing.host.clone_from(&info.name);
                     }
                     continue;
@@ -362,7 +388,7 @@ impl Home {
     }
 
     async fn control(&self, core: &Arc<Core>, local: &mut Local, backoff: &mut Duration) -> io::Result<()> {
-        let addr = net::control_addr(&self.addr).await?;
+        let addr = net::control_addr(&local.home).await?;
         let conn = tokio::time::timeout(Duration::from_secs(15), self.endpoint.connect(addr, HOME_ALPN))
             .await
             .map_err(error)?
@@ -390,13 +416,19 @@ impl Home {
         let follow = async {
             let mut first = true;
             loop {
-                let snapshot: Snapshot = book::read(&mut rx, book::MAX_BOOK).await?;
-                let removed = self.receive(core, local, snapshot).await?;
-                *backoff = Duration::from_secs(1);
-                if removed {
-                    return Err(removed_error());
+                match book::read(&mut rx, book::MAX_BOOK).await? {
+                    book::Control::Book(snapshot) => {
+                        if self.receive(core, local, snapshot).await? {
+                            return Err(removed_error());
+                        }
+                    }
+                    book::Control::Revoked { revoked } => {
+                        self.record_removal(core, local, revoked).await?;
+                        return Err(removed_error());
+                    }
                 }
-                if local.home != self.addr {
+                *backoff = Duration::from_secs(1);
+                if !local.home.same_transport(&self.addr) {
                     return Ok(());
                 }
                 if first {
@@ -414,13 +446,8 @@ impl Home {
         let (book, changed) = {
             let current = self.view.lock().unwrap();
             let previous = &local.snapshot.as_ref().expect("control has its enrollment book").book;
-            let book = snapshot.book.verify_update(self.addr.key, previous, current.book.revision)?;
-            snapshot.hints.retain(|key, _| book.members.contains_key(key));
-            for (key, hints) in &current.hints {
-                if book.members.contains_key(key) {
-                    snapshot.hints.entry(*key).or_insert_with(|| hints.clone());
-                }
-            }
+            let book = snapshot.book.verify_update(self.addr.key, previous)?;
+            merge_hints(&mut snapshot.hints, &current.hints, &book);
             let changed = book.revision != current.book.revision || snapshot.hints != current.hints;
             (book, changed)
         };
@@ -429,6 +456,9 @@ impl Home {
             if let Some(addr) = &book.home {
                 if !local.home.identity_matches(addr) {
                     return Err(error("the signed Home address has a different identity"));
+                }
+                if self.addr.same_transport(addr) && addr.known != local.home.known {
+                    net::add_relay_aliases(&self.endpoint, &local.home, addr).await?;
                 }
                 local.home = addr.clone();
             }
@@ -439,12 +469,26 @@ impl Home {
         Ok(removed)
     }
 
+    async fn record_removal(&self, core: &Arc<Core>, local: &mut Local, receipt: book::Revocation) -> io::Result<()> {
+        let revision = local.snapshot.as_ref().unwrap().book.verify(local.home.key)?.revision;
+        receipt.verify(local.home.key, self.endpoint.id(), revision)?;
+        self.apply(core, Book::default(), Hints::default());
+        local.revoked = Some(receipt);
+        save_current(&core.paths, local).await
+    }
+
     async fn expiry(&self, core: &Arc<Core>) -> ! {
+        let mut checked = 0;
         loop {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let view = self.view.lock().unwrap();
-            if view.book.members.values().any(|member| !member.policy.live(clock())) {
-                self.reconcile(core, view);
+            let changed = self.link_changed.notified();
+            let now = clock();
+            let deadline = self.view.lock().unwrap().book.next_expiry(checked);
+            tokio::select! {
+                _ = changed => {},
+                _ = book::until_expiry(deadline, now) => {
+                    checked = clock();
+                    self.reconcile(core, self.view.lock().unwrap());
+                }
             }
         }
     }
@@ -462,15 +506,16 @@ impl Home {
             return Err(unavailable("Home membership removed".into()));
         }
         let mut addr = EndpointAddr::new(key);
-        if !self.addr.relay_off {
-            for server in self.addr.servers() {
-                addr = addr.with_relay_url(server.relay_url().map_err(|e| unavailable(e.to_string()))?);
+        {
+            let view = self.view.lock().unwrap();
+            let home = view.book.home.as_ref().filter(|home| home.same_transport(&self.addr)).unwrap_or(&self.addr);
+            if !home.relay_off {
+                for server in home.servers() {
+                    addr = addr.with_relay_url(server.relay_url().map_err(|e| unavailable(e.to_string()))?);
+                }
             }
-        }
-        if let Some(hints) = self.view.lock().unwrap().hints.get(&key) {
-            for hint in hints {
-                if !self.addr.relay_off || net::tailnet(hint.ip()) || (self.addr.loopback() && hint.ip().is_loopback())
-                {
+            if let Some(hints) = view.hints.get(&key) {
+                for hint in hints.iter().filter(|hint| home.allows_ip(hint.ip())) {
                     addr = addr.with_ip_addr(*hint);
                 }
             }
@@ -513,35 +558,54 @@ impl Home {
     }
 }
 
-pub(crate) async fn start(core: Arc<Core>) {
-    let mut attempted = None;
-    loop {
-        match read_state::<Option<Local>>(&core.paths.state.join("home-member.json")) {
-            Ok(Some(local))
-                if local.snapshot.is_some()
-                    && attempted
-                        .as_ref()
-                        .is_none_or(|attempted| attempted != &(local.key, local.request_id, local.home.clone())) =>
-            {
-                attempted = Some((local.key, local.request_id, local.home.clone()));
-                if let Err(e) = run(&core, local).await {
-                    eprintln!("core: Home unavailable: {e}");
+pub(crate) fn reload(core: &Arc<Core>) -> io::Result<()> {
+    let mut sender = core.home_enrollment.0.lock().unwrap();
+    if let Some(sender) = sender.as_ref() {
+        sender.send_replace(());
+        return Ok(());
+    }
+    let path = core.paths.state.join("home-member.json");
+    let Some(local) = read_state::<Option<Local>>(&path)?.filter(|local| local.snapshot.is_some()) else {
+        return Ok(());
+    };
+    let (tx, mut changes) = tokio::sync::watch::channel(());
+    *sender = Some(tx);
+    let core = core.clone();
+    tokio::spawn(async move {
+        let mut next = Some(local);
+        loop {
+            if let Some(local) = next.take() {
+                match run(&core, local, &mut changes).await {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(err) => {
+                        eprintln!("core: Home unavailable: {err}");
+                        if changes.changed().await.is_err() {
+                            return;
+                        }
+                    }
                 }
             }
-            Err(e) => {
-                eprintln!("core: Home unavailable: {e}");
+            match read_state::<Option<Local>>(&path) {
+                Ok(local) => next = local.filter(|local| local.snapshot.is_some()),
+                Err(err) => eprintln!("core: Home unavailable: {err}"),
+            }
+            if next.is_none() && changes.changed().await.is_err() {
                 return;
             }
-            _ => {}
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    });
+    Ok(())
 }
 
-async fn run(core: &Arc<Core>, mut local: Local) -> io::Result<()> {
+async fn run(core: &Arc<Core>, mut local: Local, changes: &mut tokio::sync::watch::Receiver<()>) -> io::Result<bool> {
     let key = SecretKey::from_bytes(&local.key);
     let snapshot = local.snapshot.as_ref().unwrap();
     let book = snapshot.book.verify(local.home.key)?;
+    if let Some(receipt) = &local.revoked {
+        receipt.verify(local.home.key, key.public(), book.revision)?;
+        return Err(removed_error());
+    }
     let Some(member) = book.members.get(&key.public()) else {
         return Err(removed_error());
     };
@@ -549,7 +613,7 @@ async fn run(core: &Arc<Core>, mut local: Local) -> io::Result<()> {
         return Err(error("Home enrollment does not belong to this core"));
     }
     let port_file = core.paths.state.join("home-udp.json");
-    let (v4, v6) = read_state::<Option<Ports>>(&port_file)?.unwrap_or(Ports::V4(0)).numbers();
+    let Ports { v4, v6 } = read_state(&port_file)?;
     let binds: Vec<_> = net::binds(&local.home, v4, v6).await?.into_iter().map(net::free_port).collect();
     let blocked = read_state(&core.paths.state.join("home-blocked.json"))?;
     let alpns = &[CORE_ALPN, SHARED_CORE_ALPN];
@@ -564,7 +628,7 @@ async fn run(core: &Arc<Core>, mut local: Local) -> io::Result<()> {
     let port4 = sockets.iter().find(|addr| addr.is_ipv4()).map_or(0, SocketAddr::port);
     let port6 = sockets.iter().find(|addr| addr.is_ipv6()).map_or(0, SocketAddr::port);
     if (v4, v6) != (port4, port6) {
-        let ports = Ports::Dual { v4: port4, v6: port6 };
+        let ports = Ports { v4: port4, v6: port6 };
         write_atomic(&port_file, &serde_json::to_vec(&ports)?)?;
     }
     let home = Arc::new(Home {
@@ -576,34 +640,21 @@ async fn run(core: &Arc<Core>, mut local: Local) -> io::Result<()> {
     });
     *core.home.lock().unwrap() = Some(home.clone());
     home.apply(core, book, snapshot.hints.clone());
-    let enrollment_file = core.paths.state.join("home-member.json");
-    let request_id = local.request_id;
-    let raw_key = local.key;
-    let enrollment_changed = async {
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            let current: Option<Local> = read_state(&enrollment_file)?;
-            if current.is_none_or(|current| {
-                (current.key, current.request_id) != (raw_key, request_id) || current.home != home.addr
-            }) {
-                return Ok(());
-            }
-        }
-    };
     let follow = async {
         let mut backoff = Duration::from_secs(1);
         loop {
-            if let Ok(Some(snapshot)) = service::removed(&local.home, &key).await
-                && home.receive(core, &mut local, snapshot).await?
-            {
-                return Err(removed_error());
-            }
             let result = home.control(core, &mut local, &mut backoff).await;
             if result.as_ref().is_err_and(super::was_removed) {
-                return result;
+                return result.map(|()| false);
             }
-            if local.home != home.addr {
-                return Ok(());
+            if !local.home.same_transport(&home.addr) {
+                return Ok(true);
+            }
+            if result.is_err()
+                && let Ok(Some(receipt)) = service::removed(&local.home, &key).await
+            {
+                home.record_removal(core, &mut local, receipt).await?;
+                return Err(removed_error());
             }
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(Duration::from_secs(30));
@@ -611,7 +662,7 @@ async fn run(core: &Arc<Core>, mut local: Local) -> io::Result<()> {
     };
     let result = tokio::select! {
         result = follow => result,
-        result = enrollment_changed => result,
+        result = changes.changed() => Ok(result.is_ok()),
         _ = home.expiry(core) => unreachable!(),
         _ = net::watch_network(&home.endpoint) => unreachable!(),
         _ = home.clone().accept(core.clone()) => Err(error("Home endpoint stopped accepting")),

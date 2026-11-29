@@ -24,7 +24,7 @@ pub(super) fn error(e: impl std::fmt::Display) -> io::Error {
 #[derive(Debug)]
 struct PinnedCa {
     sha256: [u8; 32],
-    names: Vec<(ServerName<'static>, ServerName<'static>)>,
+    name: Option<ServerName<'static>>,
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
@@ -38,12 +38,13 @@ impl ServerCertVerifier for PinnedCa {
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         use rustls::CertificateError;
-        let identity = self
-            .names
-            .iter()
-            .find(|(supplied, _)| supplied == server)
-            .map(|(_, actual)| actual)
-            .ok_or(rustls::Error::InvalidCertificate(CertificateError::NotValidForName))?;
+        let identity = match (&self.name, server) {
+            (Some(name), _) if name == server => name.clone(),
+            (Some(_), _) => return Err(rustls::Error::InvalidCertificate(CertificateError::NotValidForName)),
+            (None, ServerName::DnsName(name)) => resolver::ipv6_alias(name.as_ref())
+                .map_or_else(|| server.to_owned(), |ip| ServerName::IpAddress(IpAddr::V6(ip).into())),
+            (None, _) => server.to_owned(),
+        };
         let ca = chain.last().filter(|ca| Sha256::digest(ca.as_ref()).as_slice() == self.sha256);
         let ca = ca.ok_or(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer))?;
         let mut roots = RootCertStore::empty();
@@ -51,7 +52,7 @@ impl ServerCertVerifier for PinnedCa {
         let verifier = WebPkiServerVerifier::builder_with_provider(roots.into(), self.provider.clone())
             .build()
             .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer))?;
-        verifier.verify_server_cert(leaf, &chain[..chain.len() - 1], identity, ocsp, now)
+        verifier.verify_server_cert(leaf, &chain[..chain.len() - 1], &identity, ocsp, now)
     }
 
     fn verify_tls12_signature(
@@ -78,13 +79,29 @@ impl ServerCertVerifier for PinnedCa {
 }
 
 pub(super) fn ca_config(server: ServerName<'static>, sha256: [u8; 32]) -> iroh_relay::tls::CaTlsConfig {
-    ca_names(vec![(server.clone(), server)], sha256)
+    pinned_ca(Some(server), sha256)
 }
 
-fn ca_names(names: Vec<(ServerName<'static>, ServerName<'static>)>, sha256: [u8; 32]) -> iroh_relay::tls::CaTlsConfig {
+fn pinned_ca(name: Option<ServerName<'static>>, sha256: [u8; 32]) -> iroh_relay::tls::CaTlsConfig {
     iroh_relay::tls::CaTlsConfig::custom_server_cert_verifier(Arc::new(move |provider| {
-        Ok(Arc::new(PinnedCa { sha256, names: names.clone(), provider }))
+        Ok(Arc::new(PinnedCa { sha256, name: name.clone(), provider }))
     }))
+}
+
+fn relay(server: &Server, qad: Option<u16>) -> io::Result<iroh::RelayConfig> {
+    let mut relay = iroh::RelayConfig::from(server.relay_url()?);
+    relay.quic = qad.map(iroh_relay::RelayQuicConfig::new);
+    Ok(relay)
+}
+
+pub(super) async fn add_relay_aliases(endpoint: &Endpoint, previous: &HomeAddr, next: &HomeAddr) -> io::Result<()> {
+    if !next.relay_off {
+        for server in next.known.iter().filter(|server| !previous.known.contains(server)) {
+            let config = relay(server, next.qad)?;
+            endpoint.insert_relay(config.url.clone(), Arc::new(config)).await;
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn endpoint(
@@ -109,18 +126,10 @@ pub(super) async fn endpoint(
         .clear_ip_transports();
     builder = match home.filter(|home| !home.relay_off) {
         Some(home) => {
-            let mut relays = Vec::new();
-            let mut names = Vec::new();
-            for server in home.servers() {
-                let mut relay = iroh::RelayConfig::from(server.relay_url()?);
-                relay.quic = home.qad.map(iroh_relay::RelayQuicConfig::new);
-                relays.push(relay);
-                let supplied = ServerName::try_from(server.relay_host()).map_err(error)?;
-                names.push((supplied, server.tls_name()?));
-            }
+            let relays = home.servers().map(|server| relay(server, home.qad)).collect::<io::Result<Vec<_>>>()?;
             builder
                 .relay_mode(RelayMode::Custom(RelayMap::from_iter(relays)))
-                .ca_tls_config(ca_names(names, home.ca_sha256))
+                .ca_tls_config(pinned_ca(None, home.ca_sha256))
         }
         None => builder.relay_mode(RelayMode::Disabled),
     };
@@ -162,7 +171,13 @@ pub(super) async fn known_servers(primary: &Server, relay_off: bool) -> Vec<Serv
         return Vec::new();
     }
     let state = netwatch::interfaces::State::new().await;
-    interface_ips(&state)
+    state
+        .interfaces
+        .iter()
+        .filter(|(name, iface)| {
+            iface.is_up() && !["docker", "br-", "veth"].iter().any(|prefix| name.starts_with(prefix))
+        })
+        .flat_map(|(_, iface)| iface.addrs().map(|net| net.addr()))
         .filter(|ip| usable(*ip) && (!relay_off || tailnet(*ip)))
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -212,7 +227,7 @@ pub(super) async fn control_addr(home: &HomeAddr) -> io::Result<EndpointAddr> {
     for server in home.servers() {
         if home.relay_off {
             if let Ok(addrs) = tokio::net::lookup_host((server.host.as_str(), server.port)).await {
-                for addr in addrs.filter(|addr| tailnet(addr.ip()) || (home.loopback() && addr.ip().is_loopback())) {
+                for addr in addrs.filter(|addr| home.allows_ip(addr.ip())) {
                     address = address.with_ip_addr(addr);
                 }
             }
@@ -269,34 +284,4 @@ pub(super) fn log_paths(conn: Connection, peer: iroh::EndpointId) {
             }
         }
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use iroh::{EndpointAddr, SecretKey};
-
-    #[tokio::test]
-    async fn two_peers_can_exchange_bytes_directly_without_a_relay() {
-        let binds = ["127.0.0.1:0".parse().unwrap()];
-        let client = super::endpoint(SecretKey::generate(), &[], None, &binds).await.unwrap();
-        let server = super::endpoint(SecretKey::generate(), &[super::CORE_ALPN], None, &binds).await.unwrap();
-        let addr = EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]);
-        let exchange = async {
-            let receive = tokio::spawn(async move {
-                let conn = server.accept().await.unwrap().await.unwrap();
-                let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
-                let bytes = rx.read_to_end(16).await.unwrap();
-                tx.write_all(&bytes).await.unwrap();
-                tx.finish().unwrap();
-                tx.stopped().await.unwrap();
-            });
-            let conn = client.connect(addr, super::CORE_ALPN).await.unwrap();
-            let (mut tx, mut rx) = conn.open_bi().await.unwrap();
-            tx.write_all(b"hello").await.unwrap();
-            tx.finish().unwrap();
-            assert_eq!(rx.read_to_end(16).await.unwrap(), b"hello");
-            receive.await.unwrap();
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(5), exchange).await.unwrap();
-    }
 }

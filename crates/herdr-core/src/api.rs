@@ -747,7 +747,7 @@ async fn machine_rename(core: Ctx<'_>, p: MachineRenameParams) -> Result<crate::
         .iter()
         .position(|m| m.name == p.machine)
         .ok_or_else(|| crate::machines::unknown(&st.machines, &p.machine))?;
-    if !st.machines[i].via && crate::home::is_target(&st.machines[i].target) {
+    if st.machines[i].is_home() {
         return Err(RpcError::new("denied", "this machine's name comes from the Home", "hc home ls"));
     }
     if p.new_name != p.machine {
@@ -769,7 +769,7 @@ async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, Rpc
         .iter()
         .position(|m| m.name == p.machine)
         .ok_or_else(|| crate::machines::unknown(&st.machines, &p.machine))?;
-    if !st.machines[i].via && crate::home::is_target(&st.machines[i].target) {
+    if st.machines[i].is_home() {
         return Err(RpcError::new("denied", "this machine is a member of the Home", "hc home rm"));
     }
     let gone = st.machines.remove(i);

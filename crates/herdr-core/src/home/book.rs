@@ -16,6 +16,7 @@ const PREFIX: &str = "herdr-home/0:";
 const BOOK_DOMAIN: &[u8] = b"herdr-home/0 book\0";
 const JOIN_DOMAIN: &[u8] = b"herdr-home/0 join\0";
 const REMOVED_DOMAIN: &[u8] = b"herdr-home/0 removed\0";
+const REVOKED_DOMAIN: &[u8] = b"herdr-home/0 revoked\0";
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -114,6 +115,17 @@ impl HomeAddr {
         self.key == other.key && self.ca_sha256 == other.ca_sha256
     }
 
+    pub fn same_transport(&self, other: &Self) -> bool {
+        self.identity_matches(other)
+            && self.server == other.server
+            && self.qad == other.qad
+            && self.relay_off == other.relay_off
+    }
+
+    pub fn allows_ip(&self, ip: IpAddr) -> bool {
+        !self.relay_off || super::net::tailnet(ip) || (self.loopback() && ip.is_loopback())
+    }
+
     pub fn loopback(&self) -> bool {
         self.servers().all(Server::loopback)
     }
@@ -156,8 +168,6 @@ pub(super) struct Member {
     pub core: Option<CoreInfo>,
     #[serde(default, skip_serializing_if = "Policy::is_default")]
     pub policy: Policy,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub multiplex: bool,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +206,9 @@ pub(super) struct Book {
 }
 
 impl Book {
+    pub fn next_expiry(&self, after: u64) -> Option<u64> {
+        self.members.values().filter_map(|member| member.policy.expires_at).filter(|&expiry| expiry > after).min()
+    }
     pub fn allows(&self, from: EndpointId, to: EndpointId, now: u64) -> bool {
         let (Some(source), Some(target)) = (self.members.get(&from), self.members.get(&to)) else { return false };
         from != to
@@ -241,7 +254,8 @@ impl SignedBook {
         Ok(book)
     }
 
-    pub fn verify_update(&self, key: EndpointId, previous: &Self, revision: u64) -> io::Result<Book> {
+    pub fn verify_update(&self, key: EndpointId, previous: &Self) -> io::Result<Book> {
+        let revision = previous.verify(key)?.revision;
         let book = self.verify(key)?;
         if book.revision < revision {
             return Err(error("Home sent an older member list"));
@@ -259,6 +273,38 @@ pub(super) type Hints = BTreeMap<EndpointId, Vec<SocketAddr>>;
 pub(super) struct Snapshot {
     pub book: SignedBook,
     pub hints: Hints,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Control {
+    Revoked { revoked: Revocation },
+    Book(Snapshot),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Revocation {
+    key: EndpointId,
+    revision: u64,
+    signature: Signature,
+}
+
+impl Revocation {
+    pub fn new(home: &SecretKey, key: EndpointId, revision: u64) -> Self {
+        let signature = home.sign(&Self::message(home.public(), key, revision));
+        Self { key, revision, signature }
+    }
+
+    fn message(home: EndpointId, key: EndpointId, revision: u64) -> Vec<u8> {
+        [REVOKED_DOMAIN, home.as_bytes(), key.as_bytes(), &revision.to_be_bytes()].concat()
+    }
+
+    pub fn verify(&self, home: EndpointId, key: EndpointId, min_revision: u64) -> io::Result<()> {
+        if self.key != key || self.revision < min_revision {
+            return Err(error("Home sent an invalid removal receipt"));
+        }
+        home.verify(&Self::message(home, self.key, self.revision), &self.signature).map_err(error)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -308,6 +354,15 @@ pub(super) fn clock() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
+pub(super) async fn until_expiry(expiry: Option<u64>, now: u64) {
+    if let Some(expiry) = expiry {
+        // Long durations may overflow the platform's monotonic clock.
+        tokio::time::sleep(std::time::Duration::from_secs(expiry.saturating_sub(now).min(86_400))).await;
+    } else {
+        std::future::pending().await
+    }
+}
+
 pub(super) async fn read<T: serde::de::DeserializeOwned>(
     input: &mut (impl AsyncReadExt + Unpin),
     limit: usize,
@@ -337,7 +392,6 @@ mod tests {
             name: name.into(),
             core: Some(CoreInfo { id: "same-core".into(), name: name.into() }),
             policy: Policy::default(),
-            multiplex: false,
         }
     }
 
@@ -359,8 +413,22 @@ mod tests {
         let a = member("a");
         let changed =
             SignedBook::new(&Book { members: BTreeMap::from([(a.key, a)]), ..Book::default() }, &signing).unwrap();
-        assert!(changed.verify_update(signing.public(), &old, 0).is_err());
-        assert!(old.verify_update(signing.public(), &old, 0).is_ok());
+        assert!(changed.verify_update(signing.public(), &old).is_err());
+        assert!(old.verify_update(signing.public(), &old).is_ok());
+        let newer = SignedBook::new(&Book { revision: 1, ..Book::default() }, &signing).unwrap();
+        assert!(old.verify_update(signing.public(), &newer).is_err());
+    }
+
+    #[test]
+    fn a_removal_receipt_is_bound_to_one_member_and_home() {
+        let home = SecretKey::generate();
+        let key = SecretKey::generate().public();
+        let other = SecretKey::generate().public();
+        let receipt = Revocation::new(&home, key, 3);
+        assert!(receipt.verify(home.public(), key, 3).is_ok());
+        assert!(receipt.verify(home.public(), other, 3).is_err());
+        assert!(receipt.verify(home.public(), key, 4).is_err());
+        assert!(receipt.verify(other, key, 3).is_err());
     }
 
     #[test]

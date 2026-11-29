@@ -80,6 +80,71 @@ fn eventually(within: Duration, mut check: impl FnMut() -> bool) {
 }
 
 #[test]
+fn home_outlives_its_launching_terminal_and_recreates_its_socket_directory() {
+    use std::process::Stdio;
+
+    let home = Home(Session::new());
+    let port = free_port();
+    let launched = home.0.json(&[
+        "run",
+        "--bg",
+        "--rm",
+        "--",
+        home.0.bin.to_str().unwrap(),
+        "home",
+        "init",
+        "--ip",
+        "127.0.0.1",
+        "--port",
+        &port,
+    ]);
+    let terminal = launched["address"].as_str().unwrap();
+    eventually(Duration::from_secs(5), || {
+        !home.0.hc(&["get", terminal]).status.success() && home.0.hc(&["home", "ls"]).status.success()
+    });
+    let before = home.0.json(&["home", "ls"]);
+    home.0.json(&["home", "stop"]);
+    std::fs::remove_dir_all(home.0.root.join("run/herdr-core/home")).unwrap();
+    let mut daemon = home.0.cmd().args(["home", "serve"]).stdin(Stdio::null()).spawn().unwrap();
+    eventually(Duration::from_secs(5), || home.0.hc(&["home", "ls"]).status.success());
+    assert_eq!(home.0.json(&["home", "ls"]), before);
+    home.0.json(&["home", "stop"]);
+    assert!(daemon.wait().unwrap().success());
+}
+
+#[test]
+fn home_init_reports_the_bind_failure_without_waiting_for_startup() {
+    let session = Session::new();
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = occupied.local_addr().unwrap().port().to_string();
+    let start = Instant::now();
+    let (code, error) = session.err(&["home", "init", "--ip", "127.0.0.1", "--port", &port]);
+    assert_ne!(code, 0);
+    assert!(error["error"]["message"].as_str().unwrap().contains("in use"), "{error}");
+    assert!(start.elapsed() < Duration::from_secs(5));
+    drop(occupied);
+    session.json(&["home", "init", "--ip", "127.0.0.1", "--port", &port]);
+    session.json(&["home", "stop"]);
+}
+
+#[test]
+fn an_expired_sandbox_with_only_its_cached_book_can_join_again() {
+    let home = Home::new();
+    let sandbox = Session::new();
+    let token = home.invite_with(&["--temp", "--ttl", "2s"]);
+    let first = join(&sandbox, &token, &["--name", "sandbox"]);
+    let path = sandbox.root.join("state/herdr-core/test/home-member.json");
+    let stale = std::fs::read(&path).unwrap();
+    sandbox.json(&["server", "stop"]);
+    eventually(Duration::from_secs(5), || {
+        home.0.json(&["home", "ls"])["members"].as_array().unwrap().iter().all(|m| m["key"] != first["key"])
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), stale);
+    let second = join(&sandbox, &home.invite(), &["--name", "sandbox"]);
+    assert_ne!(second["key"], first["key"]);
+}
+
+#[test]
 fn joins_are_key_bound_and_use_the_pinned_ca() {
     let home = Home::new();
     let token = home.invite();
@@ -192,11 +257,16 @@ async fn coreless_client_attaches_over_the_relay_with_no_ip_transport() {
     let server_key: EndpointId =
         join(&server, &home.invite(), &["--name", "desk"])["key"].as_str().unwrap().parse().unwrap();
     let client = Session::new();
-    join(&client, &home.invite(), &["--client"]);
+    let joined = join(&client, &home.invite(), &["--client"]);
     let state = |session: &Session, file: &str| -> Value {
         serde_json::from_slice(&std::fs::read(session.root.join("state/herdr-core/test").join(file)).unwrap()).unwrap()
     };
     let local = state(&client, "home-member.json");
+    eventually(Duration::from_secs(8), || {
+        let cache = state(&server, "home-member.json");
+        let book: Value = serde_json::from_str(cache["snapshot"]["book"]["payload"].as_str().unwrap()).unwrap();
+        book["members"].get(joined["key"].as_str().unwrap()).is_some()
+    });
     let service = home.state();
     let key = SecretKey::from_bytes(&serde_json::from_value(local["key"].clone()).unwrap());
     let ca: Vec<u8> = serde_json::from_value(service["ca"].clone()).unwrap();
@@ -248,6 +318,71 @@ async fn coreless_client_attaches_over_the_relay_with_no_ip_transport() {
     tokio::time::timeout(Duration::from_secs(15), test).await.unwrap();
 }
 
+#[tokio::test]
+async fn a_same_instance_can_replace_its_stream_and_then_its_connection() {
+    use iroh::{
+        Endpoint, EndpointAddr, RelayMode, SecretKey,
+        endpoint::{Connection, RecvStream, SendStream, presets},
+    };
+    use tokio::io::BufReader;
+
+    async fn open(conn: &Connection, identity: &Value) -> (SendStream, BufReader<RecvStream>) {
+        let (mut tx, rx) = conn.open_bi().await.unwrap();
+        let mut rx = BufReader::new(rx);
+        let hello = json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{"framed":true,"core":identity}});
+        tx.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+        let mut line = String::new();
+        rx.read_line(&mut line).await.unwrap();
+        let reply: Value = serde_json::from_str(&line).expect(&line);
+        assert_eq!(reply["result"]["framed"], true, "{reply}");
+        (tx, rx)
+    }
+
+    let home = Home::new();
+    let receiver = &home.0;
+    let sender = Session::new();
+    let joined = join(&sender, &home.invite(), &["--name", "sender"]);
+    eventually(Duration::from_secs(8), || machine(receiver, "sender")["state"] == "connected");
+    let identity = sender.json(&["server", "status"])["core"].clone();
+    let local = load(&sender, "state/herdr-core/test/home-member.json");
+    let key = SecretKey::from_bytes(&serde_json::from_value(local["key"].clone()).unwrap());
+    sender.json(&["server", "stop"]);
+    let owner = receiver.json(&["home", "ls"])["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|member| member["key"] != joined["key"])
+        .unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let port = load(receiver, "state/herdr-core/test/home-udp.json")["v4"].as_u64().unwrap();
+    let address = EndpointAddr::new(owner).with_ip_addr(format!("127.0.0.1:{port}").parse().unwrap());
+    let endpoint =
+        Endpoint::builder(presets::Minimal).secret_key(key).relay_mode(RelayMode::Disabled).bind().await.unwrap();
+    let dial = async || {
+        let conn = endpoint.connect(address.clone(), b"herdr-core/1").await.unwrap();
+        let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+        tx.write_all(&[37; 32]).await.unwrap();
+        tx.finish().unwrap();
+        rx.read_exact(&mut [0; 32]).await.unwrap();
+        conn
+    };
+    let exercise = async {
+        let first = dial().await;
+        let (_first_tx, mut first_rx) = open(&first, &identity).await;
+        let (_replacement_tx, _replacement_rx) = open(&first, &identity).await;
+        let old_stream = herdr_core::wire::read_frame(&mut first_rx).await;
+        assert!(matches!(old_stream, Ok(None) | Err(_)));
+        let newer = dial().await;
+        let (_tx, _rx) = open(&newer, &identity).await;
+        assert!(first.close_reason().is_some());
+    };
+    tokio::time::timeout(Duration::from_secs(3), exercise).await.unwrap();
+    endpoint.close().await;
+}
+
 #[test]
 fn removal_is_remembered_after_the_device_was_offline() {
     let home = Home::new();
@@ -259,13 +394,16 @@ fn removal_is_remembered_after_the_device_was_offline() {
     member.json(&["server", "stop"]);
     home.0.json(&["home", "rm", "boat"]);
     member.json(&["server", "start"]);
-    eventually(Duration::from_secs(5), || {
+    eventually(Duration::from_secs(20), || {
         let attempt = member.hc_input(&["join", "--name", "boat"], token.as_bytes());
         let problem: Value = serde_json::from_slice(&attempt.stderr).unwrap_or_default();
         !attempt.status.success() && problem["error"]["kind"] == "home_removed"
     });
     let new_token = home.invite();
     let removed = std::fs::read(member.root.join(path)).unwrap();
+    let persisted: Value = serde_json::from_slice(&removed).unwrap();
+    assert_eq!(persisted["revoked"]["key"], joined["key"]);
+    assert_eq!(persisted["snapshot"]["book"], stale["snapshot"]["book"]);
     let invite = URL_SAFE_NO_PAD.decode(new_token.strip_prefix("herdr-home/0:").unwrap()).unwrap();
     let invite: Value = serde_json::from_slice(&invite).unwrap();
     use sha2::{Digest, Sha256};

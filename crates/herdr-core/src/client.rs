@@ -227,18 +227,21 @@ fn spawn_with_environment(paths: &Paths, args: &[&str], log: &str, explicit: boo
     let clean = core
         && !crate::restart::has_environment(paths)
         && platform::core_environment(&mut cmd, &paths.state, !explicit);
-    // A core or holder started from inside a terminal is not that terminal's:
-    // ending the terminal must not end them.
-    cmd.args(args)
-        .env_remove(crate::sweep::VAR)
+    cmd.args(args);
+    spawn_service(cmd, &log, clean)
+}
+
+pub(crate) fn spawn_service(mut cmd: Command, log: &std::path::Path, clean: bool) -> std::io::Result<()> {
+    // Services started from a terminal must outlive that terminal.
+    cmd.env_remove(crate::sweep::VAR)
         .env_remove(crate::resume::TOKEN)
         .env_remove(platform::LOGIN_CAPTURE)
         .env(crate::sweep::RUNTIME, "1");
     #[cfg(target_os = "linux")]
-    if let Some(started) = platform::systemd::spawn(&cmd, &log, clean) {
+    if let Some(started) = platform::systemd::spawn(&cmd, log, clean) {
         return started;
     }
-    if platform::spawn_core_job(&mut cmd, &log, clean) {
+    if platform::spawn_core_job(&mut cmd, log, clean) {
         return Ok(());
     }
     let log = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
@@ -251,10 +254,21 @@ fn spawn_with_environment(paths: &Paths, args: &[&str], log: &str, explicit: boo
 const START_WAIT: Duration = Duration::from_secs(15);
 
 pub fn wait_for_socket(path: &std::path::Path, what: &str) -> Result<Stream, String> {
+    wait_for_startup(path, what, || None)
+}
+
+pub(crate) fn wait_for_startup(
+    path: &std::path::Path,
+    what: &str,
+    failure: impl Fn() -> Option<String>,
+) -> Result<Stream, String> {
     let start = Instant::now();
     loop {
         if let Ok(stream) = platform::connect(path) {
             return Ok(stream);
+        }
+        if let Some(reason) = failure() {
+            return Err(reason);
         }
         if start.elapsed() > START_WAIT {
             return Err(format!("{what} did not start within {} s", START_WAIT.as_secs()));

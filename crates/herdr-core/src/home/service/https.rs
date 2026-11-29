@@ -51,6 +51,7 @@ fn ca_params() -> CertificateParams {
     let mut ca = CertificateParams::default();
     ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    ca.distinguished_name = rcgen::DistinguishedName::new();
     ca.distinguished_name.push(DnType::CommonName, "Herdr Home CA");
     ca
 }
@@ -62,8 +63,7 @@ pub(super) fn authority() -> io::Result<(Vec<u8>, Vec<u8>)> {
 }
 
 pub(super) fn issue_leaf(state: &mut State) -> io::Result<()> {
-    let key = state.ca_key.as_deref().ok_or_else(|| error("this Home has no saved certificate authority key"))?;
-    let issuer = Issuer::new(ca_params(), KeyPair::try_from(key).map_err(error)?);
+    let issuer = Issuer::new(ca_params(), KeyPair::try_from(state.ca_key.as_slice()).map_err(error)?);
     let names = state
         .addr
         .servers()
@@ -80,7 +80,7 @@ pub(super) fn issue_leaf(state: &mut State) -> io::Result<()> {
     let cert = leaf.signed_by(&key, &issuer).map_err(error)?;
     state.cert = cert.der().to_vec();
     state.leaf_key = key.serialize_der();
-    state.leaf_expires_at = Some(leaf.not_after.unix_timestamp() as u64);
+    state.leaf_expires_at = leaf.not_after.unix_timestamp() as u64;
     Ok(())
 }
 
@@ -121,15 +121,12 @@ pub(super) async fn listen(
     tls: &rustls::ServerConfig,
     binds: &[SocketAddr],
     qad: Option<u16>,
-) -> io::Result<(Vec<TcpListener>, RelayService, Option<Server>)> {
+) -> io::Result<(Vec<TcpListener>, RelayService, Vec<Server>)> {
     let mut http = Vec::new();
     for bind in binds {
         match listener(*bind) {
             Ok(listener) => http.push(listener),
-            Err(err)
-                if bind.is_ipv6()
-                    && binds.iter().any(SocketAddr::is_ipv4)
-                    && err.kind() == io::ErrorKind::AddrNotAvailable => {}
+            Err(err) if bind.is_ipv6() && binds.iter().any(SocketAddr::is_ipv4) && platform_ipv6_absent(&err) => {}
             Err(err) => return Err(err),
         }
     }
@@ -141,22 +138,35 @@ pub(super) async fn listen(
         shared,
         Arc::new(Metrics::default()),
     );
-    let qad = if let Some(port) = qad {
+    let qad = if let Some(port) = qad { address_discovery(tls, &http, port).await? } else { Vec::new() };
+    Ok((http, relay, qad))
+}
+
+fn platform_ipv6_absent(err: &io::Error) -> bool {
+    matches!(err.kind(), io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported)
+        || crate::platform::address_family_unavailable(err)
+}
+
+async fn address_discovery(tls: &rustls::ServerConfig, http: &[TcpListener], port: u16) -> io::Result<Vec<Server>> {
+    let mut binds = http.iter().map(TcpListener::local_addr).collect::<io::Result<Vec<_>>>()?;
+    binds.sort_by_key(SocketAddr::is_ipv4);
+    let mut servers = Vec::new();
+    for mut bind in binds {
+        bind.set_port(port);
+        let dual_stack = bind.is_ipv6()
+            && bind.ip().is_unspecified()
+            && socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+                .is_ok_and(|socket| socket.set_only_v6(false).is_ok());
         let mut config = ServerConfig::default();
-        let ip = binds
-            .iter()
-            .find(|addr| addr.is_ipv6())
-            .or_else(|| binds.first())
-            .map(SocketAddr::ip)
-            .ok_or_else(|| error("no addresses for the Home listener"))?;
-        let mut quic = QuicConfig::new(SocketAddr::new(ip, port));
+        let mut quic = QuicConfig::new(bind);
         quic.server_config = Some(tls.clone());
         config.quic = Some(quic);
-        Some(Server::spawn(config).await.map_err(error)?)
-    } else {
-        None
-    };
-    Ok((http, relay, qad))
+        servers.push(Server::spawn(config).await.map_err(error)?);
+        if dual_stack {
+            break;
+        }
+    }
+    Ok(servers)
 }
 
 fn listener(bind: SocketAddr) -> io::Result<TcpListener> {
@@ -227,13 +237,16 @@ async fn dispatch(req: Request<Incoming>, shared: &Shared, relay: RelayService) 
             let Ok(Ok(body)) = body else { return response(StatusCode::BAD_REQUEST, "invalid Home request") };
             let body = body.to_bytes();
             let result = if joining {
-                serde_json::from_slice(&body).map_err(error).and_then(|request| shared.enroll(request).map(Some))
+                serde_json::from_slice(&body)
+                    .map_err(error)
+                    .and_then(|request| shared.enroll(request))
+                    .and_then(|snapshot| serde_json::to_vec(&snapshot).map(Some).map_err(error))
             } else {
-                serde_json::from_slice(&body).map_err(error).and_then(|probe| shared.removed(probe))
+                serde_json::from_slice(&body).map_err(error).and_then(|probe| {
+                    shared.removed(probe).map(|receipt| serde_json::to_vec(&receipt).map_err(error)).transpose()
+                })
             };
-            match result
-                .and_then(|snapshot| snapshot.map(|snapshot| serde_json::to_vec(&snapshot).map_err(error)).transpose())
-            {
+            match result {
                 Ok(Some(bytes)) => response(StatusCode::OK, bytes),
                 Ok(None) => response(StatusCode::NOT_FOUND, "not found"),
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => response(StatusCode::GONE, e.to_string()),
@@ -259,7 +272,7 @@ pub(super) async fn enroll(home: &HomeAddr, request: Enroll) -> io::Result<Snaps
     }
 }
 
-pub(super) async fn removed(home: &HomeAddr, probe: RemovalProbe) -> io::Result<Option<Snapshot>> {
+pub(super) async fn removed(home: &HomeAddr, probe: RemovalProbe) -> io::Result<Option<super::Revocation>> {
     let (status, body) = post(home, "/removed", &probe).await?;
     match status {
         StatusCode::OK => Ok(Some(serde_json::from_slice(&body)?)),
@@ -290,10 +303,10 @@ async fn post_to(
     let name = server.tls_name()?;
     let tls =
         ca_config(name.clone(), home.ca_sha256).client_config(iroh_relay::tls::default_provider()).map_err(error)?;
-    let stream = if home.relay_off && !home.loopback() {
+    let stream = if home.relay_off {
         let addresses: Vec<_> = tokio::net::lookup_host((server.host.as_str(), server.port))
             .await?
-            .filter(|address| super::net::tailnet(address.ip()))
+            .filter(|address| home.allows_ip(address.ip()))
             .collect();
         TcpStream::connect(addresses.as_slice()).await?
     } else {
@@ -323,6 +336,35 @@ mod tests {
     use super::*;
     use rustls::pki_types::ServerName;
     use std::net::IpAddr;
+
+    #[test]
+    fn the_ca_has_one_home_common_name() {
+        let params = ca_params();
+        let mut names = params.distinguished_name.iter();
+        assert_eq!(names.next(), Some((&DnType::CommonName, &rcgen::DnValue::Utf8String("Herdr Home CA".into()))));
+        assert!(names.next().is_none());
+    }
+
+    #[tokio::test]
+    async fn address_discovery_uses_the_bound_http_families() {
+        let state = State::new(super::super::Server::new("localhost".into(), 443).unwrap(), None, false).unwrap();
+        let (tls, _) = server_tls(&state).unwrap();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = udp.local_addr().unwrap().port();
+        drop(udp);
+        let v4 = listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let one = address_discovery(&tls, &[v4], port).await.unwrap();
+        assert_eq!(one[0].quic_addr(), Some(format!("127.0.0.1:{port}").parse().unwrap()));
+        drop(one);
+
+        if let Ok(v6) = listener("[::1]:0".parse().unwrap()) {
+            let v4 = listener("127.0.0.1:0".parse().unwrap()).unwrap();
+            let two = address_discovery(&tls, &[v4, v6], 0).await.unwrap();
+            assert_eq!(two.len(), 2);
+            assert!(two[0].quic_addr().unwrap().is_ipv6());
+            assert!(two[1].quic_addr().unwrap().is_ipv4());
+        }
+    }
 
     #[tokio::test]
     async fn the_pinned_ca_still_requires_the_correct_ip_san() {

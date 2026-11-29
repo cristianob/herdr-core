@@ -204,7 +204,9 @@ addresses as SSH machines. The Home forwards encrypted traffic when peers
 cannot connect directly.
 
 Run `hc home ls`, `hc home invite`, and `hc home rm <name>` locally as the
-user running the Home. These commands work with its core stopped.
+user running the Home. These commands work with its core stopped. Anyone
+with a shell as that OS user can manage the Home. Run untrusted sandboxes
+under a separate OS account.
 `hc home access <name> --inbound <everyone|nobody|names>` sets who can open
 terminals on that machine. Use comma-separated names to select members.
 `--outbound off` keeps a member from opening terminals on other machines.

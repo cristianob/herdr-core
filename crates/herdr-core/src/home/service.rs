@@ -1,5 +1,6 @@
 use super::book::{
-    self, Book, Enroll, Hints, HomeAddr, Inbound, Invite, Policy, RemovalProbe, Server, SignedBook, Snapshot, clock,
+    self, Book, Control, Enroll, Hints, HomeAddr, Inbound, Invite, Policy, RemovalProbe, Revocation, Server,
+    SignedBook, Snapshot, clock,
 };
 use super::net::{self, HOME_ALPN, error};
 use crate::paths::{Paths, write_secret};
@@ -18,9 +19,15 @@ use std::time::Duration;
 
 mod https;
 
+const START_ERROR: &str = "HC_HOME_START_ERROR";
+const START_SOCKET: &str = "HC_HOME_START_SOCKET";
+
 #[derive(Subcommand)]
 pub enum HomeCmd {
     /// Create and start a Home on this machine.
+    #[command(
+        after_help = "Anyone with a shell as the OS user running Home can manage it. Run untrusted sandboxes under a separate OS account."
+    )]
     Init {
         /// IPv4 or IPv6 address clients will use.
         #[arg(long, required_unless_present = "host", conflicts_with = "host")]
@@ -124,7 +131,7 @@ impl Location {
             .filter(|value| !value.is_empty())
             .map_or_else(|| platform::data_dirs().0, PathBuf::from);
         let state = root.join("herdr-home");
-        let socket = platform::home_endpoint(&state);
+        let socket = std::env::var_os(START_SOCKET).map_or_else(|| platform::home_endpoint(&state), PathBuf::from);
         Self { state, socket }
     }
 }
@@ -136,10 +143,8 @@ struct State {
     cert: Vec<u8>,
     ca: Vec<u8>,
     leaf_key: Vec<u8>,
-    #[serde(default)]
-    ca_key: Option<Vec<u8>>,
-    #[serde(default)]
-    leaf_expires_at: Option<u64>,
+    ca_key: Vec<u8>,
+    leaf_expires_at: u64,
     book: Book,
     invites: BTreeMap<String, Redemption>,
     #[serde(default)]
@@ -294,18 +299,12 @@ impl Shared {
         Ok(key)
     }
 
-    fn removed(&self, probe: RemovalProbe) -> io::Result<Option<Snapshot>> {
+    fn removed(&self, probe: RemovalProbe) -> Option<Revocation> {
         let state = self.lock();
         if !state.revoked.contains(&probe.key) || !probe.proves_key(state.addr.key) {
-            return Ok(None);
+            return None;
         }
-        self.removal_snapshot(&state).map(Some)
-    }
-
-    fn removal_snapshot(&self, state: &State) -> io::Result<Snapshot> {
-        let book = Book { revision: state.book.revision, ..Book::default() };
-        let book = SignedBook::new(&book, &SecretKey::from_bytes(&state.key))?;
-        Ok(Snapshot { book, hints: Default::default() })
+        Some(state.removal_receipt(probe.key))
     }
 
     fn expire(&self) -> io::Result<Vec<EndpointId>> {
@@ -316,6 +315,28 @@ impl Shared {
             self.revoke(&mut state, &expired)?;
         }
         Ok(expired)
+    }
+
+    async fn expire_members(&self, relay: &iroh_relay::server::http_server::RelayService) -> ! {
+        let mut changes = self.updates.subscribe();
+        loop {
+            changes.borrow_and_update();
+            let now = clock();
+            let deadline = {
+                let state = self.lock();
+                state.book.members.values().filter_map(|member| member.policy.expires_at).min()
+            };
+            tokio::select! {
+                _ = changes.changed() => {},
+                _ = book::until_expiry(deadline, now) => match self.expire() {
+                    Ok(keys) => keys.into_iter().for_each(|key| kick_removed(relay, key)),
+                    Err(e) => {
+                        eprintln!("Home: cannot remove expired memberships: {e}");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                },
+            }
+        }
     }
 
     fn revoke(&self, state: &mut State, keys: &[EndpointId]) -> io::Result<()> {
@@ -367,9 +388,6 @@ impl Shared {
         };
         let known = net::known_servers(&primary, relay_off).await;
         let mut state = self.lock();
-        if state.ca_key.is_none() {
-            return Ok(());
-        }
         let mut next = state.clone();
         if next.set_known(known) || next.renewal_due() {
             https::issue_leaf(&mut next)?;
@@ -381,12 +399,12 @@ impl Shared {
 
     async fn control(&self, conn: &iroh::endpoint::Connection) -> io::Result<()> {
         let id = conn.remote_id();
-        let (is_core, already_removed) = {
+        let is_core = {
             let state = self.lock();
             if !state.revoked.contains(&id) && !state.book.members.contains_key(&id) {
                 return Err(error("unknown member"));
             }
-            (state.book.members.get(&id).is_some_and(|member| member.core.is_some()), state.revoked.contains(&id))
+            state.book.members.get(&id).is_some_and(|member| member.core.is_some())
         };
         let (mut tx, mut rx) =
             tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await.map_err(error)?.map_err(error)?;
@@ -407,14 +425,16 @@ impl Shared {
         let push = async {
             let mut updates = self.updates.subscribe();
             loop {
-                let (snapshot, removed) = {
+                let message = {
                     let state = self.lock();
-                    let snapshot =
-                        if already_removed { self.removal_snapshot(&state)? } else { self.snapshot(&state)? };
-                    (snapshot, state.revoked.contains(&id))
+                    if state.revoked.contains(&id) {
+                        Control::Revoked { revoked: state.removal_receipt(id) }
+                    } else {
+                        Control::Book(self.snapshot(&state)?)
+                    }
                 };
-                book::write(&mut tx, &snapshot).await?;
-                if removed {
+                book::write(&mut tx, &message).await?;
+                if matches!(message, Control::Revoked { .. }) {
                     let _ = tx.finish();
                     let _ = tokio::time::timeout(Duration::from_millis(400), tx.stopped()).await;
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Home membership removed"));
@@ -430,7 +450,7 @@ fn kick_removed(relay: &iroh_relay::server::http_server::RelayService, key: Endp
     let relay = relay.clone();
     tokio::spawn(async move {
         // Give the already-authenticated control stream a chance to deliver
-        // the signed removal book. New relay handshakes are denied immediately.
+        // the signed receipt. New relay handshakes are denied immediately.
         tokio::time::sleep(Duration::from_millis(500)).await;
         relay.clients().disconnect(key, None);
     });
@@ -466,8 +486,8 @@ impl State {
             cert: Vec::new(),
             ca,
             leaf_key: Vec::new(),
-            ca_key: Some(ca_key),
-            leaf_expires_at: None,
+            ca_key,
+            leaf_expires_at: 0,
             book: Book::default(),
             invites: BTreeMap::new(),
             revoked: BTreeSet::new(),
@@ -478,7 +498,11 @@ impl State {
     }
 
     fn renewal_due(&self) -> bool {
-        self.leaf_expires_at.is_some_and(|expires| expires <= clock() + 7 * 86_400)
+        self.leaf_expires_at <= clock() + 7 * 86_400
+    }
+
+    fn removal_receipt(&self, key: EndpointId) -> Revocation {
+        Revocation::new(&SecretKey::from_bytes(&self.key), key, self.book.revision)
     }
 
     fn set_known(&mut self, known: Vec<Server>) -> bool {
@@ -535,8 +559,12 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
     let file = location.state.join("home.json");
     match cmd {
         HomeCmd::Serve => {
-            runtime()?.block_on(serve(location))?;
-            Ok(Value::Null)
+            let startup_failure = std::env::var_os(START_ERROR).map(PathBuf::from);
+            let result = runtime().and_then(|runtime| runtime.block_on(serve(location)));
+            if let (Err(reason), Some(path)) = (&result, startup_failure) {
+                let _ = write_secret(&path, reason.to_string().as_bytes());
+            }
+            result.map(|()| Value::Null)
         }
         HomeCmd::Init { ip, host, port, qad_port, relay_off } => {
             let paths = Paths::from_env().map_err(|e| error(e.message))?;
@@ -550,15 +578,7 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
             let _init = lock_file(location.state.join("init.lock"))?;
             let mut state = match std::fs::read(&file) {
                 Ok(bytes) => serde_json::from_slice::<State>(&bytes)?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    match std::fs::read(paths.state.join("home/home.json")) {
-                        Ok(bytes) => serde_json::from_slice(&bytes)?,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                            State::new(server.clone(), qad_port, relay_off)?
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => State::new(server.clone(), qad_port, relay_off)?,
                 Err(e) => return Err(e),
             };
             if platform::connect(&location.socket).is_ok() {
@@ -574,18 +594,25 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
                 state.addr.qad = qad_port;
                 state.addr.relay_off = relay_off;
                 let changed = state.set_known(known);
-                if readdressed || (state.ca_key.is_some() && (changed || state.renewal_due())) {
+                if readdressed || changed || state.renewal_due() {
                     https::issue_leaf(&mut state)?;
                 }
                 state.include_owner(&file, &paths)?;
                 drop(_running);
-                let log =
-                    std::fs::OpenOptions::new().create(true).append(true).open(location.state.join("home.log"))?;
+                let startup_failure = location.state.join("start-error");
+                match std::fs::remove_file(&startup_failure) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
                 let mut cmd = std::process::Command::new(std::env::current_exe()?);
-                cmd.args(["home", "serve"]);
-                platform::spawn_detached(cmd, log, false)?;
+                cmd.args(["home", "serve"]).env(START_SOCKET, &location.socket).env(START_ERROR, &startup_failure);
+                crate::client::spawn_service(cmd, &location.state.join("home.log"), false)?;
+                crate::client::wait_for_startup(&location.socket, "Home", || {
+                    std::fs::read_to_string(&startup_failure).ok()
+                })
+                .map_err(error)?;
             }
-            crate::client::wait_for_socket(&location.socket, "Home").map_err(error)?;
             Ok(
                 json!({"listening": server, "qad_port": qad_port, "relay_off": relay_off, "designated_core": state.designated}),
             )
@@ -654,6 +681,8 @@ fn manage(location: &Location, request: Value) -> io::Result<Value> {
 }
 
 async fn serve(location: Location) -> io::Result<()> {
+    platform::private_dir(&location.state)?;
+    platform::private_dir(location.socket.parent().expect("socket has a parent"))?;
     let _running = lock_file(location.state.join("home.lock"))?;
     if platform::connect(&location.socket).is_ok() {
         return Err(error("another Home is already listening on this socket"));
@@ -684,7 +713,8 @@ async fn serve(location: Location) -> io::Result<()> {
     let mut local = AsyncListener::serve(AsyncListener::bind(&location.socket)?)?;
     let stop = Arc::new(tokio::sync::Notify::new());
     let mut tasks = tokio::task::JoinSet::new();
-    let mut expiry = tokio::time::interval(Duration::from_millis(250));
+    let expiry = shared.expire_members(&relay);
+    tokio::pin!(expiry);
     let mut certificates = tokio::time::interval(Duration::from_secs(60));
     let result = loop {
         tokio::select! {
@@ -711,10 +741,7 @@ async fn serve(location: Location) -> io::Result<()> {
                 tasks.spawn(https::connection(stream, shared.clone(), relay.clone(), https::acceptor(&tls)));
             }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
-            _ = expiry.tick() => match shared.expire() {
-                Ok(keys) => keys.into_iter().for_each(|key| kick_removed(&relay, key)),
-                Err(e) => eprintln!("Home: cannot remove expired memberships: {e}"),
-            },
+            _ = &mut expiry => unreachable!(),
             _ = certificates.tick() => {
                 if let Err(e) = shared.refresh_leaf(&leaf).await { eprintln!("Home: cannot renew its certificate: {e}"); }
             },
@@ -778,7 +805,7 @@ pub(super) async fn enroll(addr: &HomeAddr, request: Enroll) -> io::Result<Snaps
     tokio::time::timeout(Duration::from_secs(10), https::enroll(addr, request)).await.map_err(error)?
 }
 
-pub(super) async fn removed(addr: &HomeAddr, key: &SecretKey) -> io::Result<Option<Snapshot>> {
+pub(super) async fn removed(addr: &HomeAddr, key: &SecretKey) -> io::Result<Option<Revocation>> {
     let probe = RemovalProbe::new(addr.key, key);
     tokio::time::timeout(Duration::from_secs(3), https::removed(addr, probe)).await.map_err(error)?
 }

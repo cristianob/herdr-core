@@ -236,13 +236,7 @@ pub fn view(st: &State, m: &Machine) -> MachineView {
         Some(LineState::NeedsUpdate { since_ms }) => ("needs_update", Some(*since_ms), None),
         Some(LineState::Unreachable { since_ms, why }) => ("unreachable", Some(*since_ms), Some(why.clone())),
     };
-    MachineView {
-        machine: m.clone(),
-        home: !m.via && crate::home::is_target(&m.target),
-        state: state.into(),
-        since_ms,
-        why,
-    }
+    MachineView { machine: m.clone(), home: m.is_home(), state: state.into(), since_ms, why }
 }
 
 fn reconnect_max() -> Duration {
@@ -310,7 +304,7 @@ async fn supervise(core: Arc<Core>, id: String) {
             core.changed.notify_waiters();
         };
         let hello = json!({"framed": true, "core": core.info, "calls_you": m.name, "features": crate::api::FEATURES});
-        let dialed = if !m.via && crate::home::is_target(&m.target) {
+        let dialed = if m.is_home() {
             let home = core.home.lock().unwrap().clone();
             match home {
                 Some(home) => home.dial(&core, &m, hello).await,
@@ -757,13 +751,7 @@ pub(crate) fn forget_home_peers(core: &Core, st: &mut State, permitted: &std::co
 pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) -> bool {
     let (Some(id), Some(name)) = (hello["core"]["id"].as_str(), hello["core"]["name"].as_str()) else { return true };
     let mut st = core.lock();
-    if conn.home
-        && (id == core.info.id
-            || st
-                .machines
-                .iter()
-                .any(|machine| machine.id == id && (machine.via || !crate::home::is_target(&machine.target))))
-    {
+    if conn.home && (id == core.info.id || st.machines.iter().any(|machine| machine.id == id && !machine.is_home())) {
         return false;
     }
     let (frames, mut out) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -863,12 +851,16 @@ pub fn orphaned_afar(core: &Core, st: &mut State, parent: u32) {
 /// From a peer: its terminal `parent` finished. Children here that asked to
 /// die with it end.
 pub async fn orphaned(core: &Arc<Core>, conn: Option<&Arc<Conn>>, params: &Value) -> Result<Value, RpcError> {
-    let from_peer = conn.is_some_and(|c| core.lock().peer_lines.values().any(|(k, _)| *k == conn_key(c)));
-    let Some(address) = params["parent"].as_str().filter(|_| from_peer).and_then(|p| peer_address(core, p)) else {
-        return Err(RpcError::new("denied", "only a core that dialed in says its terminals finished", ""));
-    };
+    let denied = || RpcError::new("denied", "only a core that dialed in says its terminals finished", "");
+    let (id, terminal) = params["parent"].as_str().and_then(|parent| parent.split_once('/')).ok_or_else(denied)?;
+    let caller = conn.map(conn_key).ok_or_else(denied)?;
     let kids: Vec<u32> = {
         let mut st = core.lock();
+        if st.peer_lines.get(id).is_none_or(|(key, _)| *key != caller) {
+            return Err(denied());
+        }
+        let peer = st.peers.get(id).ok_or_else(denied)?;
+        let address = format!("{}/{terminal}", peer.name);
         let kids: Vec<u32> = st
             .reg
             .terminals

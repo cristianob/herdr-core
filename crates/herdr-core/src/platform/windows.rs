@@ -387,6 +387,11 @@ pub(crate) fn home_endpoint(state: &Path) -> PathBuf {
     run.join(format!("home-{prefix}{suffix}"))
 }
 
+pub(crate) fn address_family_unavailable(err: &io::Error) -> bool {
+    const WSAEAFNOSUPPORT: i32 = 10047;
+    err.raw_os_error() == Some(WSAEAFNOSUPPORT)
+}
+
 pub(crate) fn open_secret_temp(path: &Path) -> io::Result<File> {
     use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL};
     match std::fs::remove_file(path) {

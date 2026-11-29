@@ -101,7 +101,9 @@ pub fn serve() -> io::Result<()> {
             tokio::spawn(core.clone().run_jobs(jobs));
         }
         crate::remote::start_all(&core);
-        tokio::spawn(crate::home::start(core.clone()));
+        if let Err(err) = crate::home::reload(&core) {
+            eprintln!("core: Home unavailable: {err}");
+        }
         tokio::spawn(core.clone().watch_foreground());
         tokio::spawn(core.clone().save_when_due());
         tokio::spawn(core.clone().expire_image_answers());
@@ -272,7 +274,11 @@ pub(crate) async fn serve_home_peer(
     use tokio::io::AsyncReadExt;
     let mut read = BufReader::new(rx);
     let mut line = String::new();
-    tokio::time::timeout(std::time::Duration::from_secs(5), (&mut read).take(65_536).read_line(&mut line)).await??;
+    let mut bounded = (&mut read).take(65_536);
+    tokio::select! {
+        read = tokio::time::timeout(std::time::Duration::from_secs(5), bounded.read_line(&mut line)) => { read??; }
+        () = peer.closed() => return Ok(()),
+    }
     let message: Value = serde_json::from_str(&line)?;
     let mut params = message["params"].clone();
     let core_id = params["core"]["id"].as_str();
@@ -618,6 +624,10 @@ async fn handle(
     let home = conn.is_some_and(|conn| conn.home);
     let route = crate::remote::route(core, method, &params);
     let result = match route {
+        _ if method == "home.reload" => match plain {
+            Some(_) => crate::home::reload(core).map(|()| Value::Null).map_err(|e| RpcError::internal(e.to_string())),
+            None => Err(RpcError::new("denied", "Home reload requires the local control socket", "")),
+        },
         Ok(Some(_)) if home => Err(RpcError::new("denied", "a Home line can only reach this core", "")),
         _ if home && (method == "hello" || (method.starts_with("machine.") && method != "machine.exec")) => {
             Err(RpcError::new("denied", "this method is unavailable over a Home line", ""))

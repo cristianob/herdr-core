@@ -41,6 +41,10 @@ pub struct Machine {
 }
 
 impl Machine {
+    pub fn is_home(&self) -> bool {
+        !self.via && crate::home::is_target(&self.target)
+    }
+
     pub fn reach(&self) -> Reach<'_> {
         Reach { target: &self.target, via: self.via }
     }
@@ -99,7 +103,7 @@ pub fn unknown(machines: &[Machine], name: &str) -> crate::rpc::RpcError {
 }
 
 pub fn save(state: &Path, machines: &[Machine]) {
-    let ssh: Vec<_> = machines.iter().filter(|m| m.via || !crate::home::is_target(&m.target)).collect();
+    let ssh: Vec<_> = machines.iter().filter(|m| !m.is_home()).collect();
     let bytes = serde_json::to_vec_pretty(&ssh).expect("machines serialize");
     if let Err(e) = crate::paths::write_atomic(&state.join("machines.json"), &bytes) {
         let _ = writeln!(io::stderr(), "core: cannot save machines: {e}");

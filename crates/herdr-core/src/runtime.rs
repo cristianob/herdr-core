@@ -24,6 +24,7 @@ use persistence::RegistryWriter;
 pub struct Core {
     pub info: CoreInfo,
     pub(crate) home: Mutex<Option<Arc<crate::home::Home>>>,
+    pub(crate) home_enrollment: crate::home::Enrollment,
     pub login_session: Option<platform::LoginSession>,
     pub started: Instant,
     pub stop: Notify,
@@ -190,6 +191,7 @@ impl Core {
         let core = Arc::new(Core {
             info,
             home: Default::default(),
+            home_enrollment: Default::default(),
             login_session: platform::login_session(),
             started: Instant::now(),
             stop: Notify::new(),

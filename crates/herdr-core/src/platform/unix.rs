@@ -166,6 +166,10 @@ pub(crate) fn home_endpoint(state: &Path) -> PathBuf {
     run.join("home").join("control.sock")
 }
 
+pub(crate) fn address_family_unavailable(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(libc::EAFNOSUPPORT)
+}
+
 pub(crate) fn open_secret_temp(path: &Path) -> io::Result<File> {
     open_state_temp(path)
 }

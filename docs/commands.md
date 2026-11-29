@@ -300,6 +300,8 @@ Options:
       --qad-port <QAD_PORT>  Optional UDP port for QUIC address discovery
       --relay-off            Use a Tailscale network without running a relay
   -h, --help                 Print help
+
+Anyone with a shell as the OS user running Home can manage it. Run untrusted sandboxes under a separate OS account.
 ```
 
 ## hc home invite

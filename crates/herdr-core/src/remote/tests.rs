@@ -4,6 +4,36 @@ use crate::paths::Paths;
 use std::sync::atomic::AtomicBool;
 
 #[tokio::test]
+async fn orphan_notifications_require_the_parent_cores_current_connection() {
+    let root = crate::test_tmp().join(format!("hc-orphan-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let parent = Arc::new(Conn::default());
+    let neighbor = Arc::new(Conn::default());
+    for (conn, id, name) in [(&parent, "parent-id", "parent"), (&neighbor, "neighbor-id", "neighbor")] {
+        assert!(peer_joined(&core, conn, &json!({"core": {"id": id, "name": name}})));
+    }
+    let notice = json!({"parent": "parent-id/t3"});
+    assert_eq!(orphaned(&core, Some(&neighbor), &notice).await.unwrap_err().kind, "denied");
+    assert!(orphaned(&core, Some(&parent), &notice).await.is_ok());
+    let replacement = Arc::new(Conn::default());
+    assert!(peer_joined(&core, &replacement, &json!({"core": {"id": "parent-id", "name": "parent"}})));
+    assert_eq!(orphaned(&core, Some(&parent), &notice).await.unwrap_err().kind, "denied");
+    assert!(orphaned(&core, Some(&replacement), &notice).await.is_ok());
+    for conn in [&neighbor, &replacement] {
+        peer_left(&core, conn);
+    }
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn removing_or_replacing_a_machine_drops_its_status_poll() {
     for replacement in [false, true] {
         let root = std::path::PathBuf::from(format!("/var/tmp/hc-poll-{}", crate::platform::random_hex()));

@@ -17,13 +17,14 @@ Verify the last certificate in the presented chain against `ca_sha256` and
 verify the leaf using that root and an IP or DNS SAN matching the invite.
 If DNS or DNS64 changes the address used to connect, keep the invite host
 as the TLS identity.
+For an IPv6 literal, iroh 1.5 relay URLs use the synthetic hostname
+`ip6-<32 lowercase hexadecimal digits>.herdr-home.invalid`. Resolve that
+hostname to its encoded IPv6 address and verify the corresponding IP SAN.
 
 Post JSON with `token`, `member`, and `signature`. A member has `key`,
 `name`, and `core`, which is a `{id,name}` object for a terminal core and
 `null` for a client. Sign `herdr-home/0 join\0` followed by compact JSON
-`[home.key,token,member]`, with member fields in the order above. A core
-that supports sharing a connection adds `"multiplex":true` after `core`.
-Clients leave this field absent. The
+`[home.key,token,member]`, with member fields in the order above. The
 signature is the 64 Ed25519 bytes as a JSON array. Save the key before
 sending. The same key can retry during the ten-minute invite window.
 
@@ -50,27 +51,31 @@ Inbound is `"everyone"`, `"nobody"`, or `{"selected":[<member keys>]}`,
 with everyone as the default. Require both sides' permission when opening
 a connection. End access at expiry even without a control connection.
 
-Removal delivers a signed snapshot omitting the removed key before control
-closes with QUIC application code 2. An offline member can send
+Removal delivers a message with a `revoked` field before control
+closes with QUIC application code 2. After the control connection fails, a member can send
 `POST /removed` with `key` and the 64 signature bytes over the ASCII
 domain `herdr-home/0 removed\0` followed by the 32 raw bytes of the Home
-endpoint ID. A valid request from a removed key returns a snapshot with
-an empty signed book at the current revision. Other requests receive 404.
-Persist a verified removal and close peer connections. `POST /join`
+endpoint ID. A valid request from a removed key returns the same signed
+receipt found in the control message's `revoked` field. Other requests receive 404.
+The receipt holds `key`, `revision`, and `signature`. Verify the signature against
+`home.key` over the ASCII domain `herdr-home/0 revoked\0`, the 32 raw bytes of
+the Home key, the 32 raw bytes of the removed key and the revision as a
+big-endian `u64`. Require your key and a revision at least as recent as the
+last verified book. Persist the receipt and close peer connections. `POST /join`
 returns HTTP 410 for a removed key using a valid invitation. A removed key
 cannot enroll again.
 
 ## Core connection
 
-Connect to the target member's key over iroh ALPN `herdr-core/0` and open one
-bidirectional stream. The first message is a newline-terminated JSON-RPC
+Coreless clients connect to the target member's key over iroh ALPN `herdr-core/0`
+and open one bidirectional stream. The first message is a newline-terminated JSON-RPC
 `hello` with a request ID and `params.framed: true`. A joining client leaves
 `params.core` absent. A terminal core sends its normal `core` object and its
 `id` must match the signed member book. Check the target core's ID in the
 hello reply. After a successful reply the stream uses the same frames as
 `hc connect`. See [the wire format](../schema/README.md#framed-mode).
 
-Two cores with `multiplex:true` in the signed book use `herdr-core/1`.
+Two cores use `herdr-core/1`.
 On the first bidirectional stream, both cores send a 32-byte random
 instance ID and finish their side of the stream. Each core generates this
 ID when it starts its endpoint. A new instance replaces a stale connection.
@@ -79,3 +84,7 @@ authorized direction, with a separate hello on each stream. Either
 authorized core may dial. If both dial, the connection initiated by the
 lower endpoint ID wins. Ending access in one direction closes its stream.
 Removing the member or blocking it locally closes the connection.
+
+Anyone with a shell as the OS user that runs Home can use its local management
+socket, even with the designated terminal core stopped. Run untrusted sandboxes
+under a separate OS account.

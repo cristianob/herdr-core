@@ -6,7 +6,7 @@ mod member;
 mod net;
 mod service;
 
-pub(crate) use member::{Home, Peer, identity_available, is_target, start};
+pub(crate) use member::{Enrollment, Home, Peer, identity_available, is_target, reload};
 pub use service::{HomeCmd, Join, join, run};
 
 pub(crate) async fn peer_closed(peer: Option<&Peer>) {

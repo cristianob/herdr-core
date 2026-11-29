@@ -60,7 +60,7 @@ impl Peer {
 
 impl View {
     fn shared_peer(&self, me: EndpointId, key: EndpointId) -> bool {
-        [me, key].into_iter().all(|key| self.book.members.get(&key).is_some_and(|m| m.core.is_some() && m.multiplex))
+        [me, key].into_iter().all(|key| self.book.members.get(&key).is_some_and(|m| m.core.is_some()))
     }
 
     fn shared_conn(&self, key: EndpointId) -> Option<Connection> {
@@ -137,7 +137,7 @@ impl Home {
         }
         if let Some(previous) = view.shared_conn(key) {
             // Both sides use the same tie-break if their permission updates cross.
-            if view.shared[&key].instance == instance && ((me < key) != outgoing || previous.side() == conn.side()) {
+            if view.shared[&key].instance == instance && previous.side() != conn.side() && (me < key) != outgoing {
                 conn.close(0u32.into(), b"Home peer already connected");
                 return Ok(false);
             }
@@ -167,31 +167,22 @@ impl Home {
         let prefer_until = tokio::time::Instant::now() + Duration::from_millis(500);
         loop {
             let changed = self.link_changed.notified();
-            let (shared, wait) = {
+            let wait = {
                 let view = self.view.lock().unwrap();
                 if !view.trusts(me, key, true) {
                     return Err(error("Home access denied"));
                 }
-                let shared = view.shared_peer(me, key);
-                if shared && let Some(conn) = view.shared_conn(key) {
+                if let Some(conn) = view.shared_conn(key) {
                     return Ok(conn);
                 }
-                (shared, shared && me > key && view.trusts(me, key, false))
+                me > key && view.trusts(me, key, false)
             };
             if wait && tokio::time::Instant::now() < prefer_until {
                 // Give the other core the first dial when both sides can do it.
                 let _ = tokio::time::timeout_at(prefer_until, changed).await;
                 continue;
             }
-            let conn = self
-                .endpoint
-                .connect(address.clone(), if shared { SHARED_CORE_ALPN } else { CORE_ALPN })
-                .await
-                .map_err(error)?;
-            if !shared {
-                net::log_paths(conn.clone(), key);
-                return Ok(conn);
-            }
+            let conn = self.endpoint.connect(address.clone(), SHARED_CORE_ALPN).await.map_err(error)?;
             if self.share(core, &conn, true).await? {
                 tokio::spawn(self.clone().serve_shared(core.clone(), conn.clone()));
                 return Ok(conn);
@@ -208,12 +199,24 @@ impl Home {
     }
 
     pub(super) async fn serve_shared(self: Arc<Self>, core: Arc<Core>, conn: Connection) {
-        while let Ok((tx, rx)) = conn.accept_bi().await {
-            if let Ok(peer) = self.keep(conn.clone(), false) {
-                self.serve_stream(&core, &peer, rx, tx).await;
-                peer.finish();
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut previous: Option<Arc<watch::Sender<bool>>> = None;
+        loop {
+            tokio::select! {
+                accepted = conn.accept_bi(), if tasks.len() < 2 => {
+                    let Ok((tx, rx)) = accepted else { break };
+                    if let Ok(peer) = self.keep(conn.clone(), false) {
+                        if let Some(previous) = previous.replace(peer.ended.clone()) {
+                            previous.send_replace(true);
+                        }
+                        let (home, core) = (self.clone(), core.clone());
+                        tasks.spawn(async move { home.serve_stream(&core, &peer, rx, tx).await });
+                    }
+                }
+                _ = tasks.join_next(), if !tasks.is_empty() => {}
             }
         }
+        while tasks.join_next().await.is_some() {}
     }
 
     async fn serve_stream(
