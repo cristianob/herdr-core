@@ -3,6 +3,8 @@
 The listener uses HTTPS over IPv4 and IPv6. `POST /join` enrolls an invited key.
 The relay serves the iroh WebSocket at `/relay`. An optional separate UDP
 port serves iroh QUIC address discovery. Clients can work with TCP 443 alone.
+On Windows, loopback QAD uses IPv4. Omit the QAD port for a Windows Home
+advertised as `[::1]` until the transport supports IPv6 loopback QAD there.
 With `--relay-off`, clients reach Home control over UDP on its HTTPS port
 and connect directly to members over tailnet addresses.
 

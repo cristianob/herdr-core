@@ -701,7 +701,7 @@ async fn serve(location: Location) -> io::Result<()> {
         join_limit: Default::default(),
         relay_off: addr.relay_off,
     });
-    let (http, relay, _qad) = https::listen(shared.clone(), &tls, &binds, addr.qad).await?;
+    let (http, relay, _qad) = https::listen(shared.clone(), &tls, &binds, &addr).await?;
     let term = platform::termination();
     tokio::pin!(term);
     let local_relay = addr.relay_loopback();

@@ -13,7 +13,7 @@ use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, 
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::convert::Infallible;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
@@ -120,7 +120,7 @@ pub(super) async fn listen(
     shared: Arc<Shared>,
     tls: &rustls::ServerConfig,
     binds: &[SocketAddr],
-    qad: Option<u16>,
+    home: &HomeAddr,
 ) -> io::Result<(Vec<TcpListener>, RelayService, Vec<Server>)> {
     let mut http = Vec::new();
     for bind in binds {
@@ -138,7 +138,12 @@ pub(super) async fn listen(
         shared,
         Arc::new(Metrics::default()),
     );
-    let qad = if let Some(port) = qad { address_discovery(tls, &http, port).await? } else { Vec::new() };
+    let qad = if let Some(port) = home.qad {
+        let ipv6_loopback = home.server.host.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
+        address_discovery(tls, &http, port, ipv6_loopback).await?
+    } else {
+        Vec::new()
+    };
     Ok((http, relay, qad))
 }
 
@@ -147,8 +152,16 @@ fn platform_ipv6_absent(err: &io::Error) -> bool {
         || crate::platform::address_family_unavailable(err)
 }
 
-async fn address_discovery(tls: &rustls::ServerConfig, http: &[TcpListener], port: u16) -> io::Result<Vec<Server>> {
+async fn address_discovery(
+    tls: &rustls::ServerConfig,
+    http: &[TcpListener],
+    port: u16,
+    ipv6_loopback_required: bool,
+) -> io::Result<Vec<Server>> {
     let mut binds = http.iter().map(TcpListener::local_addr).collect::<io::Result<Vec<_>>>()?;
+    if !crate::platform::QAD_IPV6_LOOPBACK && !ipv6_loopback_required && binds.iter().any(SocketAddr::is_ipv4) {
+        binds.retain(|addr| !(addr.is_ipv6() && addr.ip().is_loopback()));
+    }
     binds.sort_by_key(SocketAddr::is_ipv4);
     let mut servers = Vec::new();
     for mut bind in binds {
@@ -161,7 +174,9 @@ async fn address_discovery(tls: &rustls::ServerConfig, http: &[TcpListener], por
         let mut quic = QuicConfig::new(bind);
         quic.server_config = Some(tls.clone());
         config.quic = Some(quic);
-        servers.push(Server::spawn(config).await.map_err(error)?);
+        servers.push(
+            Server::spawn(config).await.map_err(|err| error(format!("Home address discovery on {bind}: {err:#}")))?,
+        );
         if dual_stack {
             break;
         }
@@ -353,16 +368,18 @@ mod tests {
         let port = udp.local_addr().unwrap().port();
         drop(udp);
         let v4 = listener("127.0.0.1:0".parse().unwrap()).unwrap();
-        let one = address_discovery(&tls, &[v4], port).await.unwrap();
+        let one = address_discovery(&tls, &[v4], port, false).await.unwrap();
         assert_eq!(one[0].quic_addr(), Some(format!("127.0.0.1:{port}").parse().unwrap()));
         drop(one);
 
         if let Ok(v6) = listener("[::1]:0".parse().unwrap()) {
             let v4 = listener("127.0.0.1:0".parse().unwrap()).unwrap();
-            let two = address_discovery(&tls, &[v4, v6], 0).await.unwrap();
-            assert_eq!(two.len(), 2);
-            assert!(two[0].quic_addr().unwrap().is_ipv6());
-            assert!(two[1].quic_addr().unwrap().is_ipv4());
+            let both = address_discovery(&tls, &[v4, v6], 0, false).await.unwrap();
+            assert_eq!(both.len(), if crate::platform::QAD_IPV6_LOOPBACK { 2 } else { 1 });
+            if crate::platform::QAD_IPV6_LOOPBACK {
+                assert!(both[0].quic_addr().unwrap().is_ipv6());
+            }
+            assert!(both.last().unwrap().quic_addr().unwrap().is_ipv4());
         }
     }
 

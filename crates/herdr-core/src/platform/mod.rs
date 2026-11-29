@@ -58,6 +58,18 @@ pub mod systemd;
 #[cfg(unix)]
 mod unix_login;
 
+// noq opens IPv6 QAD sockets in dual mode. Winsock rejects IPv4 socket
+// options on that socket when it is bound to an IPv6 loopback address.
+pub(crate) const QAD_IPV6_LOOPBACK: bool = !cfg!(windows);
+
+pub(crate) fn address_family_unavailable(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    const ADDRESS_FAMILY_UNAVAILABLE: i32 = libc::EAFNOSUPPORT;
+    #[cfg(windows)]
+    const ADDRESS_FAMILY_UNAVAILABLE: i32 = 10047; // WSAEAFNOSUPPORT
+    err.raw_os_error() == Some(ADDRESS_FAMILY_UNAVAILABLE)
+}
+
 const SESSION_PATHS: &[&str] = &[
     "HOME",
     "USERPROFILE",
