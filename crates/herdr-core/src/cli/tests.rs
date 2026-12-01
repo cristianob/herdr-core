@@ -6,11 +6,13 @@ fn parsed(args: &[&str]) -> Cmd {
 }
 
 #[test]
-fn home_output_shows_member_names_and_access() {
+fn home_output_shows_member_names_access_online_and_linger_warning() {
     let list = json!({"members": [
         {"name": "boat", "core": {"id": "boat"}, "online": true},
         {"name": "phone", "core": null, "online": false},
-        {"name": "sandbox", "core": {"id": "sandbox"}, "online": false, "policy": {"expires_at": 100, "outbound_off": true}}
+        {"name": "sandbox", "core": {"id": "sandbox"}, "online": false,
+         "policy": {"inbound": {"selected": ["hex"]}, "expires_at": 100, "outbound_off": true},
+         "inbound_names": ["boat"]}
     ]});
     let shown = home_output(&list);
     assert!(
@@ -21,9 +23,24 @@ fn home_output_shows_member_names_and_access() {
         "{shown}"
     );
     assert!(shown.contains("phone") && shown.contains("(client)") && shown.contains("offline"), "{shown}");
-    assert!(shown.contains("sandbox") && shown.contains("(sandbox)") && shown.contains("out: off"), "{shown}");
-    let access = json!({"member": {"name": "sandbox"}, "policy": {"inbound": "nobody", "outbound_off": true}});
-    assert_eq!(home_output(&access), "sandbox can receive connections from nobody. Outbound access is off.");
+    assert!(
+        shown.contains("sandbox") && shown.contains("(sandbox)") && shown.contains("in: boat, out: off"),
+        "{shown}"
+    );
+    let access_nobody = json!({"member": {"name": "sandbox"}, "policy": {"inbound": "nobody", "outbound_off": true}});
+    assert_eq!(home_output(&access_nobody), "sandbox can receive connections from nobody. Outbound access is off.");
+    let access_names = home_output(&json!({
+        "member": {"name": "box"},
+        "policy": {"inbound": {"selected": ["0000000000000000000000000000000000000000000000000000000000000000"]}, "outbound_off": true},
+        "inbound_names": ["desk", "phone"],
+    }));
+    assert_eq!(access_names, "box can receive connections from desk, phone. Outbound access is off.");
+    let init = home_output(&json!({
+        "listening": "1.2.3.4:8443",
+        "keeps_running_after_logout": false,
+        "logout_linger_user": "alice",
+    }));
+    assert!(init.contains("warning:") && init.contains("sudo loginctl enable-linger -- alice"), "{init}");
 }
 
 #[test]
@@ -184,38 +201,4 @@ fn connect_counts_the_plain_lines_the_core_answers() {
     ] {
         assert_eq!(plain_line(format!("{line}\n").as_bytes()), (answered, last), "{line}");
     }
-}
-
-#[test]
-fn home_output_formats_access_names_ls_online_and_linger_warning() {
-    let access = home_output(&json!({
-        "member": {"name": "box"},
-        "policy": {"inbound": {"selected": ["0000000000000000000000000000000000000000000000000000000000000000"]}, "outbound_off": true},
-        "inbound_names": ["desk", "phone"],
-    }));
-    assert_eq!(access, "box can receive connections from desk, phone. Outbound access is off.");
-
-    let ls = home_output(&json!({
-        "members": [
-            {"name": "desk", "core": {"id": "a", "name": "desk"}, "online": true},
-            {"name": "box", "core": {"id": "b", "name": "box"}, "online": false,
-             "policy": {"inbound": {"selected": ["hex"]}, "outbound_off": true, "expires_at": 999},
-             "inbound_names": ["desk"]},
-        ]
-    }));
-    assert!(
-        ls.contains("desk") && ls.contains("(core)") && ls.contains("online") && ls.contains("in: everyone, out: on"),
-        "{ls}"
-    );
-    assert!(
-        ls.contains("box") && ls.contains("(sandbox)") && ls.contains("offline") && ls.contains("in: desk, out: off"),
-        "{ls}"
-    );
-
-    let init = home_output(&json!({
-        "listening": "1.2.3.4:8443",
-        "keeps_running_after_logout": false,
-        "logout_linger_user": "alice",
-    }));
-    assert!(init.contains("warning:") && init.contains("sudo loginctl enable-linger -- alice"), "{init}");
 }

@@ -700,31 +700,32 @@ where
 
 pub(crate) fn status(core: &Core) -> Result<crate::api::HomeStatusResult, RpcError> {
     use crate::api::{HomeBlockedMember, HomeStatusResult};
-    if let Some(home) = core.home.lock().unwrap().clone() {
-        let view = home.view.lock().unwrap();
-        let own = home.endpoint.id();
-        let address = view.book.home.as_ref().unwrap_or(&home.addr).server.to_string();
-        let name = view.book.members.get(&own).map(|member| member.name.clone());
-        let control = if home.control_connected.load(Ordering::Relaxed) { "connected" } else { "offline" };
-        let blocked = view
-            .blocked
-            .iter()
+    let blocked_views = |keys: &BTreeSet<EndpointId>, book: Option<&Book>| {
+        keys.iter()
             .map(|key| HomeBlockedMember {
                 key: key.to_string(),
-                name: view.book.members.get(key).map(|member| member.name.clone()),
+                name: book.and_then(|book| book.members.get(key)).map(|member| member.name.clone()),
             })
-            .collect();
-        return Ok(HomeStatusResult {
-            enabled: true,
-            joined: true,
-            home_id: Some(home.addr.key.to_string()),
-            address: Some(address),
-            name,
-            key: Some(own.to_string()),
-            control: Some(control.into()),
-            removed: false,
-            blocked,
-        });
+            .collect()
+    };
+    let joined_status =
+        |home_id: EndpointId, address: String, own: EndpointId, book: Option<&Book>, control: &str, blocked| {
+            HomeStatusResult {
+                joined: true,
+                home_id: Some(home_id.to_string()),
+                address: Some(address),
+                name: book.and_then(|book| book.members.get(&own)).map(|member| member.name.clone()),
+                key: Some(own.to_string()),
+                control: Some(control.into()),
+                blocked,
+            }
+        };
+    if let Some(home) = core.home.lock().unwrap().clone() {
+        let view = home.view.lock().unwrap();
+        let address = view.book.home.as_ref().unwrap_or(&home.addr).server.to_string();
+        let control = if home.control_connected.load(Ordering::Relaxed) { "connected" } else { "offline" };
+        let blocked = blocked_views(&view.blocked, Some(&view.book));
+        return Ok(joined_status(home.addr.key, address, home.endpoint.id(), Some(&view.book), control, blocked));
     }
     let blocked_keys: BTreeSet<EndpointId> =
         read_state(&core.paths.state.join("home-blocked.json")).unwrap_or_default();
@@ -732,42 +733,23 @@ pub(crate) fn status(core: &Core) -> Result<crate::api::HomeStatusResult, RpcErr
         .map_err(|err| RpcError::internal(err.to_string()))?
         .filter(|local| local.snapshot.is_some());
     let Some(local) = local else {
-        let blocked =
-            blocked_keys.into_iter().map(|key| HomeBlockedMember { key: key.to_string(), name: None }).collect();
         return Ok(HomeStatusResult {
-            enabled: true,
             joined: false,
             home_id: None,
             address: None,
             name: None,
             key: None,
             control: None,
-            removed: false,
-            blocked,
+            blocked: blocked_views(&blocked_keys, None),
         });
     };
     let own = SecretKey::from_bytes(&local.key).public();
     let book = local.snapshot.as_ref().unwrap().book.verify(local.home.key).ok();
     let member = book.as_ref().and_then(|book| book.members.get(&own));
     let removed = local.revoked.is_some() || member.is_none() || member.is_some_and(|m| !m.policy.live(clock()));
-    let blocked = blocked_keys
-        .into_iter()
-        .map(|key| HomeBlockedMember {
-            key: key.to_string(),
-            name: book.as_ref().and_then(|book| book.members.get(&key)).map(|member| member.name.clone()),
-        })
-        .collect();
-    Ok(HomeStatusResult {
-        enabled: true,
-        joined: true,
-        home_id: Some(local.home.key.to_string()),
-        address: Some(local.home.server.to_string()),
-        name: member.map(|member| member.name.clone()),
-        key: Some(own.to_string()),
-        control: Some(if removed { "removed" } else { "offline" }.into()),
-        removed,
-        blocked,
-    })
+    let control = if removed { "removed" } else { "offline" };
+    let blocked = blocked_views(&blocked_keys, book.as_ref());
+    Ok(joined_status(local.home.key, local.home.server.to_string(), own, book.as_ref(), control, blocked))
 }
 
 async fn leave_local(paths: &Paths) -> io::Result<crate::api::HomeLeaveResult> {
@@ -968,25 +950,20 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn transient_startup_errors_retry_with_backoff_and_wake_on_network_change() {
-        let (_tx, mut changes) = tokio::sync::watch::channel(());
+    async fn wait_after_error_retries_transient_and_parks_permanent() {
+        let (tx, mut changes) = tokio::sync::watch::channel(());
         let mut backoff = Duration::from_millis(20);
         let transient = || RunError::Transient(io::Error::new(io::ErrorKind::AddrNotAvailable, "no tailscale"));
-        // Retries after backoff and doubles it.
+        // Transient errors back off and double.
         assert!(wait_after_error(transient(), &mut backoff, &mut changes, std::future::pending::<()>).await);
         assert_eq!(backoff, Duration::from_millis(40));
-        // Network change wakes immediately and resets backoff.
+        // Network change wakes transient waits immediately and resets backoff.
         backoff = Duration::from_secs(30);
         let start = tokio::time::Instant::now();
         assert!(wait_after_error(transient(), &mut backoff, &mut changes, || async {}).await);
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(backoff, Duration::from_secs(1));
-    }
-
-    #[tokio::test]
-    async fn permanent_startup_errors_park_until_enrollment_changes() {
-        let (tx, mut changes) = tokio::sync::watch::channel(());
-        let mut backoff = Duration::from_millis(10);
+        // Permanent errors park until enrollment changes.
         let waiter = tokio::spawn(async move {
             wait_after_error(RunError::Permanent(removed_error()), &mut backoff, &mut changes, || async {}).await
         });

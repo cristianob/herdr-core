@@ -81,9 +81,8 @@ fn home_status_and_leave_track_membership_and_keep_local_terminals() {
     let desk = enabled_session();
     let boat = enabled_session();
     let initial = desk.json(&["home", "status"]);
-    assert_eq!(initial["enabled"], true);
     assert_eq!(initial["joined"], false);
-    assert_eq!(initial["removed"], false);
+    assert_eq!(initial["control"], Value::Null);
     assert_eq!(initial["blocked"], json!([]));
 
     let desk_joined = join(&desk, &home1.invite(), &["--name", "desk"]);
@@ -97,7 +96,7 @@ fn home_status_and_leave_track_membership_and_keep_local_terminals() {
     assert_eq!(connected["address"], home1.state()["addr"]["server"]);
     assert_eq!(connected["name"], "desk");
     assert_eq!(connected["key"], desk_joined["key"]);
-    assert_eq!(connected["removed"], false);
+    assert_eq!(connected["control"], "connected");
 
     // Local blocks show up with names in home.status.
     desk.json(&["home", "block", "boat"]);
@@ -205,7 +204,7 @@ fn a_fresh_invite_cannot_evict_another_member_by_claiming_its_core_id() {
     let members = home.0.json(&["home", "ls"])["members"].as_array().unwrap().clone();
     assert!(members.iter().any(|m| m["name"] == "boat" && m["key"] == boat_joined["key"]), "{members:?}");
     assert!(!home.state()["revoked"].as_array().unwrap().iter().any(|k| k == &boat_joined["key"]));
-    assert_eq!(boat.json(&["home", "status"])["removed"], false);
+    assert_eq!(boat.json(&["home", "status"])["control"], "connected");
     assert_eq!(machine(&desk, "boat")["state"], "connected");
 }
 
@@ -336,10 +335,7 @@ fn a_sandbox_accepts_only_selected_members_and_expires_with_home_offline() {
     assert!(machine(&desk, "box").is_null());
     assert!(box_core.hc(&["get", terminal["address"].as_str().unwrap()]).status.success());
     // The expired sandbox stops retrying and reports removed even with the Home offline.
-    eventually(Duration::from_secs(5), || {
-        let st = box_core.json(&["home", "status"]);
-        st["removed"] == true && st["control"] == "removed"
-    });
+    eventually(Duration::from_secs(5), || box_core.json(&["home", "status"])["control"] == "removed");
 }
 
 #[test]

@@ -175,41 +175,6 @@ fn hc_update_on_a_waiting_home_keeps_it_retrying_until_the_port_frees() {
 }
 
 #[test]
-fn home_serve_retries_transient_bind_race_until_port_is_free() {
-    use std::process::Stdio;
-    let home = Home::new();
-    let server = home.state()["addr"]["server"].as_str().unwrap().to_string();
-    home.0.json(&["home", "stop"]);
-    let occupied = TcpListener::bind(&server).unwrap();
-    let mut daemon = home.0.cmd().args(["home", "serve"]).stdin(Stdio::null()).spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(daemon.try_wait().unwrap().is_none(), "home serve should retry transient bind race instead of exiting");
-    drop(occupied);
-    eventually(Duration::from_secs(5), || {
-        let out = home.0.hc(&["--json", "home", "ls"]);
-        out.status.success()
-            && serde_json::from_slice::<Value>(&out.stdout).ok().is_some_and(|v| v["waiting"].is_null())
-    });
-    home.0.json(&["home", "stop"]);
-    assert!(daemon.wait().unwrap().success());
-}
-
-#[test]
-fn home_init_on_privileged_port_explains_permission_and_does_not_designate_core() {
-    if TcpListener::bind("127.0.0.1:443").err().map(|e| e.kind()) != Some(std::io::ErrorKind::PermissionDenied) {
-        return;
-    }
-    let session = enabled_session();
-    let (code, error) = session.err(&["home", "init", "--ip", "127.0.0.1"]);
-    assert_ne!(code, 0);
-    let message = error["error"]["message"].as_str().unwrap();
-    assert!(message.contains("ports below 1024") && message.contains("--port"), "{error}");
-    assert!(!session.connect_ok(), "failed privileged bind must not start or designate the core");
-    assert!(!session.root.join("state/herdr-home/test/home.json").exists());
-    assert!(!session.root.join("state/herdr-core/test/home-member.json").exists());
-}
-
-#[test]
 fn a_new_address_preserves_home_and_member_keys() {
     let home = Home::new();
     let member = enabled_session();

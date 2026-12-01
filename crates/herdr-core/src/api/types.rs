@@ -45,8 +45,6 @@ pub struct HomeBlockedMember {
 
 #[derive(Serialize, JsonSchema)]
 pub struct HomeStatusResult {
-    /// Whether Home is enabled in this core's config.
-    pub enabled: bool,
     /// Whether this core has a saved Home enrollment.
     pub joined: bool,
     /// Home endpoint id (when joined).
@@ -64,8 +62,6 @@ pub struct HomeStatusResult {
     /// Control link state: `connected`, `offline`, or `removed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub control: Option<String>,
-    /// Whether the Home removed this core's membership.
-    pub removed: bool,
     /// Members locally blocked on this core.
     pub blocked: Vec<HomeBlockedMember>,
 }

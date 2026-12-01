@@ -480,10 +480,6 @@
               "null"
             ]
           },
-          "enabled": {
-            "description": "Whether Home is enabled in this core's config.",
-            "type": "boolean"
-          },
           "home_id": {
             "description": "Home endpoint id (when joined).",
             "type": [
@@ -508,16 +504,10 @@
               "string",
               "null"
             ]
-          },
-          "removed": {
-            "description": "Whether the Home removed this core's membership.",
-            "type": "boolean"
           }
         },
         "required": [
-          "enabled",
           "joined",
-          "removed",
           "blocked"
         ],
         "type": "object"
