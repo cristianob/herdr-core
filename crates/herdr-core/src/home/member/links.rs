@@ -121,18 +121,19 @@ impl Home {
     }
 
     pub(super) async fn share(&self, core: &Core, conn: &Connection, outgoing: bool) -> io::Result<bool> {
+        let denied = |msg: String| io::Error::new(io::ErrorKind::PermissionDenied, msg);
         let (me, key) = (self.endpoint.id(), conn.remote_id());
         let allowed = |view: &View| view.shared_peer(me, key) && view.trusts(me, key, outgoing);
         if !allowed(&self.view.lock().unwrap()) {
             conn.close(2u32.into(), b"Home access ended");
-            return Err(error("Home access denied"));
+            return Err(denied("Home access denied".into()));
         }
         let instance = match tokio::time::timeout(Duration::from_secs(5), self.exchange_instance(conn, outgoing)).await
         {
             Ok(Ok(instance)) => instance,
             _ => {
                 if let Some(reason) = close_reason_text(conn) {
-                    return Err(error(reason));
+                    return Err(denied(reason));
                 }
                 conn.close(1u32.into(), b"Home shared connection handshake failed");
                 return Err(error("Home shared connection handshake failed"));
@@ -141,7 +142,7 @@ impl Home {
         let mut view = self.view.lock().unwrap();
         if !allowed(&view) {
             conn.close(2u32.into(), b"Home access ended");
-            return Err(error("Home access denied"));
+            return Err(denied("Home access denied".into()));
         }
         let member = &view.book.members[&key];
         let identity = member.core.as_ref().expect("shared peer has a core");
@@ -151,11 +152,11 @@ impl Home {
                 member.name, core.info.name, core.info.name
             );
             conn.close(2u32.into(), reason.as_bytes());
-            return Err(error(reason));
+            return Err(denied(reason));
         }
         if identity.id == core.info.id {
             conn.close(2u32.into(), b"Home core identity matches this core");
-            return Err(error("Home core identity matches this core"));
+            return Err(denied("Home core identity matches this core".into()));
         }
         if let Some(previous) = view.shared_conn(key) {
             // Both sides use the same tie-break if their permission updates cross.
@@ -180,6 +181,31 @@ impl Home {
         Ok(instance)
     }
 
+    pub(super) async fn wait_for_shared_conn(&self, key: EndpointId) -> io::Result<Connection> {
+        let me = self.endpoint.id();
+        loop {
+            let changed = self.link_changed.notified();
+            {
+                let view = self.view.lock().unwrap();
+                if !view.trusts(me, key, true) {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Home access denied"));
+                }
+                if let Some(conn) = view.shared_conn(key) {
+                    return Ok(conn);
+                }
+            }
+            changed.await;
+        }
+    }
+
+    pub async fn wait_for_peer_link(&self, target: &str) {
+        let Ok(key) = target.strip_prefix(super::TARGET).unwrap_or_default().parse::<EndpointId>() else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        let _ = self.wait_for_shared_conn(key).await;
+    }
+
     pub(super) async fn connect_peer(
         self: &Arc<Self>,
         core: &Arc<Core>,
@@ -193,7 +219,7 @@ impl Home {
             let wait = {
                 let view = self.view.lock().unwrap();
                 if !view.trusts(me, key, true) {
-                    return Err(error("Home access denied"));
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Home access denied"));
                 }
                 if let Some(conn) = view.shared_conn(key) {
                     return Ok(conn);
@@ -205,7 +231,10 @@ impl Home {
                 let _ = tokio::time::timeout_at(prefer_until, changed).await;
                 continue;
             }
-            let conn = self.endpoint.connect(address.clone(), SHARED_CORE_ALPN).await.map_err(error)?;
+            let conn = tokio::select! {
+                res = self.wait_for_shared_conn(key) => return res,
+                res = self.endpoint.connect(address.clone(), SHARED_CORE_ALPN) => res.map_err(error)?,
+            };
             if self.share(core, &conn, true).await? {
                 tokio::spawn(self.clone().serve_shared(core.clone(), conn.clone()));
                 return Ok(conn);

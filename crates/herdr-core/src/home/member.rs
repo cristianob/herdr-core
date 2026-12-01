@@ -631,7 +631,7 @@ impl Home {
             return Err(unavailable("Home membership removed".into()));
         }
         let mut addr = EndpointAddr::new(key);
-        {
+        let (relay_off, hints) = {
             let view = self.view.lock().unwrap();
             let home = view.book.home.as_ref().filter(|home| home.same_transport(&self.addr)).unwrap_or(&self.addr);
             if !home.relay_off {
@@ -639,16 +639,24 @@ impl Home {
                     addr = addr.with_relay_url(server.relay_url().map_err(|e| unavailable(e.to_string()))?);
                 }
             }
-            if let Some(hints) = view.hints.get(&key) {
-                for hint in hints.iter().filter(|hint| home.allows_ip(hint.ip())) {
+            let mut hints = Vec::new();
+            if let Some(peer_hints) = view.hints.get(&key) {
+                for hint in peer_hints.iter().filter(|hint| home.allows_ip(hint.ip())) {
                     addr = addr.with_ip_addr(*hint);
+                    hints.push(*hint);
                 }
             }
-        }
-        let conn = tokio::time::timeout(Duration::from_secs(10), self.connect_peer(core, addr))
-            .await
-            .map_err(|_| unavailable("no answer within 10 s".into()))?
-            .map_err(|e| unavailable(e.to_string()))?;
+            (home.relay_off, hints)
+        };
+        let conn = match tokio::time::timeout(Duration::from_secs(10), self.connect_peer(core, addr)).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(RpcError::new("unreachable", e.to_string(), "hc machine ls"));
+            }
+            Ok(Err(e)) if !relay_off => return Err(unavailable(e.to_string())),
+            Err(_) if !relay_off => return Err(unavailable("no answer within 10 s".into())),
+            _ => return Err(RpcError::new("unreachable", tailscale_unreachable(&m.name, &hints), "hc machine ls")),
+        };
         let peer = self.keep(conn, true).map_err(|e| unavailable(e.to_string()))?;
         let peer_err = |e: &dyn std::fmt::Display| {
             if let Some(reason) = links::close_reason_text(&peer.conn) {
@@ -1000,9 +1008,31 @@ async fn run(
     result
 }
 
+fn tailscale_unreachable(name: &str, hints: &[SocketAddr]) -> String {
+    if let Some(addr) = hints.iter().find(|h| h.is_ipv4()).or_else(|| hints.first()) {
+        format!(
+            "{name} doesn't answer over Tailscale ({addr}). If this machine can't ping it either, your tailnet's access rules probably block this direction; {name} connecting here still works both ways."
+        )
+    } else {
+        format!(
+            "{name} has no Tailscale address yet. Once it connects to the Home or connects here, it works both ways."
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tailscale_unreachable_explains_tailnet_direction_and_prefers_v4_hint() {
+        let hints = vec!["[fd7a:115c:a1e0::1]:55624".parse().unwrap(), "100.65.168.11:55624".parse().unwrap()];
+        let msg = tailscale_unreachable("mac", &hints);
+        assert!(msg.contains("mac doesn't answer over Tailscale (100.65.168.11:55624)"));
+        assert!(msg.contains("tailnet's access rules") && msg.contains("mac connecting here still works both ways"));
+        let empty = tailscale_unreachable("mac", &[]);
+        assert!(empty.contains("mac has no Tailscale address yet"));
+    }
 
     #[tokio::test]
     async fn wait_after_error_retries_transient_and_parks_permanent() {

@@ -310,3 +310,47 @@ async fn removing_a_member_closes_lines_even_while_it_is_dialing() {
     .await
     .expect("all direct QUIC connections to the removed key must close");
 }
+
+#[test]
+fn relay_off_unreachable_message_and_instant_inbound_shared_connection() {
+    let home = Home(enabled_session());
+    let port = free_port();
+    home.0.json(&["home", "init", "--ip", "127.0.0.1", "--port", &port, "--relay-off"]);
+    let desk = enabled_session();
+    let mac = enabled_session();
+    let desk_joined = join(&desk, &home.invite(), &["--name", "desk"]);
+    join(&mac, &home.invite(), &["--name", "mac"]);
+    eventually(Duration::from_secs(10), || {
+        machine(&desk, "mac")["state"] == "connected" && machine(&mac, "desk")["state"] == "connected"
+    });
+    // Wait until mac caches desk's direct hint so mac can dial in with Home offline.
+    let desk_key = desk_joined["key"].as_str().unwrap();
+    eventually(Duration::from_secs(8), || {
+        let Ok(bytes) = std::fs::read(mac.root.join("state/herdr-core/test/home-hints.json")) else {
+            return false;
+        };
+        let cache: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        cache[desk_key].as_array().is_some_and(|addrs| !addrs.is_empty())
+    });
+
+    // Simulate one-way reachability: stop Home & mac, clear desk's hint for mac so desk can't dial mac.
+    home.0.json(&["home", "stop"]);
+    mac.json(&["server", "stop"]);
+    std::fs::write(desk.root.join("state/herdr-core/test/home-hints.json"), b"{}").unwrap();
+    desk.json(&["server", "restart"]);
+    eventually(Duration::from_secs(5), || {
+        let m = machine(&desk, "mac");
+        m["state"] == "unreachable" && m["why"].as_str().is_some_and(|w| w.contains("Tailscale"))
+    });
+    // Let desk advance past its initial short backoffs into a multi-second backoff sleep.
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(machine(&desk, "mac")["state"], "unreachable");
+
+    // Now mac comes back and dials IN to desk: desk must reuse the inbound shared connection right away.
+    let start = Instant::now();
+    mac.json(&["server", "start"]);
+    eventually(Duration::from_secs(3), || {
+        machine(&desk, "mac")["state"] == "connected" && desk.hc(&["exec", "--on", "mac", "true"]).status.success()
+    });
+    assert!(start.elapsed() < Duration::from_secs(3), "desk took too long ({:?}) to use inbound link", start.elapsed());
+}

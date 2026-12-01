@@ -360,8 +360,20 @@ async fn supervise(core: Arc<Core>, id: String) {
             Err(e) if e.kind == "incompatible" => down(&mut core.lock(), "needs_update".into()),
             Err(e) => down(&mut core.lock(), e.message),
         }
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(reconnect_max());
+        let home = m.is_home().then(|| core.home.lock().unwrap().clone()).flatten();
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {
+                backoff = (backoff * 2).min(reconnect_max());
+            }
+            _ = async {
+                match &home {
+                    Some(home) => home.wait_for_peer_link(&m.target).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                backoff = Duration::from_millis(250);
+            }
+        }
     }
 }
 
