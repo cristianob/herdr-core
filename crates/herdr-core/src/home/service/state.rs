@@ -15,7 +15,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 pub(super) const HINT_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
@@ -57,6 +57,8 @@ pub(super) struct Shared {
     pub(super) hints: Mutex<Hints>,
     pub(super) hints_dirty: AtomicBool,
     pub(super) online: Mutex<BTreeMap<EndpointId, usize>>,
+    pub(super) waiting: Mutex<Option<String>>,
+    pub(super) relay: OnceLock<iroh_relay::server::http_server::RelayService>,
     pub(super) updates: tokio::sync::watch::Sender<()>,
     pub(super) join_limit: https::JoinLimit,
     pub(super) relay_off: bool,
@@ -72,6 +74,8 @@ impl Shared {
             hints: Default::default(),
             hints_dirty: AtomicBool::new(false),
             online: Default::default(),
+            waiting: Mutex::new(None),
+            relay: OnceLock::new(),
             updates: tokio::sync::watch::channel(()).0,
             join_limit: Default::default(),
             relay_off,

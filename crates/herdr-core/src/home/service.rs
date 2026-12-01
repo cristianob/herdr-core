@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 mod https;
@@ -175,7 +175,7 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
         HomeCmd::Serve => {
             let startup_failure =
                 std::env::var_os(START_ERROR).map(PathBuf::from).unwrap_or_else(|| location.state.join("start-error"));
-            let result = runtime().and_then(|runtime| runtime.block_on(serve(location)));
+            let result = runtime().and_then(|runtime| runtime.block_on(serve(location, &startup_failure)));
             if let Err(reason) = &result {
                 let _ = write_secret(&startup_failure, reason.to_string().as_bytes());
             }
@@ -332,17 +332,14 @@ fn init(location: &Location, file: &Path, opts: InitOpts) -> io::Result<Value> {
         }
         let exe = std::env::current_exe()?;
         let log = location.state.join("home.log");
-        let installed = platform::install_home_service(&exe, &location.session, &log)?;
-        if !installed {
+        if !platform::install_home_service(&exe, &location.session, &log)? {
             let mut cmd = std::process::Command::new(exe);
             cmd.args(["home", "serve"]).env(START_SOCKET, &location.socket).env(START_ERROR, &startup_failure);
             crate::client::spawn_service(cmd, &log, false)?;
         }
         crate::client::wait_for_startup(&location.socket, "Home", || std::fs::read_to_string(&startup_failure).ok())
             .map_err(error)?;
-        if installed {
-            confirm_listening(location, &startup_failure, &log)?;
-        }
+        confirm_listening(location, &startup_failure, &log)?;
     }
     let (keeps_running_after_logout, logout_linger_user) = rt.block_on(platform::home_logout_linger());
     let mut out = json!({
@@ -361,19 +358,25 @@ fn init(location: &Location, file: &Path, opts: InitOpts) -> io::Result<Value> {
 }
 
 fn confirm_listening(location: &Location, startup_failure: &Path, log: &Path) -> io::Result<()> {
-    match manage(location, json!({"method": "status"})) {
-        Ok(status) => match status["waiting"].as_str() {
-            None => Ok(()),
-            Some(msg) => Err(error(format!("Home is running but {msg}"))),
-        },
-        Err(_) => {
-            if let Ok(reason) = std::fs::read_to_string(startup_failure) {
-                let reason = reason.trim();
-                if !reason.is_empty() {
-                    return Err(error(reason));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match manage(location, json!({"method": "status"})) {
+            Ok(status) => match status["waiting"].as_str() {
+                None => return Ok(()),
+                Some(msg) if msg.starts_with("starting on ") && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
                 }
+                Some(msg) => return Err(error(format!("Home is running but {msg}"))),
+            },
+            Err(_) => {
+                if let Ok(reason) = std::fs::read_to_string(startup_failure) {
+                    let reason = reason.trim();
+                    if !reason.is_empty() {
+                        return Err(error(reason));
+                    }
+                }
+                return Err(error(format!("Home exited during startup; see {}", log.display())));
             }
-            Err(error(format!("Home exited during startup; see {}", log.display())))
         }
     }
 }
@@ -436,7 +439,7 @@ fn manage(location: &Location, request: Value) -> io::Result<Value> {
     }
 }
 
-async fn serve(location: Location) -> io::Result<()> {
+async fn serve(location: Location, startup_failure: &Path) -> io::Result<()> {
     let interactive_init = std::env::var_os(START_ERROR).is_some();
     platform::private_dir(&location.state)?;
     platform::private_dir(location.socket.parent().expect("socket has a parent"))?;
@@ -450,17 +453,33 @@ async fn serve(location: Location) -> io::Result<()> {
     let key = SecretKey::from_bytes(&state.key);
     let (tls, leaf) = https::server_tls(&state)?;
     let shared = Arc::new(Shared::new(path, state));
+    *shared.waiting.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!("starting on {}", addr.server));
     let term = platform::termination();
     tokio::pin!(term);
     let stop = Arc::new(tokio::sync::Notify::new());
-    let waiting: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let mut tasks = tokio::task::JoinSet::new();
-    // Interactive `home init` treats the socket opening as "ready"; boot/service starts bind
-    // the control socket up front so `hc home ls` and `hc home stop` work while retrying binds.
-    let mut local =
-        if !interactive_init { Some(AsyncListener::serve(AsyncListener::bind(&location.socket)?)?) } else { None };
+    let mut local = AsyncListener::serve(AsyncListener::bind(&location.socket)?)?;
+    let control_task = tokio::spawn({
+        let (shared, stop) = (shared.clone(), stop.clone());
+        async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    socket = local.accept() => match socket {
+                        Ok((rx, tx)) => {
+                            tasks.spawn(local_request(shared.clone(), stop.clone(), rx, tx));
+                        }
+                        Err(e) => {
+                            eprintln!("Home: local accept error: {e}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    },
+                    Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+                }
+            }
+        }
+    });
     let local_relay = addr.relay_loopback();
-    let (http, relay, _qad, endpoint) = {
+    let bound = {
         let mut backoff = Duration::from_secs(1);
         loop {
             let attempt = async {
@@ -475,153 +494,105 @@ async fn serve(location: Location) -> io::Result<()> {
             }
             .await;
             match attempt {
-                Ok(bound) => {
-                    *waiting.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                    break bound;
+                Ok((http, relay, qad, endpoint)) => {
+                    let _ = shared.relay.set(relay.clone());
+                    *shared.waiting.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    break Ok(Some((http, relay, qad, endpoint)));
                 }
                 Err(err) if !interactive_init && net::is_transient_bind_error(&err) => {
                     let message = format!("waiting for {}: {err}", addr.server);
-                    *waiting.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
+                    *shared.waiting.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
                     eprintln!("Home: startup bind failed (retrying in {}s): {err}", backoff.as_secs());
-                    let sleep = tokio::time::sleep(backoff);
-                    tokio::pin!(sleep);
-                    let net_change = net::wait_network_change();
-                    tokio::pin!(net_change);
-                    loop {
-                        tokio::select! {
-                            socket = local.as_mut().expect("control socket bound").accept() => match socket {
-                                Ok((rx, tx)) => {
-                                    tasks.spawn(local_request(
-                                        shared.clone(),
-                                        None,
-                                        waiting.clone(),
-                                        stop.clone(),
-                                        rx,
-                                        tx,
-                                    ));
-                                }
-                                Err(e) => {
-                                    eprintln!("Home: local accept error: {e}");
-                                    tokio::time::sleep(Duration::from_millis(50)).await;
-                                }
-                            },
-                            Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
-                            _ = stop.notified() => {
-                                platform::remove_endpoint(&location.socket);
-                                return Ok(());
-                            }
-                            _ = &mut term => {
-                                platform::remove_endpoint(&location.socket);
-                                return Ok(());
-                            }
-                            _ = &mut sleep => {
-                                backoff = (backoff * 2).min(Duration::from_secs(30));
-                                break;
-                            }
-                            _ = &mut net_change => {
-                                tokio::time::sleep(Duration::from_millis(250)).await;
-                                backoff = Duration::from_secs(1);
-                                break;
-                            }
+                    tokio::select! {
+                        _ = stop.notified() => break Ok(None),
+                        _ = &mut term => break Ok(None),
+                        _ = tokio::time::sleep(backoff) => {
+                            backoff = (backoff * 2).min(Duration::from_secs(30));
+                        }
+                        _ = net::wait_network_change() => {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            backoff = Duration::from_secs(1);
                         }
                     }
                 }
-                Err(err) => {
-                    if local.is_some() {
-                        platform::remove_endpoint(&location.socket);
+                Err(err) => break Err(err),
+            }
+        }
+    };
+    let result = match bound {
+        Ok(None) => Ok(()),
+        Err(err) => {
+            let _ = write_secret(startup_failure, err.to_string().as_bytes());
+            Err(err)
+        }
+        Ok(Some((http, relay, _qad, endpoint))) => {
+            let _ = std::fs::remove_file(startup_failure);
+            let mut tasks = tokio::task::JoinSet::new();
+            let mut https_tasks = tokio::task::JoinSet::new();
+            let conn_limit = Arc::new(https::ConnLimit::default());
+            let mut accept_delay: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+            let expiry = shared.expire_members(&relay);
+            tokio::pin!(expiry);
+            let mut certificates = tokio::time::interval(Duration::from_secs(60));
+            let mut hint_tick = tokio::time::interval(HINT_FLUSH_INTERVAL);
+            hint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    connection = endpoint.accept() => {
+                        let Some(connection) = connection else { break Err(error("Home endpoint closed")); };
+                        let shared = shared.clone();
+                        tasks.spawn(async move {
+                            if let Ok(conn) = connection.await {
+                                let removed = shared.control(&conn).await.is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
+                                if removed {
+                                    conn.close(2u32.into(), b"Home membership removed");
+                                } else {
+                                    conn.close(0u32.into(), b"Home control closed");
+                                }
+                            }
+                        });
                     }
-                    return Err(err);
+                    _ = async { accept_delay.as_mut().unwrap().await }, if accept_delay.is_some() => {
+                        accept_delay = None;
+                    }
+                    result = https::accept(&http), if accept_delay.is_none() && https_tasks.len() < 256 => match result {
+                        Ok((stream, peer_ip)) => {
+                            if let Some(guard) = conn_limit.try_acquire(peer_ip) {
+                                https_tasks.spawn(https::connection(
+                                    stream,
+                                    peer_ip,
+                                    guard,
+                                    shared.clone(),
+                                    relay.clone(),
+                                    https::acceptor(&tls),
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("Home: HTTPS accept error: {e}");
+                            accept_delay = Some(Box::pin(tokio::time::sleep(Duration::from_millis(50))));
+                        }
+                    },
+                    Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+                    Some(_) = https_tasks.join_next(), if !https_tasks.is_empty() => {},
+                    _ = &mut expiry => unreachable!(),
+                    _ = hint_tick.tick() => shared.flush_hints(),
+                    _ = certificates.tick() => {
+                        if let Err(e) = shared.refresh_leaf(&leaf).await { eprintln!("Home: cannot renew its certificate: {e}"); }
+                    },
+                    _ = stop.notified() => break Ok(()),
+                    _ = &mut term => break Ok(()),
                 }
             }
         }
     };
-    let mut local = match local {
-        Some(local) => local,
-        None => AsyncListener::serve(AsyncListener::bind(&location.socket)?)?,
-    };
-    let _ = std::fs::remove_file(location.state.join("start-error"));
-    let mut https_tasks = tokio::task::JoinSet::new();
-    let conn_limit = Arc::new(https::ConnLimit::default());
-    let mut accept_delay: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
-    let expiry = shared.expire_members(&relay);
-    tokio::pin!(expiry);
-    let mut certificates = tokio::time::interval(Duration::from_secs(60));
-    let mut hint_tick = tokio::time::interval(HINT_FLUSH_INTERVAL);
-    hint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let result = loop {
-        tokio::select! {
-            socket = local.accept() => {
-                match socket {
-                    Ok((rx, tx)) => {
-                        tasks.spawn(local_request(
-                            shared.clone(),
-                            Some(relay.clone()),
-                            waiting.clone(),
-                            stop.clone(),
-                            rx,
-                            tx,
-                        ));
-                    }
-                    Err(e) => {
-                        eprintln!("Home: local accept error: {e}");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                }
-            }
-            connection = endpoint.accept() => {
-                let Some(connection) = connection else { break Err(error("Home endpoint closed")); };
-                let shared = shared.clone();
-                tasks.spawn(async move {
-                    if let Ok(conn) = connection.await {
-                        let removed = shared.control(&conn).await.is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
-                        if removed {
-                            conn.close(2u32.into(), b"Home membership removed");
-                        } else {
-                            conn.close(0u32.into(), b"Home control closed");
-                        }
-                    }
-                });
-            }
-            _ = async { accept_delay.as_mut().unwrap().await }, if accept_delay.is_some() => {
-                accept_delay = None;
-            }
-            result = https::accept(&http), if accept_delay.is_none() && https_tasks.len() < 256 => match result {
-                Ok((stream, peer_ip)) => {
-                    if let Some(guard) = conn_limit.try_acquire(peer_ip) {
-                        https_tasks.spawn(https::connection(
-                            stream,
-                            peer_ip,
-                            guard,
-                            shared.clone(),
-                            relay.clone(),
-                            https::acceptor(&tls),
-                        ));
-                    }
-                }
-                Err(e) => {
-                    eprintln!("Home: HTTPS accept error: {e}");
-                    accept_delay = Some(Box::pin(tokio::time::sleep(Duration::from_millis(50))));
-                }
-            },
-            Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
-            Some(_) = https_tasks.join_next(), if !https_tasks.is_empty() => {},
-            _ = &mut expiry => unreachable!(),
-            _ = hint_tick.tick() => shared.flush_hints(),
-            _ = certificates.tick() => {
-                if let Err(e) = shared.refresh_leaf(&leaf).await { eprintln!("Home: cannot renew its certificate: {e}"); }
-            },
-            _ = stop.notified() => break Ok(()),
-            _ = &mut term => break Ok(()),
-        }
-    };
+    control_task.abort();
     platform::remove_endpoint(&location.socket);
     result
 }
 
 async fn local_request(
     shared: Arc<Shared>,
-    relay: Option<iroh_relay::server::http_server::RelayService>,
-    waiting: Arc<Mutex<Option<String>>>,
     stop: Arc<tokio::sync::Notify>,
     mut rx: platform::AsyncRead,
     mut tx: platform::AsyncWrite,
@@ -631,7 +602,7 @@ async fn local_request(
     else {
         return;
     };
-    let wait_msg = waiting.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let wait_msg = shared.waiting.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let result = match request["method"].as_str() {
         Some("invite") => {
             serde_json::from_value(request["args"].clone()).map_err(error).and_then(|args| shared.invite(args))
@@ -666,7 +637,7 @@ async fn local_request(
             Ok(out)
         }
         Some("rm") => shared.remove(request["member"].as_str().unwrap_or_default()).map(|key| {
-            if let Some(relay) = &relay {
+            if let Some(relay) = shared.relay.get() {
                 kick_removed(relay, key);
             }
             json!({"removed": key})
