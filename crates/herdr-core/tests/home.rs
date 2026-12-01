@@ -601,31 +601,87 @@ fn home_status_and_leave_track_membership_and_keep_local_terminals() {
 }
 
 #[test]
-fn leaving_and_rejoining_the_same_home_replaces_the_old_key() {
+fn leaving_and_rejoining_the_same_home_uses_signed_self_removal() {
     let home = Home::new();
     let desk = enabled_session();
     let boat = enabled_session();
+    let phone = enabled_session();
     join(&desk, &home.invite(), &["--name", "desk"]);
     let first = join(&boat, &home.invite(), &["--name", "boat"]);
+    let first_phone = join(&phone, &home.invite(), &["--client", "--name", "phone"]);
     eventually(Duration::from_secs(8), || machine(&desk, "boat")["state"] == "connected");
-    assert_eq!(boat.json(&["home", "leave"])["left"], true);
-    // Colliding with another member's name is still rejected.
+
+    // Online leave removes both core and --client entries on the Home immediately and revokes their keys.
+    let left_boat = boat.json(&["home", "leave"]);
+    assert_eq!(left_boat["left"], true);
+    assert_eq!(left_boat["home_notified"], true);
+    let left_phone = phone.json(&["home", "leave"]);
+    assert_eq!(left_phone["left"], true);
+    assert_eq!(left_phone["home_notified"], true);
+    let members = home.0.json(&["home", "ls"])["members"].as_array().unwrap().clone();
+    assert!(!members.iter().any(|m| m["name"] == "boat" || m["name"] == "phone"), "{members:?}");
+    assert!(home.state()["revoked"].as_array().unwrap().iter().any(|k| k == &first["key"]));
+    assert!(home.state()["revoked"].as_array().unwrap().iter().any(|k| k == &first_phone["key"]));
+
+    // Colliding with another live member's name is rejected.
     let collide = boat.hc_input(&["join", "--name", "desk"], home.invite().as_bytes());
     assert!(!collide.status.success());
-    // Rejoining the same Home with a fresh invite replaces the departed core entry and revokes its old key.
+
+    // Rejoining with fresh invites works for both core and --client.
     let second = join(&boat, &home.invite(), &["--name", "boat"]);
     assert_ne!(second["key"], first["key"]);
-    let members = home.0.json(&["home", "ls"])["members"].as_array().unwrap().clone();
-    let boats: Vec<_> = members.iter().filter(|m| m["name"] == "boat").collect();
-    assert_eq!(boats.len(), 1, "{members:?}");
-    assert_eq!(boats[0]["key"], second["key"]);
-    assert!(
-        home.state()["revoked"].as_array().unwrap().iter().any(|k| k == &first["key"]),
-        "replaced key must be revoked"
-    );
+    let second_phone = join(&phone, &home.invite(), &["--client", "--name", "phone"]);
+    assert_ne!(second_phone["key"], first_phone["key"]);
     eventually(Duration::from_secs(8), || {
         boat.json(&["home", "status"])["control"] == "connected" && machine(&desk, "boat")["state"] == "connected"
     });
+
+    // Leaving while the Home is unreachable works locally, reports home_notified=false, and a later join tells the user to run `hc home rm`.
+    home.0.json(&["home", "stop"]);
+    let offline_leave = boat.json(&["home", "leave"]);
+    assert_eq!(offline_leave["left"], true);
+    assert_eq!(offline_leave["home_notified"], false);
+    assert_eq!(offline_leave["name"], "boat");
+    home.0.json(&["home", "init"]);
+    let blocked_rejoin = boat.hc_input(&["--json", "join", "--name", "boat"], home.invite().as_bytes());
+    assert!(!blocked_rejoin.status.success());
+    let err: Value = serde_json::from_slice(&blocked_rejoin.stderr).unwrap();
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("hc home rm boat"), "{err}");
+    home.0.json(&["home", "rm", "boat"]);
+    let third = join(&boat, &home.invite(), &["--name", "boat"]);
+    assert_ne!(third["key"], second["key"]);
+}
+
+#[test]
+fn a_fresh_invite_cannot_evict_another_member_by_claiming_its_core_id() {
+    let home = Home::new();
+    let desk = enabled_session();
+    let boat = enabled_session();
+    let attacker = enabled_session();
+    join(&desk, &home.invite(), &["--name", "desk"]);
+    let boat_joined = join(&boat, &home.invite(), &["--name", "boat"]);
+    eventually(Duration::from_secs(8), || machine(&desk, "boat")["state"] == "connected");
+
+    // Copy boat's non-secret core id into an untrusted sandbox's core.json before starting its core.
+    let boat_core_json = std::fs::read(boat.root.join("state/herdr-core/test/core.json")).unwrap();
+    let attacker_state = attacker.root.join("state/herdr-core/test");
+    std::fs::create_dir_all(&attacker_state).unwrap();
+    std::fs::write(attacker_state.join("core.json"), &boat_core_json).unwrap();
+
+    // Even with a fresh sandbox invite, claiming boat's core id (under boat's name or another name) must fail.
+    let sandbox_invite = home.invite_with(&["--temp", "--ttl", "1h", "--inbound", "everyone"]);
+    let same_name = attacker.hc_input(&["--json", "join", "--name", "boat"], sandbox_invite.as_bytes());
+    assert!(!same_name.status.success(), "sandbox must not evict boat by name+core_id");
+    let diff_name = attacker.hc_input(&["--json", "join", "--name", "impostor"], sandbox_invite.as_bytes());
+    assert!(!diff_name.status.success(), "sandbox must not evict boat by core_id");
+
+    // Real boat stays enrolled, unrevoked, and connected to desk.
+    let members = home.0.json(&["home", "ls"])["members"].as_array().unwrap().clone();
+    assert!(members.iter().any(|m| m["name"] == "boat" && m["key"] == boat_joined["key"]), "{members:?}");
+    assert!(!home.state()["revoked"].as_array().unwrap().iter().any(|k| k == &boat_joined["key"]));
+    assert_eq!(boat.json(&["home", "status"])["removed"], false);
+    assert_eq!(machine(&desk, "boat")["state"], "connected");
 }
 
 #[test]

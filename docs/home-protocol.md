@@ -66,7 +66,10 @@ the Home key, the 32 raw bytes of the removed key and the revision as a
 big-endian `u64`. Require your key and a revision at least as recent as the
 last verified book. Persist the receipt and close peer connections. `POST /join`
 returns HTTP 410 for a removed key using a valid invitation. A removed key
-cannot enroll again.
+cannot enroll again. A member can also remove itself with `POST /leave`, sending
+`key` and the 64 signature bytes over the ASCII domain `herdr-home/0 leave\0`
+followed by the 32 raw bytes of the Home endpoint ID. The Home revokes the key,
+publishes the new revision, and disconnects its relay session.
 
 ## Core connection
 

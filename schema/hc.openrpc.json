@@ -433,9 +433,23 @@
       },
       "HomeLeaveResult": {
         "properties": {
+          "home_notified": {
+            "description": "Whether the Home accepted the signed self-removal before forgetting the key locally.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "left": {
             "description": "True if a saved Home enrollment was forgotten; false if already not in a Home.",
             "type": "boolean"
+          },
+          "name": {
+            "description": "The departed member's name on the Home, when known.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

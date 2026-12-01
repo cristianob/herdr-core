@@ -17,6 +17,7 @@ const BOOK_DOMAIN: &[u8] = b"herdr-home/0 book\0";
 const JOIN_DOMAIN: &[u8] = b"herdr-home/0 join\0";
 const REMOVED_DOMAIN: &[u8] = b"herdr-home/0 removed\0";
 const REVOKED_DOMAIN: &[u8] = b"herdr-home/0 revoked\0";
+const LEAVE_DOMAIN: &[u8] = b"herdr-home/0 leave\0";
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -346,6 +347,23 @@ impl RemovalProbe {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+pub(super) struct LeaveRequest {
+    pub key: EndpointId,
+    signature: Signature,
+}
+
+impl LeaveRequest {
+    pub fn new(home: EndpointId, key: &SecretKey) -> Self {
+        let signature = key.sign(&[LEAVE_DOMAIN, home.as_bytes()].concat());
+        Self { key: key.public(), signature }
+    }
+
+    pub fn proves_key(&self, home: EndpointId) -> bool {
+        self.key.verify(&[LEAVE_DOMAIN, home.as_bytes()].concat(), &self.signature).is_ok()
+    }
+}
+
 pub(super) fn hash(data: impl AsRef<[u8]>) -> [u8; 32] {
     Sha256::digest(data).into()
 }
@@ -448,5 +466,19 @@ mod tests {
         assert!(!book.allows(other_key, sandbox_key, 9));
         assert!(!book.allows(sandbox_key, a_key, 9));
         assert!(!book.allows(a_key, sandbox_key, 10));
+    }
+
+    #[test]
+    fn leave_request_is_bound_to_key_home_and_leave_domain() {
+        let home = SecretKey::generate().public();
+        let other_home = SecretKey::generate().public();
+        let key = SecretKey::generate();
+        let leave = LeaveRequest::new(home, &key);
+        assert!(leave.proves_key(home));
+        assert!(!leave.proves_key(other_home));
+        // A RemovalProbe cannot be replayed as a LeaveRequest.
+        let probe = RemovalProbe::new(home, &key);
+        let as_leave: LeaveRequest = serde_json::from_slice(&serde_json::to_vec(&probe).unwrap()).unwrap();
+        assert!(!as_leave.proves_key(home));
     }
 }

@@ -778,7 +778,16 @@ fn home_output(value: &Value) -> String {
         return out;
     }
     if let Some(left) = value["left"].as_bool() {
-        return if left { "Left Home; local terminals are untouched." } else { "Not joined to a Home." }.into();
+        if !left {
+            return "Not joined to a Home.".into();
+        }
+        if value["home_notified"] == false {
+            let member = value["name"].as_str().unwrap_or("<name>");
+            return format!(
+                "Left Home locally; local terminals are untouched. The Home could not be reached, so it still lists {member}; ask its owner to run `hc home rm {member}` before rejoining."
+            );
+        }
+        return "Left Home; local terminals are untouched.".into();
     }
     if value["stopped"] == true {
         return "Home stopped.".into();

@@ -1,7 +1,7 @@
 use super::{InviteArgs, Outbound, https};
 use crate::home::book::{
-    self, Book, Control, Enroll, Hints, HomeAddr, Inbound, Invite, Policy, RemovalProbe, Revocation, Server,
-    SignedBook, Snapshot, clock,
+    self, Book, Control, Enroll, Hints, HomeAddr, Inbound, Invite, LeaveRequest, Policy, RemovalProbe, Revocation,
+    Server, SignedBook, Snapshot, clock,
 };
 use crate::home::net::{self, error};
 use crate::paths::{Paths, write_secret};
@@ -191,7 +191,7 @@ impl Shared {
         Ok(json!({"token": payload, "expires_in_secs": 600}))
     }
 
-    pub(super) fn enroll(&self, enroll: Enroll) -> io::Result<(Snapshot, Option<EndpointId>)> {
+    pub(super) fn enroll(&self, enroll: Enroll) -> io::Result<Snapshot> {
         let mut state = self.lock();
         let token = token_hash(&enroll.token);
         let redemption = state
@@ -206,7 +206,7 @@ impl Shared {
         }
         if let Some(key) = redemption.used_by {
             return if key == member.key && state.book.members.get(&key).is_some_and(|m| m.policy.live(clock())) {
-                Ok((self.snapshot(&state, member.key)?, None))
+                self.snapshot(&state, member.key)
             } else {
                 Err(error("invitation has already been used"))
             };
@@ -224,7 +224,7 @@ impl Shared {
             let mut next = state.clone();
             next.invites.get_mut(&token).unwrap().used_by = Some(member.key);
             self.persist(&mut state, next)?;
-            return Ok((self.snapshot(&state, member.key)?, None));
+            return self.snapshot(&state, member.key);
         }
         if let Some(core) = &member.core {
             crate::addr::check_name(&core.name).map_err(|e| error(e.message))?;
@@ -232,18 +232,17 @@ impl Shared {
                 return Err(error("invalid core id"));
             }
         }
-        let replaced = member.core.as_ref().and_then(|core| {
-            state
-                .book
-                .members
-                .values()
-                .find(|m| m.core.as_ref().is_some_and(|existing| existing.id == core.id))
-                .map(|m| m.key)
-        });
-        if state.book.members.values().any(|m| Some(m.key) != replaced && m.name == member.name) {
-            return Err(error("a Home member already uses that name"));
+        if let Some(existing) = state.book.members.values().find(|m| {
+            m.name == member.name
+                || (member.core.is_some()
+                    && m.core.as_ref().map(|core| &core.id) == member.core.as_ref().map(|core| &core.id))
+        }) {
+            return Err(error(format!(
+                "a Home member already uses that name or core id ({}); remove the old entry with `hc home rm {}` on a device that manages the Home, then join again",
+                existing.name, existing.name
+            )));
         }
-        if state.book.members.len() - usize::from(replaced.is_some()) >= 128 {
+        if state.book.members.len() >= 128 {
             return Err(error("Home has reached its member limit"));
         }
         if redemption.ttl.is_some() && member.core.is_none() {
@@ -257,23 +256,12 @@ impl Shared {
         };
         let member_key = member.key;
         let mut next = state.clone();
-        if let Some(old_key) = replaced {
-            if let Some(exp) = next.book.members.get(&old_key).and_then(|m| m.policy.expires_at) {
-                next.expired_revoked.insert(old_key, now.max(exp));
-            }
-            next.revoked.insert(old_key);
-            next.book.members.remove(&old_key);
-        }
         next.prune_expired_tombstones(now, EXPIRED_TOMBSTONE_GRACE);
         next.invites.get_mut(&token).unwrap().used_by = Some(member_key);
         next.book.members.insert(member_key, member);
         next.book.revision += 1;
         self.persist(&mut state, next)?;
-        if let Some(old_key) = replaced {
-            self.hints.lock().unwrap().remove(&old_key);
-            self.hint_times.lock().unwrap_or_else(|p| p.into_inner()).remove(&old_key);
-        }
-        Ok((self.snapshot(&state, member_key)?, replaced))
+        self.snapshot(&state, member_key)
     }
 
     pub(super) fn remove(&self, member: &str) -> io::Result<EndpointId> {
@@ -281,6 +269,21 @@ impl Shared {
         let key = state.book.key(member).ok_or_else(|| error("no such Home member"))?;
         self.revoke(&mut state, &[key])?;
         Ok(key)
+    }
+
+    pub(super) fn leave(&self, request: LeaveRequest) -> io::Result<Option<EndpointId>> {
+        let mut state = self.lock();
+        if !request.proves_key(state.addr.key) {
+            return Err(error("invalid leave signature"));
+        }
+        if state.book.members.contains_key(&request.key) {
+            self.revoke(&mut state, &[request.key])?;
+            return Ok(Some(request.key));
+        }
+        if state.revoked.contains(&request.key) {
+            return Ok(None);
+        }
+        Err(io::Error::new(io::ErrorKind::NotFound, "no such Home member"))
     }
 
     pub(super) fn removed(&self, probe: RemovalProbe) -> Option<Revocation> {
@@ -327,8 +330,13 @@ impl Shared {
         let now = clock();
         let mut next = state.clone();
         for key in keys {
-            if let Some(exp) = next.book.members.get(key).and_then(|member| member.policy.expires_at) {
-                next.expired_revoked.insert(*key, now.max(exp));
+            if let Some(member) = next.book.members.get(key) {
+                if member.core.as_ref().map(|core| &core.id) == next.designated.as_ref() {
+                    next.designated = None;
+                }
+                if let Some(exp) = member.policy.expires_at {
+                    next.expired_revoked.insert(*key, now.max(exp));
+                }
             }
             next.revoked.insert(*key);
         }
@@ -605,6 +613,7 @@ impl State {
             .map(|member| member.key);
         if self.designated.is_some() {
             let Some(existing_key) = existing else {
+                self.designated = None;
                 return save(path, self);
             };
             if !crate::home::member::has_key(paths, &self.addr, existing_key)? {

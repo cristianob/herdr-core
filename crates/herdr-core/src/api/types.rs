@@ -74,6 +74,12 @@ pub struct HomeStatusResult {
 pub struct HomeLeaveResult {
     /// True if a saved Home enrollment was forgotten; false if already not in a Home.
     pub left: bool,
+    /// Whether the Home accepted the signed self-removal before forgetting the key locally.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_notified: Option<bool>,
+    /// The departed member's name on the Home, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 // Request types below are both the API's params (serde, schema) and the CLI's

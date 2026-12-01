@@ -772,12 +772,29 @@ pub(crate) fn status(core: &Core) -> Result<crate::api::HomeStatusResult, RpcErr
     })
 }
 
-pub(super) fn leave_offline(paths: &Paths) -> io::Result<bool> {
+async fn leave_local(paths: &Paths) -> io::Result<crate::api::HomeLeaveResult> {
     if !paths.state.exists() {
-        return Ok(false);
+        return Ok(crate::api::HomeLeaveResult { left: false, home_notified: None, name: None });
     }
     let _lock = join_lock(paths)?.ok_or_else(|| error("another join is running"))?;
     let member_file = paths.state.join("home-member.json");
+    let saved: Option<Local> = read_state(&member_file).ok().flatten();
+    let mut home_notified = None;
+    let mut name = None;
+    if let Some(local) = saved {
+        let key = SecretKey::from_bytes(&local.key);
+        if let Some(snapshot) = &local.snapshot
+            && let Ok(book) = snapshot.book.verify(local.home.key)
+            && let Some(member) = book.members.get(&key.public())
+        {
+            name = Some(member.name.clone());
+        }
+        if local.revoked.is_some() {
+            home_notified = Some(true);
+        } else if local.snapshot.is_some() {
+            home_notified = Some(service::leave(&local.home, &key).await.is_ok());
+        }
+    }
     let existed = match std::fs::remove_file(&member_file) {
         Ok(()) => true,
         Err(err) if err.kind() == io::ErrorKind::NotFound => false,
@@ -790,11 +807,15 @@ pub(super) fn leave_offline(paths: &Paths) -> io::Result<bool> {
             Err(err) => return Err(err),
         }
     }
-    Ok(existed)
+    Ok(crate::api::HomeLeaveResult { left: existed, home_notified, name })
+}
+
+pub(super) fn leave_offline(paths: &Paths) -> io::Result<crate::api::HomeLeaveResult> {
+    service::runtime()?.block_on(leave_local(paths))
 }
 
 pub(crate) async fn leave(core: &Arc<Core>) -> Result<crate::api::HomeLeaveResult, RpcError> {
-    let left = leave_offline(&core.paths).map_err(|err| {
+    let result = leave_local(&core.paths).await.map_err(|err| {
         if err.to_string() == "another join is running" {
             RpcError::new("unavailable", err.to_string(), "try again shortly")
         } else {
@@ -806,7 +827,7 @@ pub(crate) async fn leave(core: &Arc<Core>) -> Result<crate::api::HomeLeaveResul
     while core.home.lock().unwrap().is_some() && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    Ok(crate::api::HomeLeaveResult { left })
+    Ok(result)
 }
 
 pub(crate) fn reload(core: &Arc<Core>) -> io::Result<()> {

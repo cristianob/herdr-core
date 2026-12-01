@@ -1,4 +1,4 @@
-use super::book::{self, Enroll, HomeAddr, Invite, RemovalProbe, Revocation, Server, Snapshot, clock};
+use super::book::{self, Enroll, HomeAddr, Invite, LeaveRequest, RemovalProbe, Revocation, Server, Snapshot, clock};
 use super::net::{self, HOME_ALPN, error};
 use crate::paths::{Paths, write_secret};
 use crate::platform::{self, AsyncListener};
@@ -213,8 +213,7 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
             if let Some(stream) = crate::client::connect_existing(&paths) {
                 crate::client::call(&stream, "home.leave", json!({})).map_err(|e| error(e.message))
             } else {
-                let left = super::member::leave_offline(&paths)?;
-                Ok(json!({"left": left}))
+                serde_json::to_value(super::member::leave_offline(&paths)?).map_err(Into::into)
             }
         }
         HomeCmd::Stop => {
@@ -706,4 +705,10 @@ pub(super) async fn removed(addr: &HomeAddr, key: &SecretKey) -> io::Result<Opti
     let probe = RemovalProbe::new(addr.key, key);
     let budget = Duration::from_secs((addr.servers().count().clamp(1, 5) as u64) * 2 + 1);
     tokio::time::timeout(budget, https::removed(addr, probe)).await.map_err(error)?
+}
+
+pub(super) async fn leave(addr: &HomeAddr, key: &SecretKey) -> io::Result<()> {
+    let request = LeaveRequest::new(addr.key, key);
+    let budget = Duration::from_secs((addr.servers().count().clamp(1, 5) as u64) * 2 + 1);
+    tokio::time::timeout(budget, https::leave(addr, request)).await.map_err(error)?
 }

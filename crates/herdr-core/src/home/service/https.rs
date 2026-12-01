@@ -1,5 +1,5 @@
 use super::{Shared, State, book};
-use crate::home::book::{Enroll, HomeAddr, RemovalProbe, Snapshot};
+use crate::home::book::{Enroll, HomeAddr, LeaveRequest, RemovalProbe, Snapshot};
 use crate::home::net::{ca_config, error};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -386,8 +386,12 @@ async fn dispatch(
                 .expect("relay returns an HTTP response")
         }
         (&Method::GET, RELAY_PROBE_RELATIVE_PATH) => response(StatusCode::OK, Bytes::new()),
-        (&Method::POST, route @ ("join" | "removed")) => {
-            let joining = route == "join";
+        (&Method::POST, route @ ("join" | "removed" | "leave")) => {
+            let route = match route {
+                "join" => "join",
+                "leave" => "leave",
+                _ => "removed",
+            };
             let Some(_permit) = shared.join_limit.enter(peer_ip) else {
                 return response(StatusCode::TOO_MANY_REQUESTS, "Home is busy, try again shortly");
             };
@@ -395,23 +399,27 @@ async fn dispatch(
                 tokio::time::timeout(BODY_TIMEOUT, Limited::new(req.into_body(), book::MAX_JOIN).collect()).await;
             let Ok(Ok(body)) = body else { return response(StatusCode::BAD_REQUEST, "invalid Home request") };
             let body = body.to_bytes();
-            let result = if joining {
-                serde_json::from_slice(&body).map_err(error).and_then(|request| shared.enroll(request)).and_then(
-                    |(snapshot, replaced)| {
-                        if let Some(old_key) = replaced {
-                            super::kick_removed(&relay, old_key);
+            let result = match route {
+                "join" => serde_json::from_slice(&body)
+                    .map_err(error)
+                    .and_then(|request| shared.enroll(request))
+                    .and_then(|snapshot| serde_json::to_vec(&snapshot).map(Some).map_err(error)),
+                "leave" => serde_json::from_slice(&body).map_err(error).and_then(|request| shared.leave(request)).map(
+                    |removed| {
+                        if let Some(key) = removed {
+                            super::kick_removed(&relay, key);
                         }
-                        serde_json::to_vec(&snapshot).map(Some).map_err(error)
+                        Some(b"{}".to_vec())
                     },
-                )
-            } else {
-                serde_json::from_slice(&body).map_err(error).and_then(|probe| {
+                ),
+                _ => serde_json::from_slice(&body).map_err(error).and_then(|probe| {
                     shared.removed(probe).map(|receipt| serde_json::to_vec(&receipt).map_err(error)).transpose()
-                })
+                }),
             };
             match result {
                 Ok(Some(bytes)) => response(StatusCode::OK, bytes),
                 Ok(None) => response(StatusCode::NOT_FOUND, "not found"),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => response(StatusCode::NOT_FOUND, e.to_string()),
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => response(StatusCode::GONE, e.to_string()),
                 Err(e) => response(StatusCode::FORBIDDEN, e.to_string()),
             }
@@ -440,6 +448,14 @@ pub(super) async fn removed(home: &HomeAddr, probe: RemovalProbe) -> io::Result<
     match status {
         StatusCode::OK => Ok(Some(serde_json::from_slice(&body)?)),
         StatusCode::NOT_FOUND => Ok(None),
+        _ => Err(error(String::from_utf8_lossy(&body))),
+    }
+}
+
+pub(super) async fn leave(home: &HomeAddr, request: LeaveRequest) -> io::Result<()> {
+    let (status, body) = post(home, "/leave", &request).await?;
+    match status {
+        StatusCode::OK => Ok(()),
         _ => Err(error(String::from_utf8_lossy(&body))),
     }
 }
