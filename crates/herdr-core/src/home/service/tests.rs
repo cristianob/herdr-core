@@ -90,3 +90,57 @@ fn expired_sandbox_tombstones_are_pruned_after_grace_while_manual_removals_stay(
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn removed_probe_outer_timeout_covers_fallback_past_stalled_addresses() {
+    use tokio::net::TcpListener;
+
+    // Two stalled listeners that accept TCP and never speak TLS (each hits the 2s per-address timeout).
+    let stall1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let real = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let real_port = real.local_addr().unwrap().port();
+
+    let mut state = State::new(Server::new("127.0.0.1".into(), stall1.local_addr().unwrap().port()).unwrap(), None, false).unwrap();
+    state.addr.known = vec![
+        Server::new("127.0.0.1".into(), stall2.local_addr().unwrap().port()).unwrap(),
+        Server::new("127.0.0.1".into(), real_port).unwrap(),
+    ];
+    https::issue_leaf(&mut state).unwrap();
+    let revoked_key = SecretKey::generate();
+    state.revoked.insert(revoked_key.public());
+    state.book.revision = 5;
+    let addr = state.addr.clone();
+    let (tls, _) = https::server_tls(&state).unwrap();
+    let shared = Arc::new(Shared::new(PathBuf::new(), state));
+    let relay = iroh_relay::server::http_server::RelayService::new(
+        iroh_relay::server::http_server::Handlers::default(),
+        Default::default(),
+        None,
+        iroh_relay::KeyCache::new(16),
+        shared.clone(),
+        Arc::new(iroh_relay::server::Metrics::default()),
+    );
+    let conns = Arc::new(https::ConnLimit::default());
+
+    let hold1 = tokio::spawn(async move {
+        let _keep = stall1.accept().await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+    let hold2 = tokio::spawn(async move {
+        let _keep = stall2.accept().await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+    let answer = tokio::spawn(async move {
+        let (stream, peer) = real.accept().await.unwrap();
+        let ip = peer.ip().to_canonical();
+        let guard = conns.try_acquire(ip).unwrap();
+        https::connection(stream, ip, guard, shared, relay, https::acceptor(&tls)).await;
+    });
+
+    let receipt = super::removed(&addr, &revoked_key).await.unwrap().expect("must reach 3rd address");
+    receipt.verify(addr.key, revoked_key.public(), 5).unwrap();
+    hold1.abort();
+    hold2.abort();
+    let _ = answer.await;
+}

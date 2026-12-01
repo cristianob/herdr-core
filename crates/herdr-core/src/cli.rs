@@ -695,6 +695,18 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
     }))
 }
 
+fn format_inbound(policy: &Value, inbound_names: Option<&Value>) -> String {
+    let inbound = &policy["inbound"];
+    if let Some(word) = inbound.as_str() {
+        return word.into();
+    }
+    if let Some(selected) = inbound_names.and_then(Value::as_array).or_else(|| inbound["selected"].as_array()) {
+        let names: Vec<&str> = selected.iter().filter_map(Value::as_str).collect();
+        return if names.is_empty() { "nobody".into() } else { names.join(", ") };
+    }
+    "everyone".into()
+}
+
 /// A request as the JSON the API takes.
 fn home_output(value: &Value) -> String {
     if let Some(token) = value["token"].as_str() {
@@ -724,7 +736,15 @@ fn home_output(value: &Value) -> String {
                     } else {
                         "core"
                     };
-                    format!("{} ({kind})", member["name"].as_str().unwrap_or_default())
+                    let state = if member["online"] == true { "online" } else { "offline" };
+                    let inbound = format_inbound(&member["policy"], member.get("inbound_names"));
+                    let outbound = if member["policy"]["outbound_off"] == true { "off" } else { "on" };
+                    format!(
+                        "{:<16} {:<9} {:<7}  in: {inbound}, out: {outbound}",
+                        member["name"].as_str().unwrap_or_default(),
+                        format!("({kind})"),
+                        state,
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -732,19 +752,7 @@ fn home_output(value: &Value) -> String {
     }
     if let Some(name) = value["member"]["name"].as_str() {
         let outbound = if value["policy"]["outbound_off"] == true { "off" } else { "on" };
-        let inbound = &value["policy"]["inbound"];
-        let inbound = inbound.as_str().map_or_else(
-            || {
-                inbound["selected"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            },
-            String::from,
-        );
+        let inbound = format_inbound(&value["policy"], value.get("inbound_names"));
         return format!("{name} can receive connections from {inbound}. Outbound access is {outbound}.");
     }
     if let Some(blocked) = value["blocked"].as_bool() {

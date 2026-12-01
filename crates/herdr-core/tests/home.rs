@@ -180,12 +180,23 @@ fn home_outlives_its_launching_terminal_and_recreates_its_socket_directory() {
     eventually(Duration::from_secs(5), || {
         !home.0.hc(&["get", terminal]).status.success() && home.0.hc(&["home", "ls"]).status.success()
     });
-    let before = home.0.json(&["home", "ls"]);
+    let before: Vec<_> = home.0.json(&["home", "ls"])["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["key"].clone())
+        .collect();
     home.0.json(&["home", "stop"]);
     std::fs::remove_dir_all(home.0.root.join("run/herdr-core/home")).unwrap();
     let mut daemon = home.0.cmd().args(["home", "serve"]).stdin(Stdio::null()).spawn().unwrap();
     eventually(Duration::from_secs(5), || home.0.hc(&["home", "ls"]).status.success());
-    assert_eq!(home.0.json(&["home", "ls"]), before);
+    let after: Vec<_> = home.0.json(&["home", "ls"])["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["key"].clone())
+        .collect();
+    assert_eq!(after, before);
     home.0.json(&["home", "stop"]);
     assert!(daemon.wait().unwrap().success());
 }
@@ -493,6 +504,28 @@ async fn a_same_instance_can_replace_its_stream_and_then_its_connection() {
     };
     tokio::time::timeout(Duration::from_secs(3), exercise).await.unwrap();
     endpoint.close().await;
+}
+
+#[test]
+fn home_cli_reports_friendly_missing_error_online_state_and_access_names() {
+    let empty = enabled_session();
+    let (_, missing) = empty.err(&["home", "ls"]);
+    assert_eq!(missing["error"]["message"], "no Home runs here; start one with hc home init");
+
+    let home = Home::new();
+    let desk = enabled_session();
+    let box_core = enabled_session();
+    join(&desk, &home.invite(), &["--name", "desk"]);
+    join(&box_core, &home.invite(), &["--name", "box"]);
+    let access = home.0.json(&["home", "access", "box", "--inbound", "desk", "--outbound", "off"]);
+    assert_eq!(access["inbound_names"], json!(["desk"]));
+    eventually(Duration::from_secs(8), || {
+        home.0.json(&["home", "ls"])["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "box" && m["online"] == true && m["inbound_names"] == json!(["desk"]))
+    });
 }
 
 #[test]

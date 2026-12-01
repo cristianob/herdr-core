@@ -176,3 +176,31 @@ fn connect_counts_the_plain_lines_the_core_answers() {
         assert_eq!(plain_line(format!("{line}\n").as_bytes()), (answered, last), "{line}");
     }
 }
+
+#[test]
+fn home_output_formats_access_names_ls_online_and_linger_warning() {
+    let access = home_output(&json!({
+        "member": {"name": "box"},
+        "policy": {"inbound": {"selected": ["0000000000000000000000000000000000000000000000000000000000000000"]}, "outbound_off": true},
+        "inbound_names": ["desk", "phone"],
+    }));
+    assert_eq!(access, "box can receive connections from desk, phone. Outbound access is off.");
+
+    let ls = home_output(&json!({
+        "members": [
+            {"name": "desk", "core": {"id": "a", "name": "desk"}, "online": true},
+            {"name": "box", "core": {"id": "b", "name": "box"}, "online": false,
+             "policy": {"inbound": {"selected": ["hex"]}, "outbound_off": true, "expires_at": 999},
+             "inbound_names": ["desk"]},
+        ]
+    }));
+    assert!(ls.contains("desk") && ls.contains("(core)") && ls.contains("online") && ls.contains("in: everyone, out: on"), "{ls}");
+    assert!(ls.contains("box") && ls.contains("(sandbox)") && ls.contains("offline") && ls.contains("in: desk, out: off"), "{ls}");
+
+    let init = home_output(&json!({
+        "listening": "1.2.3.4:8443",
+        "keeps_running_after_logout": false,
+        "logout_linger_user": "alice",
+    }));
+    assert!(init.contains("warning:") && init.contains("sudo loginctl enable-linger -- alice"), "{init}");
+}

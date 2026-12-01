@@ -57,8 +57,9 @@ Removal delivers a message with a `revoked` field before control
 closes with QUIC application code 2. After the control connection fails, a member can send
 `POST /removed` with `key` and the 64 signature bytes over the ASCII
 domain `herdr-home/0 removed\0` followed by the 32 raw bytes of the Home
-endpoint ID. A valid request from a removed key returns the same signed
-receipt found in the control message's `revoked` field. Other requests receive 404.
+endpoint ID. A valid request from a removed key returns a signed removal receipt in the same
+format as the control message's `revoked` field, signed at the Home's current
+revision. Other requests receive 404.
 The receipt holds `key`, `revision`, and `signature`. Verify the signature against
 `home.key` over the ASCII domain `herdr-home/0 revoked\0`, the 32 raw bytes of
 the Home key, the 32 raw bytes of the removed key and the revision as a

@@ -193,6 +193,7 @@ struct Shared {
     signed_book: Mutex<Option<(u64, SignedBook)>>,
     hints: Mutex<Hints>,
     hint_times: Mutex<BTreeMap<EndpointId, std::time::Instant>>,
+    online: Mutex<BTreeMap<EndpointId, usize>>,
     updates: tokio::sync::watch::Sender<()>,
     join_limit: https::JoinLimit,
     relay_off: bool,
@@ -207,10 +208,46 @@ impl Shared {
             signed_book: Mutex::new(None),
             hints: Default::default(),
             hint_times: Default::default(),
+            online: Default::default(),
             updates: tokio::sync::watch::channel(()).0,
             join_limit: Default::default(),
             relay_off,
         }
+    }
+}
+
+struct OnlineGuard<'a> {
+    online: &'a Mutex<BTreeMap<EndpointId, usize>>,
+    id: EndpointId,
+}
+
+impl<'a> OnlineGuard<'a> {
+    fn enter(online: &'a Mutex<BTreeMap<EndpointId, usize>>, id: EndpointId) -> Self {
+        *online.lock().unwrap_or_else(|p| p.into_inner()).entry(id).or_insert(0) += 1;
+        Self { online, id }
+    }
+}
+
+impl Drop for OnlineGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self.online.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = map.get_mut(&self.id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.id);
+            }
+        }
+    }
+}
+
+fn inbound_names(book: &Book, policy: &Policy) -> Option<Vec<String>> {
+    match &policy.inbound {
+        Inbound::Selected(keys) => Some(
+            keys.iter()
+                .map(|key| book.members.get(key).map_or_else(|| key.to_string(), |member| member.name.clone()))
+                .collect(),
+        ),
+        _ => None,
     }
 }
 
@@ -450,7 +487,12 @@ impl Shared {
             next.book.revision += 1;
             self.persist(&mut state, next)?;
         }
-        Ok(json!({"member": state.book.members[&key], "policy": state.book.members[&key].policy}))
+        let member = &state.book.members[&key];
+        let mut out = json!({"member": member, "policy": member.policy});
+        if let Some(names) = inbound_names(&state.book, &member.policy) {
+            out["inbound_names"] = json!(names);
+        }
+        Ok(out)
     }
 
     fn persist(&self, state: &mut State, next: State) -> io::Result<()> {
@@ -496,6 +538,7 @@ impl Shared {
         };
         let (mut tx, mut rx) =
             tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await.map_err(error)?.map_err(error)?;
+        let _online = OnlineGuard::enter(&self.online, id);
         let announce = async {
             loop {
                 let mut addresses: Vec<SocketAddr> = book::read(&mut rx, book::MAX_JOIN).await?;
@@ -847,7 +890,12 @@ fn open_lock(path: PathBuf) -> io::Result<std::fs::File> {
 }
 
 fn manage(location: &Location, request: Value) -> io::Result<Value> {
-    let mut stream = platform::connect(&location.socket).map_err(|e| error(format!("Home is not running: {e}")))?;
+    let mut stream = platform::connect(&location.socket).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+            io::Error::new(e.kind(), "no Home runs here; start one with hc home init")
+        }
+        _ => error(format!("cannot connect to Home: {e}")),
+    })?;
     let bytes = serde_json::to_vec(&request)?;
     stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
     stream.write_all(&bytes)?;
@@ -1007,7 +1055,24 @@ async fn local_request(
         Some("status") => {
             Ok(json!({"version": env!("CARGO_PKG_VERSION"), "listening": shared.lock().addr.server}))
         }
-        Some("ls") => Ok(json!({"members": shared.lock().book.members.values().collect::<Vec<_>>()})),
+        Some("ls") => {
+            let state = shared.lock();
+            let online = shared.online.lock().unwrap_or_else(|p| p.into_inner());
+            let members: Vec<Value> = state
+                .book
+                .members
+                .values()
+                .map(|member| {
+                    let mut entry = serde_json::to_value(member).unwrap_or_default();
+                    entry["online"] = online.get(&member.key).is_some_and(|&n| n > 0).into();
+                    if let Some(names) = inbound_names(&state.book, &member.policy) {
+                        entry["inbound_names"] = json!(names);
+                    }
+                    entry
+                })
+                .collect();
+            Ok(json!({"members": members}))
+        }
         Some("rm") => shared.remove(request["member"].as_str().unwrap_or_default()).map(|key| {
             kick_removed(&relay, key);
             json!({"removed": key})
@@ -1070,5 +1135,6 @@ pub(super) async fn enroll(addr: &HomeAddr, request: Enroll) -> io::Result<Snaps
 
 pub(super) async fn removed(addr: &HomeAddr, key: &SecretKey) -> io::Result<Option<Revocation>> {
     let probe = RemovalProbe::new(addr.key, key);
-    tokio::time::timeout(Duration::from_secs(3), https::removed(addr, probe)).await.map_err(error)?
+    let budget = Duration::from_secs((addr.servers().count().clamp(1, 5) as u64) * 2 + 1);
+    tokio::time::timeout(budget, https::removed(addr, probe)).await.map_err(error)?
 }
