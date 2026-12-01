@@ -791,7 +791,7 @@ async fn leave_local(paths: &Paths) -> io::Result<crate::api::HomeLeaveResult> {
         }
         if local.revoked.is_some() {
             home_notified = Some(true);
-        } else if local.snapshot.is_some() {
+        } else {
             home_notified = Some(service::leave(&local.home, &key).await.is_ok());
         }
     }

@@ -280,10 +280,7 @@ impl Shared {
             self.revoke(&mut state, &[request.key])?;
             return Ok(Some(request.key));
         }
-        if state.revoked.contains(&request.key) {
-            return Ok(None);
-        }
-        Err(io::Error::new(io::ErrorKind::NotFound, "no such Home member"))
+        Ok(None)
     }
 
     pub(super) fn removed(&self, probe: RemovalProbe) -> Option<Revocation> {

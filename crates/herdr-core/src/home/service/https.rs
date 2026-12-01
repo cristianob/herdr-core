@@ -419,7 +419,6 @@ async fn dispatch(
             match result {
                 Ok(Some(bytes)) => response(StatusCode::OK, bytes),
                 Ok(None) => response(StatusCode::NOT_FOUND, "not found"),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => response(StatusCode::NOT_FOUND, e.to_string()),
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => response(StatusCode::GONE, e.to_string()),
                 Err(e) => response(StatusCode::FORBIDDEN, e.to_string()),
             }

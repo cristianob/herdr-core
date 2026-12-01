@@ -341,7 +341,7 @@ fn init(location: &Location, file: &Path, opts: InitOpts) -> io::Result<Value> {
         crate::client::wait_for_startup(&location.socket, "Home", || std::fs::read_to_string(&startup_failure).ok())
             .map_err(error)?;
         if installed {
-            confirm_listening(location, &startup_failure)?;
+            confirm_listening(location, &startup_failure, &log)?;
         }
     }
     let (keeps_running_after_logout, logout_linger_user) = rt.block_on(platform::home_logout_linger());
@@ -360,26 +360,20 @@ fn init(location: &Location, file: &Path, opts: InitOpts) -> io::Result<Value> {
     Ok(out)
 }
 
-fn confirm_listening(location: &Location, startup_failure: &Path) -> io::Result<()> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        match manage(location, json!({"method": "status"})) {
-            Ok(status) => match status["waiting"].as_str() {
-                None => return Ok(()),
-                Some(msg) if msg.starts_with("starting on ") && std::time::Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(50));
+fn confirm_listening(location: &Location, startup_failure: &Path, log: &Path) -> io::Result<()> {
+    match manage(location, json!({"method": "status"})) {
+        Ok(status) => match status["waiting"].as_str() {
+            None => Ok(()),
+            Some(msg) => Err(error(format!("Home is running but {msg}"))),
+        },
+        Err(_) => {
+            if let Ok(reason) = std::fs::read_to_string(startup_failure) {
+                let reason = reason.trim();
+                if !reason.is_empty() {
+                    return Err(error(reason));
                 }
-                Some(msg) => return Err(error(format!("Home is running but {msg}"))),
-            },
-            Err(err) => {
-                if let Ok(reason) = std::fs::read_to_string(startup_failure) {
-                    let reason = reason.trim();
-                    if !reason.is_empty() {
-                        return Err(error(reason));
-                    }
-                }
-                return Err(err);
             }
+            Err(error(format!("Home exited during startup; see {}", log.display())))
         }
     }
 }
@@ -459,8 +453,7 @@ async fn serve(location: Location) -> io::Result<()> {
     let term = platform::termination();
     tokio::pin!(term);
     let stop = Arc::new(tokio::sync::Notify::new());
-    let waiting: Arc<Mutex<Option<String>>> =
-        Arc::new(Mutex::new((!interactive_init).then(|| format!("starting on {}", addr.server))));
+    let waiting: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let mut tasks = tokio::task::JoinSet::new();
     // Interactive `home init` treats the socket opening as "ready"; boot/service starts bind
     // the control socket up front so `hc home ls` and `hc home stop` work while retrying binds.

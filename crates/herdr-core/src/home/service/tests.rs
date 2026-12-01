@@ -194,3 +194,29 @@ async fn removed_probe_outer_timeout_covers_fallback_past_stalled_addresses() {
     hold2.abort();
     let _ = answer.await;
 }
+
+#[test]
+fn leave_accepts_validly_signed_unlisted_keys_and_rejects_bad_signatures() {
+    let state = State::new(Server::new("127.0.0.1".into(), 8443).unwrap(), None, false).unwrap();
+    let home_key = state.addr.key;
+    let shared = Shared::new(PathBuf::new(), state);
+    let unlisted = SecretKey::generate();
+    assert_eq!(shared.leave(LeaveRequest::new(home_key, &unlisted)).unwrap(), None);
+    let wrong_home = SecretKey::generate().public();
+    assert!(shared.leave(LeaveRequest::new(wrong_home, &unlisted)).is_err());
+}
+
+#[test]
+fn confirm_listening_points_at_home_log_when_service_exits_without_start_error() {
+    let dir = crate::test_tmp().join(format!("hc-confirm-{}", platform::random_hex()));
+    platform::private_dir(&dir).unwrap();
+    let location = Location { state: dir.clone(), socket: dir.join("missing.sock"), session: "test".into() };
+    let start_error = dir.join("start-error");
+    let log = dir.join("home.log");
+    let err = confirm_listening(&location, &start_error, &log).unwrap_err();
+    assert!(err.to_string().contains(&log.display().to_string()), "{err}");
+    std::fs::write(&start_error, "bind failed: permission denied\n").unwrap();
+    let err = confirm_listening(&location, &start_error, &log).unwrap_err();
+    assert_eq!(err.to_string(), "bind failed: permission denied");
+    let _ = std::fs::remove_dir_all(&dir);
+}
