@@ -238,20 +238,48 @@ pub fn logout(paths: &crate::paths::Paths, to: Reach) {
 /// Runs `hc home invite --json` on an SSH host with stdin inherited so
 /// passphrases, host-key checks, and Tailscale SSH prompts work normally.
 pub fn fetch_home_invite(paths: &crate::paths::Paths, raw_target: &str) -> std::io::Result<String> {
-    use std::io::{IsTerminal, Read, Write};
     let target = ssh_target(raw_target.to_owned());
     check_target(Reach { target: &target, via: false }).map_err(|e| std::io::Error::other(e.message))?;
-    let remote = if is_windows(&target) {
+    let windows = is_windows(&target);
+    let (status, stdout, stderr) = run_home_invite_ssh(paths, &target, raw_target, windows)?;
+    if !status.success() && !windows && looks_like_windows_shell_error(status.code(), &stderr) {
+        let (win_status, win_stdout, win_stderr) = run_home_invite_ssh(paths, &target, raw_target, true)?;
+        if win_status.success() {
+            return parse_ssh_invite_output(raw_target, &win_stdout);
+        }
+        return Err(std::io::Error::other(format_ssh_invite_error(raw_target, win_status.code(), &win_stderr)));
+    }
+    if !status.success() {
+        return Err(std::io::Error::other(format_ssh_invite_error(raw_target, status.code(), &stderr)));
+    }
+    parse_ssh_invite_output(raw_target, &stdout)
+}
+
+fn looks_like_windows_shell_error(code: Option<i32>, stderr: &str) -> bool {
+    code != Some(255)
+        && !stderr.contains("hc: command not found")
+        && !stderr.contains("{\"error\":")
+        && (stderr.contains("is not recognized") || stderr.contains("CommandNotFoundException"))
+}
+
+fn run_home_invite_ssh(
+    paths: &crate::paths::Paths,
+    target: &str,
+    raw_target: &str,
+    windows: bool,
+) -> std::io::Result<(std::process::ExitStatus, String, String)> {
+    use std::io::{IsTerminal, Read, Write};
+    let remote = if windows {
         format!(
             "cmd /d /c \"if exist {WINDOWS_HC} ({WINDOWS_HC} home invite --json) else (herdr-core home invite --json)\""
         )
     } else {
         "sh -c 'p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; [ -x \"$p\" ] || p=$(command -v hc) || p=$HOME/.local/bin/hc; [ -x \"$p\" ] || { echo \"hc: command not found\" >&2; exit 127; }; exec \"$p\" home invite --json'".into()
     };
-    let mut cmd = ssh(paths, &target, &["BatchMode=no", "ConnectTimeout=10"]);
+    let mut cmd = ssh(paths, target, &["BatchMode=no", "ConnectTimeout=10"]);
     cmd.env_remove("SSH_ASKPASS")
         .env("SSH_ASKPASS_REQUIRE", "never")
-        .arg(&target)
+        .arg(target)
         .arg(&remote)
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::piped())
@@ -282,10 +310,7 @@ pub fn fetch_home_invite(paths: &crate::paths::Paths, raw_target: &str) -> std::
     let _ = child.stdout.take().expect("stdout piped").take(65_536).read_to_string(&mut stdout);
     let status = child.wait()?;
     let stderr = stderr_reader.join().unwrap_or_default();
-    if !status.success() {
-        return Err(std::io::Error::other(format_ssh_invite_error(raw_target, status.code(), &stderr)));
-    }
-    parse_ssh_invite_output(raw_target, &stdout)
+    Ok((status, stdout, stderr))
 }
 
 fn parse_ssh_invite_output(host: &str, stdout: &str) -> std::io::Result<String> {
@@ -808,5 +833,14 @@ mod tests {
 
         let no_hc = format_ssh_invite_error("rohan", Some(127), "hc: command not found\n");
         assert_eq!(no_hc, "rohan: hc: command not found");
+
+        assert!(looks_like_windows_shell_error(Some(1), "'sh' is not recognized as an internal or external command\n"));
+        assert!(looks_like_windows_shell_error(
+            Some(1),
+            "sh : The term 'sh' is not recognized (CommandNotFoundException)\n"
+        ));
+        assert!(!looks_like_windows_shell_error(Some(255), "'sh' is not recognized\n"));
+        assert!(!looks_like_windows_shell_error(Some(127), "hc: command not found\n"));
+        assert!(!looks_like_windows_shell_error(Some(1), "{\"error\":{\"message\":\"is not recognized\"}}\n"));
     }
 }

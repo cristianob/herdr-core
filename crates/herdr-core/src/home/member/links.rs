@@ -15,6 +15,7 @@ pub(super) struct Line {
 }
 
 pub(super) struct Shared {
+    id: u64,
     conn: WeakConnectionHandle,
     instance: [u8; 32],
 }
@@ -64,7 +65,17 @@ impl View {
     }
 
     fn shared_conn(&self, key: EndpointId) -> Option<Connection> {
-        self.shared.get(&key)?.conn.upgrade().filter(|conn| conn.close_reason().is_none())
+        self.shared_entry(key).map(|(_, conn)| conn)
+    }
+
+    fn shared_entry(&self, key: EndpointId) -> Option<(u64, Connection)> {
+        let entry = self.shared.get(&key)?;
+        Some((entry.id, entry.conn.upgrade().filter(|conn| conn.close_reason().is_none())?))
+    }
+
+    fn insert_shared(&mut self, key: EndpointId, conn: &Connection, instance: [u8; 32]) {
+        self.next_shared_id += 1;
+        self.shared.insert(key, Shared { id: self.next_shared_id, conn: conn.weak_handle(), instance });
     }
 
     pub(super) fn cut_lines(&mut self, me: EndpointId) {
@@ -166,7 +177,7 @@ impl Home {
             }
             previous.close(0u32.into(), b"Home peer connected on its other line");
         }
-        view.shared.insert(key, Shared { conn: conn.weak_handle(), instance });
+        view.insert_shared(key, conn, instance);
         self.link_changed.notify_waiters();
         net::log_paths(conn.clone(), key);
         Ok(true)
@@ -181,7 +192,7 @@ impl Home {
         Ok(instance)
     }
 
-    pub(super) async fn wait_for_shared_conn(&self, key: EndpointId, skip_id: Option<usize>) -> io::Result<Connection> {
+    pub(super) async fn wait_for_shared_conn(&self, key: EndpointId, skip_id: Option<u64>) -> io::Result<Connection> {
         let me = self.endpoint.id();
         loop {
             let changed = self.link_changed.notified();
@@ -190,8 +201,8 @@ impl Home {
                 if !view.trusts(me, key, true) {
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Home access denied"));
                 }
-                if let Some(conn) = view.shared_conn(key)
-                    && Some(conn.stable_id()) != skip_id
+                if let Some((id, conn)) = view.shared_entry(key)
+                    && Some(id) != skip_id
                 {
                     return Ok(conn);
                 }
@@ -205,7 +216,7 @@ impl Home {
             std::future::pending::<()>().await;
             return;
         };
-        let current = self.view.lock().unwrap().shared_conn(key).map(|c| c.stable_id());
+        let current = self.view.lock().unwrap().shared_entry(key).map(|(id, _)| id);
         if self.wait_for_shared_conn(key, current).await.is_err() {
             std::future::pending::<()>().await;
         }
@@ -353,7 +364,7 @@ mod tests {
             },
         );
         let mut view = View { book: Book { revision: 1, members, home: None }, ..View::default() };
-        view.shared.insert(b.id(), Shared { conn: conn1.weak_handle(), instance: [1; 32] });
+        view.insert_shared(b.id(), &conn1, [1; 32]);
         let home = Arc::new(Home {
             addr: HomeAddr {
                 key: a.id(),
@@ -382,7 +393,7 @@ mod tests {
 
         // Replacing with a new shared connection wakes wait_for_peer_link immediately.
         let conn2 = a.connect(b_addr, SHARED_CORE_ALPN).await.unwrap();
-        home.view.lock().unwrap().shared.insert(b.id(), Shared { conn: conn2.weak_handle(), instance: [2; 32] });
+        home.view.lock().unwrap().insert_shared(b.id(), &conn2, [2; 32]);
         home.link_changed.notify_waiters();
         tokio::time::timeout(Duration::from_secs(1), waiter).await.expect("must wake on new shared conn").unwrap();
 

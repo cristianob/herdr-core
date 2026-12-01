@@ -326,6 +326,7 @@ struct View {
     blocked: BTreeSet<EndpointId>,
     lines: Vec<links::Line>,
     shared: BTreeMap<EndpointId, links::Shared>,
+    next_shared_id: u64,
 }
 
 impl View {

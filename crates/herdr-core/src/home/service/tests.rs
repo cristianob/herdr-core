@@ -223,4 +223,10 @@ fn read_tty_invite_handles_single_line_wrapped_paste_and_empty_line_abort() {
     let mut cursor = io::Cursor::new(&bad[..]);
     assert!(read_tty_invite(&mut cursor).is_err());
     assert_eq!(cursor.position() as usize, b"herdr-home/0:partial\n\n".len());
+
+    // Non-code input (e.g. a hostname typed at the prompt) fails immediately on the first Enter.
+    let non_code = b"mac-mini\nstill-buffered\n";
+    let mut cursor = io::Cursor::new(&non_code[..]);
+    assert!(read_tty_invite(&mut cursor).is_err());
+    assert_eq!(cursor.position() as usize, b"mac-mini\n".len());
 }

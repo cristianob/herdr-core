@@ -703,6 +703,10 @@ fn read_tty_invite(mut reader: impl io::BufRead) -> io::Result<Invite> {
         if input.len() > book::MAX_JOIN {
             return Err(error("Home invitation is too large"));
         }
+        let clean: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+        if !clean.starts_with("herdr-home/0:") && !"herdr-home/0:".starts_with(&clean) {
+            break;
+        }
         if let Ok(invite) = Invite::decode(&input) {
             return Ok(invite);
         }
