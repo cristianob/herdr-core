@@ -983,6 +983,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("server stop", "server.stop"),
     ("server restart", "server.restart"),
     ("home block", "home.block"),
+    ("home status", "home.status"),
+    ("home leave", "home.leave"),
     ("machine add", "machine.add"),
     ("machine ls", "machine.list"),
     ("machine login", "machine.connect"),

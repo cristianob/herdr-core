@@ -8,11 +8,20 @@ fn parsed(args: &[&str]) -> Cmd {
 #[test]
 fn home_output_shows_member_names_and_access() {
     let list = json!({"members": [
-        {"name": "boat", "core": {"id": "boat"}},
-        {"name": "phone", "core": null},
-        {"name": "sandbox", "core": {"id": "sandbox"}, "policy": {"expires_at": 100}}
+        {"name": "boat", "core": {"id": "boat"}, "online": true},
+        {"name": "phone", "core": null, "online": false},
+        {"name": "sandbox", "core": {"id": "sandbox"}, "online": false, "policy": {"expires_at": 100, "outbound_off": true}}
     ]});
-    assert_eq!(home_output(&list), "boat (core)\nphone (client)\nsandbox (sandbox)");
+    let shown = home_output(&list);
+    assert!(
+        shown.contains("boat")
+            && shown.contains("(core)")
+            && shown.contains("online")
+            && shown.contains("in: everyone, out: on"),
+        "{shown}"
+    );
+    assert!(shown.contains("phone") && shown.contains("(client)") && shown.contains("offline"), "{shown}");
+    assert!(shown.contains("sandbox") && shown.contains("(sandbox)") && shown.contains("out: off"), "{shown}");
     let access = json!({"member": {"name": "sandbox"}, "policy": {"inbound": "nobody", "outbound_off": true}});
     assert_eq!(home_output(&access), "sandbox can receive connections from nobody. Outbound access is off.");
 }
