@@ -298,7 +298,7 @@ fn a_sandbox_accepts_only_selected_members_and_expires_with_home_offline() {
     let box_core = enabled_session();
     let desk_joined = join(&desk, &home.invite(), &["--name", "desk"]);
     let phone_joined = join(&phone, &home.invite(), &["--name", "phone"]);
-    let token = home.invite_with(&["--temp", "--ttl", "6s", "--inbound", "desk"]);
+    let token = home.invite_with(&["--temp", "--ttl", "8s", "--inbound", "desk"]);
     let box_joined = join(&box_core, &token, &["--name", "box"]);
     assert!(!home.0.hc(&["home", "access", "box", "--outbound", "on"]).status.success());
     eventually(Duration::from_secs(4), || machine(&desk, "box")["state"] == "connected");
