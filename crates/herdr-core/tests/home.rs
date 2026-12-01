@@ -699,6 +699,30 @@ fn hc_update_restarts_a_running_home_on_the_new_binary() {
 }
 
 #[test]
+fn leaving_the_home_on_the_home_machine_still_allows_restart_and_update() {
+    let mut session = enabled_session();
+    let copy = session.root.join("herdr-core");
+    std::fs::copy(common::BIN, &copy).unwrap();
+    session.bin = copy;
+    let home = Home(session);
+    let port = free_port();
+    home.0.json(&["home", "init", "--ip", "127.0.0.1", "--port", &port]);
+    let before = home.state();
+    assert_eq!(home.0.json(&["home", "leave"])["left"], true);
+    assert_eq!(home.0.json(&["home", "status"])["joined"], false);
+
+    let updated = home.0.json(&["update", "--from", common::BIN, "--force"]);
+    assert_eq!(updated["home_restarted"], true, "{updated}");
+    assert!(home.0.hc(&["home", "ls"]).status.success());
+
+    home.0.json(&["home", "stop"]);
+    let restarted = home.0.json(&["home", "init"]);
+    assert_eq!(restarted["listening"], before["addr"]["server"]);
+    assert_eq!(home.state()["designated"], Value::Null);
+    assert_eq!(home.0.json(&["home", "status"])["joined"], false);
+}
+
+#[test]
 fn local_console_manages_the_home_with_its_core_stopped_and_sessions_stay_isolated() {
     let home = Home::new();
     let owner = home.state()["designated"].clone();

@@ -113,6 +113,17 @@ fn is_live_local(local: &Local) -> bool {
     book.members.get(&key).is_some_and(|member| member.policy.live(clock()))
 }
 
+pub(super) fn has_key(paths: &Paths, addr: &HomeAddr, key: EndpointId) -> io::Result<bool> {
+    let file = paths.state.join("home-member.json");
+    Ok(matches!(
+        read_state::<Option<Local>>(&file)?,
+        Some(local)
+            if local.home.identity_matches(addr)
+                && local.revoked.is_none()
+                && SecretKey::from_bytes(&local.key).public() == key
+    ))
+}
+
 pub(super) fn designate(
     paths: &Paths,
     addr: &HomeAddr,
@@ -135,9 +146,6 @@ pub(super) fn designate(
             revoked: None,
         },
     };
-    if local.snapshot.is_none() {
-        save_local(&file, &local, true)?;
-    }
     let key = SecretKey::from_bytes(&local.key).public();
     let member = Member { key, name: info.name.clone(), core: Some(info), policy: Default::default() };
     let mut snapshot = record(member)?;

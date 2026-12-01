@@ -677,14 +677,16 @@ impl State {
         true
     }
 
-    fn include_owner(&mut self, path: &Path, paths: &Paths) -> io::Result<()> {
+    fn include_owner(&mut self, path: &Path, paths: &Paths, fresh: bool) -> io::Result<()> {
         let info = if let Some(id) = &self.designated {
             match crate::paths::read_state::<Option<crate::api::CoreInfo>>(&paths.state.join("core.json"))? {
                 Some(info) if &info.id == id => info,
                 _ => return save(path, self),
             }
-        } else {
+        } else if fresh {
             super::member::core_info(paths)?
+        } else {
+            return save(path, self);
         };
         let existing = self
             .book
@@ -692,8 +694,14 @@ impl State {
             .values()
             .find(|member| member.core.as_ref().is_some_and(|core| core.id == info.id))
             .map(|member| member.key);
-        if self.designated.is_some() && existing.is_none() {
-            return save(path, self);
+        if self.designated.is_some() {
+            let Some(existing_key) = existing else {
+                return save(path, self);
+            };
+            if !super::member::has_key(paths, &self.addr, existing_key)? {
+                self.designated = None;
+                return save(path, self);
+            }
         }
         let addr = self.addr.clone();
         super::member::designate(paths, &addr, info, |member| {
@@ -738,12 +746,12 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
             platform::private_dir(&location.state)?;
             platform::private_dir(location.socket.parent().expect("socket has a parent"))?;
             let _init = lock_file(location.state.join("init.lock"))?;
-            let (mut state, server, qad_port, relay_off) = match std::fs::read(&file) {
+            let (mut state, server, qad_port, relay_off, fresh) = match std::fs::read(&file) {
                 Ok(bytes) => {
                     let saved = serde_json::from_slice::<State>(&bytes)?;
                     if !any_flag {
                         let addr = saved.addr.clone();
-                        (saved, addr.server, addr.qad, addr.relay_off)
+                        (saved, addr.server, addr.qad, addr.relay_off, false)
                     } else {
                         let req_host = host
                             .or_else(|| ip.map(|ip| ip.to_string()))
@@ -759,7 +767,7 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
                                 saved.addr.server
                             )));
                         }
-                        (saved, req_server, qad_port, relay_off)
+                        (saved, req_server, qad_port, relay_off, false)
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -767,7 +775,7 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
                         host.or_else(|| ip.map(|ip| ip.to_string())).ok_or_else(|| error("give --host or --ip"))?;
                     let server = Server::new(host, port.unwrap_or(443))?;
                     let fresh = State::new(server.clone(), qad_port, relay_off)?;
-                    (fresh, server, qad_port, relay_off)
+                    (fresh, server, qad_port, relay_off, true)
                 }
                 Err(e) => return Err(e),
             };
@@ -793,7 +801,7 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
                 if readdressed || changed || state.renewal_due() {
                     https::issue_leaf(&mut state)?;
                 }
-                state.include_owner(&file, &paths)?;
+                state.include_owner(&file, &paths, fresh)?;
                 drop(_running);
                 let startup_failure = location.state.join("start-error");
                 match std::fs::remove_file(&startup_failure) {
