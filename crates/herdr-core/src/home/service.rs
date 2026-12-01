@@ -17,7 +17,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-use state::{Shared, State, inbound_names, kick_removed};
+use state::{HINT_FLUSH_INTERVAL, Shared, State, inbound_names, kick_removed};
 
 const START_ERROR: &str = "HC_HOME_START_ERROR";
 const START_SOCKET: &str = "HC_HOME_START_SOCKET";
@@ -546,6 +546,8 @@ async fn serve(location: Location) -> io::Result<()> {
     let expiry = shared.expire_members(&relay);
     tokio::pin!(expiry);
     let mut certificates = tokio::time::interval(Duration::from_secs(60));
+    let mut hint_tick = tokio::time::interval(HINT_FLUSH_INTERVAL);
+    hint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result = loop {
         tokio::select! {
             socket = local.accept() => {
@@ -604,6 +606,7 @@ async fn serve(location: Location) -> io::Result<()> {
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
             Some(_) = https_tasks.join_next(), if !https_tasks.is_empty() => {},
             _ = &mut expiry => unreachable!(),
+            _ = hint_tick.tick() => shared.flush_hints(),
             _ = certificates.tick() => {
                 if let Err(e) = shared.refresh_leaf(&leaf).await { eprintln!("Home: cannot renew its certificate: {e}"); }
             },

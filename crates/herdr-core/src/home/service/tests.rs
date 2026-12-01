@@ -47,7 +47,7 @@ fn filtered_hints_only_include_peers_reachable_in_either_direction() {
 }
 
 #[tokio::test]
-async fn rapid_hint_updates_coalesce_to_the_newest_address_after_one_interval() {
+async fn rapid_hint_updates_coalesce_to_the_newest_address_on_flush() {
     let mut state = State::new(Server::new("127.0.0.1".into(), 8443).unwrap(), None, false).unwrap();
     let desk = make_member("desk", Policy::default());
     let desk_key = desk.key;
@@ -58,55 +58,26 @@ async fn rapid_hint_updates_coalesce_to_the_newest_address_after_one_interval() 
     let runner = {
         let shared = shared.clone();
         tokio::spawn(async move {
-            let _ = shared.announce_hints(desk_key, true, &mut server, Duration::from_millis(80)).await;
+            let _ = shared.announce_hints(desk_key, true, &mut server).await;
         })
     };
     let a1: Vec<SocketAddr> = vec!["10.0.0.1:1001".parse().unwrap()];
     let a2: Vec<SocketAddr> = vec!["10.0.0.1:1002".parse().unwrap()];
     let a3: Vec<SocketAddr> = vec!["10.0.0.1:1003".parse().unwrap()];
     let a4: Vec<SocketAddr> = vec!["10.0.0.1:1004".parse().unwrap()];
-    book::write(&mut client, &a1).await.unwrap();
-    updates.changed().await.unwrap();
-    assert_eq!(shared.hints.lock().unwrap().get(&desk_key), Some(&a1));
-
-    // Burst three updates inside one rate-limit interval: only the final one should flush after ~80ms.
-    let start = std::time::Instant::now();
-    book::write(&mut client, &a2).await.unwrap();
-    book::write(&mut client, &a3).await.unwrap();
-    book::write(&mut client, &a4).await.unwrap();
-    updates.changed().await.unwrap();
-    assert_eq!(shared.hints.lock().unwrap().get(&desk_key), Some(&a4));
-    assert!(start.elapsed() < Duration::from_millis(200), "coalesced flush queued instead of taking one interval");
-
-    // A frame split across a flush timer wakeup must not be truncated or corrupt the stream.
-    use tokio::io::AsyncWriteExt;
-    let a5: Vec<SocketAddr> = vec!["10.0.0.1:1005".parse().unwrap()];
-    let a6: Vec<SocketAddr> = vec!["10.0.0.1:1006".parse().unwrap()];
-    book::write(&mut client, &a5).await.unwrap();
-    let mut frame = Vec::new();
-    let payload = serde_json::to_vec(&a6).unwrap();
-    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&payload);
-    client.write_all(&frame[..6]).await.unwrap();
-    updates.changed().await.unwrap();
-    assert_eq!(shared.hints.lock().unwrap().get(&desk_key), Some(&a5));
-    client.write_all(&frame[6..]).await.unwrap();
-    updates.changed().await.unwrap();
-    assert_eq!(shared.hints.lock().unwrap().get(&desk_key), Some(&a6));
+    for addrs in [&a1, &a2, &a3, &a4] {
+        book::write(&mut client, addrs).await.unwrap();
+    }
     drop(client);
     let _ = runner.await;
-}
-
-#[test]
-fn hint_rate_limit_enforces_per_member_interval() {
-    let state = State::new(Server::new("127.0.0.1".into(), 8443).unwrap(), None, false).unwrap();
-    let shared = Shared::new(PathBuf::new(), state);
-    let a = SecretKey::generate().public();
-    let b = SecretKey::generate().public();
-    assert!(shared.hint_wait(a, Duration::from_secs(3)).is_none());
-    shared.hint_times.lock().unwrap().insert(a, std::time::Instant::now());
-    assert!(shared.hint_wait(a, Duration::from_secs(3)).is_some());
-    assert!(shared.hint_wait(b, Duration::from_secs(3)).is_none());
+    // None of the burst notifies directly; one flush delivers a single update with the newest address.
+    assert!(!updates.has_changed().unwrap());
+    shared.flush_hints();
+    updates.changed().await.unwrap();
+    assert_eq!(shared.hints.lock().unwrap().get(&desk_key), Some(&a4));
+    // A second flush with no new hints does not wake subscribers again.
+    shared.flush_hints();
+    assert!(!updates.has_changed().unwrap());
 }
 
 #[test]

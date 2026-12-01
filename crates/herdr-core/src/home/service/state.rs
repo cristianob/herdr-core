@@ -14,10 +14,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-pub(super) const HINT_MIN_INTERVAL: Duration = Duration::from_secs(3);
+pub(super) const HINT_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const EXPIRED_TOMBSTONE_GRACE: u64 = 86_400;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -54,7 +55,7 @@ pub(super) struct Shared {
     pub(super) state: Mutex<State>,
     pub(super) signed_book: Mutex<Option<(u64, SignedBook)>>,
     pub(super) hints: Mutex<Hints>,
-    pub(super) hint_times: Mutex<BTreeMap<EndpointId, std::time::Instant>>,
+    pub(super) hints_dirty: AtomicBool,
     pub(super) online: Mutex<BTreeMap<EndpointId, usize>>,
     pub(super) updates: tokio::sync::watch::Sender<()>,
     pub(super) join_limit: https::JoinLimit,
@@ -69,7 +70,7 @@ impl Shared {
             state: Mutex::new(state),
             signed_book: Mutex::new(None),
             hints: Default::default(),
-            hint_times: Default::default(),
+            hints_dirty: AtomicBool::new(false),
             online: Default::default(),
             updates: tokio::sync::watch::channel(()).0,
             join_limit: Default::default(),
@@ -165,12 +166,6 @@ impl Shared {
 
     fn snapshot(&self, state: &State, recipient: EndpointId) -> io::Result<Snapshot> {
         Ok(Snapshot { book: self.signed_book(state)?, hints: self.filtered_hints(&state.book, recipient, clock()) })
-    }
-
-    pub(super) fn hint_wait(&self, id: EndpointId, interval: Duration) -> Option<Duration> {
-        let times = self.hint_times.lock().unwrap_or_else(|p| p.into_inner());
-        let last = times.get(&id)?;
-        interval.checked_sub(last.elapsed()).filter(|d| !d.is_zero())
     }
 
     pub(super) fn invite(&self, args: InviteArgs) -> io::Result<Value> {
@@ -342,7 +337,6 @@ impl Shared {
         next.book.revision += 1;
         self.persist(state, next)?;
         self.hints.lock().unwrap().retain(|key, _| !keys.contains(key));
-        self.hint_times.lock().unwrap_or_else(|p| p.into_inner()).retain(|key, _| !keys.contains(key));
         Ok(())
     }
 
@@ -405,10 +399,8 @@ impl Shared {
         Ok(())
     }
 
-    fn publish_hints(&self, id: EndpointId, addresses: Vec<SocketAddr>) {
-        let previous = self.hints.lock().unwrap().insert(id, addresses.clone());
-        if previous.as_ref() != Some(&addresses) {
-            self.hint_times.lock().unwrap_or_else(|p| p.into_inner()).insert(id, std::time::Instant::now());
+    pub(super) fn flush_hints(&self) {
+        if self.hints_dirty.swap(false, Ordering::AcqRel) {
             self.updates.send_replace(());
         }
     }
@@ -418,62 +410,20 @@ impl Shared {
         id: EndpointId,
         is_core: bool,
         rx: &mut (impl tokio::io::AsyncRead + Unpin),
-        interval: Duration,
     ) -> io::Result<()> {
-        let (tx, mut latest) = tokio::sync::watch::channel::<Option<Vec<SocketAddr>>>(None);
-        let reader = async move {
-            loop {
-                let mut addresses = book::read::<Vec<SocketAddr>>(rx, book::MAX_JOIN).await?;
-                addresses.truncate(32);
-                addresses.sort_unstable();
-                addresses.dedup();
-                let _ = tx.send(Some(addresses));
+        loop {
+            let mut addresses = book::read::<Vec<SocketAddr>>(rx, book::MAX_JOIN).await?;
+            addresses.truncate(32);
+            addresses.sort_unstable();
+            addresses.dedup();
+            if !is_core || !self.lock().book.members.contains_key(&id) {
+                continue;
             }
-            #[allow(unreachable_code)]
-            Ok::<(), io::Error>(())
-        };
-        let publisher = async move {
-            let mut pending: Option<Vec<SocketAddr>> = None;
-            let mut flush: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
-            loop {
-                tokio::select! {
-                    changed = latest.changed() => {
-                        if changed.is_err() {
-                            return Ok::<(), io::Error>(());
-                        }
-                        let Some(addresses) = latest.borrow_and_update().clone() else { continue };
-                        if !is_core || !self.lock().book.members.contains_key(&id) {
-                            continue;
-                        }
-                        if self.hints.lock().unwrap().get(&id) == Some(&addresses) {
-                            pending = None;
-                            flush = None;
-                            continue;
-                        }
-                        if let Some(wait) = self.hint_wait(id, interval) {
-                            pending = Some(addresses);
-                            if flush.is_none() {
-                                flush = Some(Box::pin(tokio::time::sleep(wait)));
-                            }
-                        } else {
-                            pending = None;
-                            flush = None;
-                            self.publish_hints(id, addresses);
-                        }
-                    }
-                    _ = async { flush.as_mut().unwrap().await }, if flush.is_some() => {
-                        flush = None;
-                        if let Some(addresses) = pending.take()
-                            && is_core
-                            && self.lock().book.members.contains_key(&id)
-                        {
-                            self.publish_hints(id, addresses);
-                        }
-                    }
-                }
+            let previous = self.hints.lock().unwrap().insert(id, addresses.clone());
+            if previous.as_ref() != Some(&addresses) {
+                self.hints_dirty.store(true, Ordering::Release);
             }
-        };
-        tokio::try_join!(reader, publisher).map(|((), ())| ())
+        }
     }
 
     pub(super) async fn control(&self, conn: &iroh::endpoint::Connection) -> io::Result<()> {
@@ -488,7 +438,7 @@ impl Shared {
         let (mut tx, mut rx) =
             tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await.map_err(error)?.map_err(error)?;
         let _online = OnlineGuard::enter(&self.online, id);
-        let announce = self.announce_hints(id, is_core, &mut rx, HINT_MIN_INTERVAL);
+        let announce = self.announce_hints(id, is_core, &mut rx);
         let push = async {
             let mut updates = self.updates.subscribe();
             let mut last_sent: Option<(u64, Hints)> = None;
