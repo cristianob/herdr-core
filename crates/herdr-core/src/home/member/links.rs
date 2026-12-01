@@ -203,7 +203,9 @@ impl Home {
             std::future::pending::<()>().await;
             return;
         };
-        let _ = self.wait_for_shared_conn(key).await;
+        if self.wait_for_shared_conn(key).await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 
     pub(super) async fn connect_peer(
