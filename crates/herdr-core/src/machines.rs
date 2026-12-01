@@ -242,15 +242,17 @@ pub fn fetch_home_invite(paths: &crate::paths::Paths, raw_target: &str) -> std::
     let target = ssh_target(raw_target.to_owned());
     check_target(Reach { target: &target, via: false }).map_err(|e| std::io::Error::other(e.message))?;
     let remote = if is_windows(&target) {
-        "hc home invite --json"
+        format!(
+            "cmd /d /c \"if exist {WINDOWS_HC} ({WINDOWS_HC} home invite --json) else (herdr-core home invite --json)\""
+        )
     } else {
-        "sh -c 'p=$(command -v hc) || p=$(command -v herdr-core) || p=$HOME/.local/bin/hc; [ -x \"$p\" ] || p=$HOME/.local/bin/herdr-core; [ -x \"$p\" ] || { echo \"hc: command not found\" >&2; exit 127; }; exec \"$p\" home invite --json'"
+        "sh -c 'p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; [ -x \"$p\" ] || p=$(command -v hc) || p=$HOME/.local/bin/hc; [ -x \"$p\" ] || { echo \"hc: command not found\" >&2; exit 127; }; exec \"$p\" home invite --json'".into()
     };
     let mut cmd = ssh(paths, &target, &["BatchMode=no", "ConnectTimeout=10"]);
     cmd.env_remove("SSH_ASKPASS")
         .env("SSH_ASKPASS_REQUIRE", "never")
         .arg(&target)
-        .arg(remote)
+        .arg(&remote)
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());

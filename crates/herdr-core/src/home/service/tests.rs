@@ -190,3 +190,37 @@ fn confirm_listening_points_at_home_log_when_service_exits_without_start_error()
     assert_eq!(err.to_string(), "bind failed: permission denied");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn read_tty_invite_handles_single_line_wrapped_paste_and_empty_line_abort() {
+    let home = HomeAddr {
+        key: SecretKey::generate().public(),
+        server: Server::new("127.0.0.1".into(), 8443).unwrap(),
+        known: Vec::new(),
+        qad: None,
+        ca_sha256: [7; 32],
+        relay_off: true,
+    };
+    let invite = Invite { home, token: "a".repeat(64) };
+    let code = invite.encode().unwrap();
+
+    // Single-line paste completes on the first newline without consuming anything after.
+    let single = format!("{code}\nignored-trailing-command\n");
+    let mut cursor = io::Cursor::new(single.as_bytes());
+    let decoded = read_tty_invite(&mut cursor).unwrap();
+    assert_eq!(decoded.token, invite.token);
+    assert_eq!(cursor.position() as usize, code.len() + 1);
+
+    // Multi-line wrapped paste consumes all fragments and stops once complete.
+    let wrapped = format!("{}\n{}\n{}\n", &code[..24], &code[24..64], &code[64..]);
+    let mut cursor = io::Cursor::new(wrapped.as_bytes());
+    let decoded = read_tty_invite(&mut cursor).unwrap();
+    assert_eq!(decoded.token, invite.token);
+    assert_eq!(cursor.position() as usize, wrapped.len());
+
+    // Partial/garbage input ends on an empty line with a decode error.
+    let bad = b"herdr-home/0:partial\n\nstill-buffered\n";
+    let mut cursor = io::Cursor::new(&bad[..]);
+    assert!(read_tty_invite(&mut cursor).is_err());
+    assert_eq!(cursor.position() as usize, b"herdr-home/0:partial\n\n".len());
+}

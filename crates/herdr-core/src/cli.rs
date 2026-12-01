@@ -94,7 +94,7 @@ enum Cmd {
         #[command(subcommand)]
         action: crate::home::HomeCmd,
     },
-    /// Join a Home with an invitation read from stdin.
+    /// Join a Home with an invite code or over SSH.
     #[command(hide = true)]
     Join(crate::home::Join),
     /// Follow fact changes as they happen (one JSON line each when piped).
@@ -370,10 +370,14 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             crate::home::HomeCmd::Rm { member } => Some(member.clone()),
             _ => None,
         };
+        let restricted_invite = matches!(&action, crate::home::HomeCmd::Invite(args) if args.is_restricted());
         let value = crate::home::run(action).map_err(|e| RpcError::new("home", e.to_string(), ""))?;
         return Ok((!value.is_null()).then(|| {
-            let human =
-                if let Some(member) = removal { format!("Removed {member} from Home.") } else { home_output(&value) };
+            let human = if let Some(member) = removal {
+                format!("Removed {member} from Home.")
+            } else {
+                home_output(&value, !restricted_invite)
+            };
             Out { json: value, human }
         }));
     }
@@ -708,8 +712,11 @@ fn format_inbound(policy: &Value, inbound_names: Option<&Value>) -> String {
 }
 
 /// A request as the JSON the API takes.
-fn home_output(value: &Value) -> String {
+fn home_output(value: &Value, show_ssh_invite: bool) -> String {
     if let Some(token) = value["token"].as_str() {
+        if !show_ssh_invite {
+            return format!("Run on the other device:\n  hc join {token}");
+        }
         let host = crate::platform::hostname();
         return format!("Run on the other device:\n  hc join {token}\n\nOr over SSH:\n  hc join {host}");
     }

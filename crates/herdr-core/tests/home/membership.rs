@@ -420,15 +420,19 @@ fn join_supports_code_arg_ssh_target_and_tty_enter_prompt() {
     assert_eq!(ssh_joined["joined"], "mac");
     eventually(Duration::from_secs(8), || ssh_joiner.json(&["home", "status"])["control"] == "connected");
 
-    // 3. Bare `hc join` on a TTY prompts and finishes on Enter (no Ctrl+D).
+    // 3. Bare `hc join` on a TTY prompts and finishes on Enter (no Ctrl+D),
+    // including wrapped multi-line pastes without leaking trailing lines to the shell.
     let tty_joiner = enabled_session();
     let tty_token = home.invite();
-    let runner = tty_joiner.json(&["run", "--bg", "--", tty_joiner.bin.to_str().unwrap(), "join", "--name", "ttybox"]);
+    let wrapped_tty = format!("{}\n{}\n{}", &tty_token[..24], &tty_token[24..60], &tty_token[60..]);
+    let cmd = format!("'{}' join --name ttybox && echo JOIN_OK", tty_joiner.bin.display());
+    let runner = tty_joiner.json(&["run", "--bg", "--", "sh", "-c", &cmd]);
     let term = runner["address"].as_str().unwrap();
     eventually(Duration::from_secs(5), || common::text(&tty_joiner, term).contains("Invite code"));
-    tty_joiner.json(&["send", term, &tty_token]);
+    tty_joiner.json(&["send", term, &wrapped_tty]);
     eventually(Duration::from_secs(5), || {
         tty_joiner.json(&["get", term])["state"] == "finished"
             && tty_joiner.json(&["home", "status"])["name"] == "ttybox"
+            && common::text(&tty_joiner, term).contains("JOIN_OK")
     });
 }

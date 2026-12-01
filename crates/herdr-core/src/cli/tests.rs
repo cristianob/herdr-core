@@ -14,7 +14,7 @@ fn home_output_shows_member_names_access_online_and_linger_warning() {
          "policy": {"inbound": {"selected": ["hex"]}, "expires_at": 100, "outbound_off": true},
          "inbound_names": ["boat"]}
     ]});
-    let shown = home_output(&list);
+    let shown = home_output(&list, true);
     assert!(
         shown.contains("boat")
             && shown.contains("(core)")
@@ -28,22 +28,33 @@ fn home_output_shows_member_names_access_online_and_linger_warning() {
         "{shown}"
     );
     let access_nobody = json!({"member": {"name": "sandbox"}, "policy": {"inbound": "nobody", "outbound_off": true}});
-    assert_eq!(home_output(&access_nobody), "sandbox can receive connections from nobody. Outbound access is off.");
-    let access_names = home_output(&json!({
-        "member": {"name": "box"},
-        "policy": {"inbound": {"selected": ["0000000000000000000000000000000000000000000000000000000000000000"]}, "outbound_off": true},
-        "inbound_names": ["desk", "phone"],
-    }));
+    assert_eq!(
+        home_output(&access_nobody, true),
+        "sandbox can receive connections from nobody. Outbound access is off."
+    );
+    let access_names = home_output(
+        &json!({
+            "member": {"name": "box"},
+            "policy": {"inbound": {"selected": ["0000000000000000000000000000000000000000000000000000000000000000"]}, "outbound_off": true},
+            "inbound_names": ["desk", "phone"],
+        }),
+        true,
+    );
     assert_eq!(access_names, "box can receive connections from desk, phone. Outbound access is off.");
-    let init = home_output(&json!({
-        "listening": "1.2.3.4:8443",
-        "keeps_running_after_logout": false,
-        "logout_linger_user": "alice",
-    }));
+    let init = home_output(
+        &json!({
+            "listening": "1.2.3.4:8443",
+            "keeps_running_after_logout": false,
+            "logout_linger_user": "alice",
+        }),
+        true,
+    );
     assert!(init.contains("warning:") && init.contains("sudo loginctl enable-linger -- alice"), "{init}");
-    let invite = home_output(&json!({"token": "herdr-home/0:abc", "expires_in_secs": 600}));
+    let invite = home_output(&json!({"token": "herdr-home/0:abc", "expires_in_secs": 600}), true);
     let host = crate::platform::hostname();
     assert!(invite.contains("hc join herdr-home/0:abc") && invite.contains(&format!("hc join {host}")), "{invite}");
+    let temp_invite = home_output(&json!({"token": "herdr-home/0:abc", "expires_in_secs": 600}), false);
+    assert!(temp_invite.contains("hc join herdr-home/0:abc") && !temp_invite.contains("Or over SSH"), "{temp_invite}");
 }
 
 #[test]
