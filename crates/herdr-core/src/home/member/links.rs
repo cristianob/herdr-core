@@ -363,7 +363,7 @@ mod tests {
                 policy: Policy::default(),
             },
         );
-        let mut view = View { book: Book { revision: 1, members, home: None }, ..View::default() };
+        let mut view = View { book: Book { revision: 1, members, ..Book::default() }, ..View::default() };
         view.insert_shared(b.id(), &conn1, [1; 32]);
         let home = Arc::new(Home {
             addr: HomeAddr {

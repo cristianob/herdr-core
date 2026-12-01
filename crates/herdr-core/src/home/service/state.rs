@@ -334,6 +334,9 @@ impl Shared {
                     next.expired_revoked.insert(*key, now.max(exp));
                 }
             }
+            if next.book.host == Some(*key) {
+                next.book.host = None;
+            }
             next.revoked.insert(*key);
         }
         next.book.members.retain(|key, _| !keys.contains(key));
@@ -501,7 +504,7 @@ fn inbound(book: &Book, selectors: &[String]) -> io::Result<Option<Inbound>> {
     })
 }
 
-fn save(path: &Path, state: &State) -> io::Result<()> {
+pub(super) fn save(path: &Path, state: &State) -> io::Result<()> {
     write_secret(path, &serde_json::to_vec(state)?)
 }
 
@@ -560,15 +563,35 @@ impl State {
         true
     }
 
+    pub(super) fn sync_host(&mut self) -> bool {
+        let want = self.designated.as_ref().and_then(|id| {
+            self.book
+                .members
+                .values()
+                .find(|member| member.core.as_ref().is_some_and(|core| &core.id == id))
+                .map(|member| member.key)
+        });
+        if self.book.host == want {
+            return false;
+        }
+        self.book.host = want;
+        self.book.revision += 1;
+        true
+    }
+
     pub(super) fn include_owner(&mut self, path: &Path, paths: &Paths, fresh: bool) -> io::Result<()> {
         let info = if let Some(id) = &self.designated {
             match crate::paths::read_state::<Option<crate::api::CoreInfo>>(&paths.state.join("core.json"))? {
                 Some(info) if &info.id == id => info,
-                _ => return save(path, self),
+                _ => {
+                    self.sync_host();
+                    return save(path, self);
+                }
             }
         } else if fresh {
             crate::home::member::core_info(paths)?
         } else {
+            self.sync_host();
             return save(path, self);
         };
         let existing = self
@@ -580,10 +603,12 @@ impl State {
         if self.designated.is_some() {
             let Some(existing_key) = existing else {
                 self.designated = None;
+                self.sync_host();
                 return save(path, self);
             };
             if !crate::home::member::has_key(paths, &self.addr, existing_key)? {
                 self.designated = None;
+                self.sync_host();
                 return save(path, self);
             }
         }
@@ -593,11 +618,13 @@ impl State {
                 if existing != member.key {
                     return Err(error("the designated core's Home key is missing"));
                 }
+                self.sync_host();
             } else {
                 if self.book.key(&member.name).is_some() {
                     return Err(error("the designated core's name is already used"));
                 }
                 self.designated = member.core.as_ref().map(|info| info.id.clone());
+                self.book.host = Some(member.key);
                 self.book.members.insert(member.key, member);
                 self.book.revision += 1;
             }

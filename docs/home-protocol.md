@@ -44,6 +44,8 @@ Decode `payload` as JSON with `revision` and `members`, an object keyed by
 endpoint ID. Accept a repeated revision only if the payload is identical.
 The signed `home` field contains the latest Home addresses and relay mode.
 Require the same CA pin and Home key when updating those addresses.
+The optional `host` field holds the member key of the designated core running on
+the Home machine, when enrolled.
 `hints` maps member keys to UDP addresses. Check membership independently
 when using an address hint.
 

@@ -205,6 +205,8 @@ pub(super) struct Book {
     pub members: BTreeMap<EndpointId, Member>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<HomeAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<EndpointId>,
 }
 
 impl Book {
@@ -499,5 +501,22 @@ mod tests {
         let decoded = Invite::decode(&wrapped).unwrap();
         assert_eq!(decoded.token, invite.token);
         assert!(decoded.home.same_transport(&home));
+    }
+
+    #[test]
+    fn book_host_is_optional_and_additive() {
+        let host = SecretKey::generate().public();
+        let signing = SecretKey::generate();
+        let with_host = Book { revision: 2, host: Some(host), ..Book::default() };
+        let signed = SignedBook::new(&with_host, &signing).unwrap();
+        assert!(signed.payload.contains(&host.to_string()));
+        assert_eq!(signed.verify(signing.public()).unwrap().host, Some(host));
+
+        // Older books without `host` still decode cleanly with host = None.
+        let without_host = Book { revision: 1, ..Book::default() };
+        let json = serde_json::to_string(&without_host).unwrap();
+        assert!(!json.contains("\"host\""));
+        let decoded: Book = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.host, None);
     }
 }

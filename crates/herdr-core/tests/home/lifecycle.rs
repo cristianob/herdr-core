@@ -276,8 +276,32 @@ fn leaving_the_home_on_the_home_machine_still_allows_restart_and_update() {
     let port = free_port();
     home.0.json(&["home", "init", "--ip", "127.0.0.1", "--port", &port]);
     let before = home.state();
+    let owner_key = home.0.json(&["home", "status"])["key"].as_str().unwrap().to_owned();
+    assert_eq!(before["book"]["host"], owner_key, "fresh Home sets book.host to designated member key");
+
+    // A joining member receives the signed book with `host` identifying the Home machine's member key.
+    let client = enabled_session();
+    join(&client, &home.invite(), &["--client"]);
+    let client_payload = load(&client, "state/herdr-core/test/home-member.json")["snapshot"]["book"]["payload"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let client_book: Value = serde_json::from_str(&client_payload).unwrap();
+    assert_eq!(client_book["host"], owner_key, "{client_book}");
+
+    // Upgrading an older home.json missing book.host backfills book.host on restart.
+    home.0.json(&["home", "stop"]);
+    let mut legacy = home.state();
+    legacy["book"].as_object_mut().unwrap().remove("host");
+    let rev_before = legacy["book"]["revision"].as_u64().unwrap();
+    std::fs::write(home.0.root.join("state/herdr-home/test/home.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+    home.0.json(&["home", "init"]);
+    assert_eq!(home.state()["book"]["host"], owner_key);
+    assert!(home.state()["book"]["revision"].as_u64().unwrap() > rev_before);
+
     assert_eq!(home.0.json(&["home", "leave"])["left"], true);
     assert_eq!(home.0.json(&["home", "status"])["joined"], false);
+    assert!(home.state()["book"].get("host").is_none(), "leaving clears book.host");
 
     let updated = home.0.json(&["update", "--from", common::BIN, "--force"]);
     assert_eq!(updated["home_restarted"], true, "{updated}");
@@ -287,6 +311,7 @@ fn leaving_the_home_on_the_home_machine_still_allows_restart_and_update() {
     let restarted = home.0.json(&["home", "init"]);
     assert_eq!(restarted["listening"], before["addr"]["server"]);
     assert_eq!(home.state()["designated"], Value::Null);
+    assert!(home.state()["book"].get("host").is_none());
     assert_eq!(home.0.json(&["home", "status"])["joined"], false);
 }
 

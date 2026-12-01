@@ -446,7 +446,10 @@ async fn serve(location: Location, startup_failure: &Path) -> io::Result<()> {
         return Err(error("another Home is already listening on this socket"));
     }
     let path = location.state.join("home.json");
-    let state: State = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let mut state: State = serde_json::from_slice(&std::fs::read(&path)?)?;
+    if state.sync_host() {
+        state::save(&path, &state)?;
+    }
     let addr = state.addr.clone();
     let key = SecretKey::from_bytes(&state.key);
     let (tls, leaf) = https::server_tls(&state)?;
