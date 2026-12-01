@@ -282,6 +282,21 @@ pub(crate) async fn serve_home_peer(
     let message: Value = serde_json::from_str(&line)?;
     let mut params = message["params"].clone();
     let core_id = params["core"]["id"].as_str();
+    if let Some(identity) = identity
+        && let Some(ssh_name) = crate::home::colliding_ssh_machine(&core, &identity.id)
+    {
+        let err = crate::rpc::RpcError::new(
+            "denied",
+            format!(
+                "Home member shares a core with SSH machine {ssh_name} on {}; run `hc machine rm {ssh_name}` on {} to switch to Home",
+                core.info.name, core.info.name
+            ),
+            format!("hc machine rm {ssh_name}"),
+        );
+        let reply = serde_json::json!({"jsonrpc": "2.0", "id": message["id"], "error": err.to_json()});
+        let _ = tx.write_all(format!("{reply}\n").as_bytes()).await;
+        return Ok(());
+    }
     if !peer.trusted()
         || message["method"] != "hello"
         || params["framed"] != true

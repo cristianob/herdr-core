@@ -230,6 +230,9 @@ pub struct MachineView {
     pub since_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// When this local SSH entry hides a Home member with the same core id, that member's name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadows_home: Option<String>,
 }
 
 pub fn view(st: &State, m: &Machine) -> MachineView {
@@ -240,7 +243,7 @@ pub fn view(st: &State, m: &Machine) -> MachineView {
         Some(LineState::NeedsUpdate { since_ms }) => ("needs_update", Some(*since_ms), None),
         Some(LineState::Unreachable { since_ms, why }) => ("unreachable", Some(*since_ms), Some(why.clone())),
     };
-    MachineView { machine: m.clone(), home: m.is_home(), state: state.into(), since_ms, why }
+    MachineView { machine: m.clone(), home: m.is_home(), state: state.into(), since_ms, why, shadows_home: None }
 }
 
 fn reconnect_max() -> Duration {

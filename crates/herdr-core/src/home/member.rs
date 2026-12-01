@@ -27,8 +27,12 @@ pub(crate) fn is_target(target: &str) -> bool {
     target.strip_prefix(TARGET).is_some_and(|key| key.parse::<EndpointId>().is_ok())
 }
 
+pub(crate) fn colliding_ssh_machine(core: &Core, id: &str) -> Option<String> {
+    core.lock().machines.iter().find(|m| !m.is_home() && m.id == id).map(|m| m.name.clone())
+}
+
 pub(crate) fn identity_available(core: &Core, identity: &crate::api::CoreInfo) -> bool {
-    identity.id != core.info.id && !core.lock().machines.iter().any(|m| m.id == identity.id && !m.is_home())
+    identity.id != core.info.id && colliding_ssh_machine(core, &identity.id).is_none()
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -381,6 +385,23 @@ impl Home {
         self.view.lock().unwrap().trusts(self.endpoint.id(), key, outgoing)
     }
 
+    pub fn sync_machines(&self, core: &Arc<Core>) {
+        self.reconcile(core, self.view.lock().unwrap());
+    }
+
+    pub fn shadowed_name(&self, core_id: &str) -> Option<String> {
+        let view = self.view.lock().unwrap();
+        let me = self.endpoint.id();
+        view.book
+            .members
+            .values()
+            .find(|m| {
+                m.core.as_ref().is_some_and(|c| c.id == core_id)
+                    && (view.trusts(me, m.key, true) || view.trusts(me, m.key, false))
+            })
+            .map(|m| m.name.clone())
+    }
+
     fn apply(&self, core: &Arc<Core>, book: Book, hints: Hints) {
         let mut view = self.view.lock().unwrap();
         view.book = book;
@@ -393,10 +414,15 @@ impl Home {
         view.cut_lines(me);
         let book = &view.book;
         let mut st = core.lock();
+        let ssh_ids: BTreeSet<String> = st.machines.iter().filter(|m| !m.is_home()).map(|m| m.id.clone()).collect();
         let mut removed = Vec::new();
         st.machines.retain(|m| {
             let keep = !m.is_home()
-                || m.target[TARGET.len()..].parse::<EndpointId>().ok().is_some_and(|key| view.trusts(me, key, true));
+                || (!ssh_ids.contains(&m.id)
+                    && m.target[TARGET.len()..]
+                        .parse::<EndpointId>()
+                        .ok()
+                        .is_some_and(|key| view.trusts(me, key, true)));
             if !keep {
                 removed.push(m.id.clone());
             }
@@ -624,16 +650,28 @@ impl Home {
             .map_err(|_| unavailable("no answer within 10 s".into()))?
             .map_err(|e| unavailable(e.to_string()))?;
         let peer = self.keep(conn, true).map_err(|e| unavailable(e.to_string()))?;
+        let peer_err = |e: &dyn std::fmt::Display| {
+            if let Some(reason) = links::close_reason_text(&peer.conn) {
+                RpcError::new("unreachable", reason, "hc machine ls")
+            } else {
+                unavailable(e.to_string())
+            }
+        };
         let result = async {
-            let (mut tx, rx) = peer.conn.open_bi().await.map_err(|e| unavailable(e.to_string()))?;
+            let (mut tx, rx) = peer.conn.open_bi().await.map_err(|e| peer_err(&e))?;
             let mut params = hello;
             params["generation"] = crate::api::GENERATION.into();
             let req = json!({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": params});
-            tx.write_all(format!("{req}\n").as_bytes()).await.map_err(|e| unavailable(e.to_string()))?;
+            tx.write_all(format!("{req}\n").as_bytes()).await.map_err(|e| peer_err(&e))?;
             let mut output = BufReader::new(Box::new(rx) as crate::machines::Reader);
             let mut line = String::new();
-            (&mut output).take(65_536).read_line(&mut line).await.map_err(|e| unavailable(e.to_string()))?;
-            let reply: Value = serde_json::from_str(&line).map_err(|e| unavailable(e.to_string()))?;
+            (&mut output).take(65_536).read_line(&mut line).await.map_err(|e| peer_err(&e))?;
+            if line.is_empty()
+                && let Some(reason) = links::close_reason_text(&peer.conn)
+            {
+                return Err(RpcError::new("unreachable", reason, "hc machine ls"));
+            }
+            let reply: Value = serde_json::from_str(&line).map_err(|e| peer_err(&e))?;
             if let Some(e) = reply.get("error") {
                 return Err(RpcError::from_json(e));
             }
@@ -699,7 +737,22 @@ where
 }
 
 pub(crate) fn status(core: &Core) -> Result<crate::api::HomeStatusResult, RpcError> {
-    use crate::api::{HomeBlockedMember, HomeStatusResult};
+    use crate::api::{HomeBlockedMember, HomeShadowedMember, HomeStatusResult};
+    let ssh_machines: Vec<(String, String)> =
+        { core.lock().machines.iter().filter(|m| !m.is_home()).map(|m| (m.id.clone(), m.name.clone())).collect() };
+    let shadowed_views = |book: Option<&Book>, own: EndpointId| {
+        let Some(book) = book else { return Vec::new() };
+        let now = clock();
+        book.members
+            .values()
+            .filter(|member| member.key != own && member.policy.live(now))
+            .filter_map(|member| {
+                let id = &member.core.as_ref()?.id;
+                let (_, machine) = ssh_machines.iter().find(|(ssh_id, _)| ssh_id == id)?;
+                Some(HomeShadowedMember { member: member.name.clone(), machine: machine.clone() })
+            })
+            .collect()
+    };
     let blocked_views = |keys: &BTreeSet<EndpointId>, book: Option<&Book>| {
         keys.iter()
             .map(|key| HomeBlockedMember {
@@ -718,6 +771,7 @@ pub(crate) fn status(core: &Core) -> Result<crate::api::HomeStatusResult, RpcErr
                 key: Some(own.to_string()),
                 control: Some(control.into()),
                 blocked,
+                shadowed: shadowed_views(book, own),
             }
         };
     if let Some(home) = core.home.lock().unwrap().clone() {
@@ -741,6 +795,7 @@ pub(crate) fn status(core: &Core) -> Result<crate::api::HomeStatusResult, RpcErr
             key: None,
             control: None,
             blocked: blocked_views(&blocked_keys, None),
+            shadowed: Vec::new(),
         });
     };
     let own = SecretKey::from_bytes(&local.key).public();

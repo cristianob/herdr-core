@@ -776,6 +776,15 @@ fn home_output(value: &Value) -> String {
                 blocked.iter().filter_map(|m| m["name"].as_str().or_else(|| m["key"].as_str())).collect();
             out.push_str(&format!("\nBlocked locally: {}", names.join(", ")));
         }
+        if let Some(shadowed) = value["shadowed"].as_array().filter(|list| !list.is_empty()) {
+            for entry in shadowed {
+                let member = entry["member"].as_str().unwrap_or("?");
+                let machine = entry["machine"].as_str().unwrap_or("?");
+                out.push_str(&format!(
+                    "\nHome member {member} is hidden by SSH machine {machine}; run `hc machine rm {machine}` to switch to Home"
+                ));
+            }
+        }
         return out;
     }
     if let Some(left) = value["left"].as_bool() {

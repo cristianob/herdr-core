@@ -91,6 +91,16 @@ impl View {
     }
 }
 
+pub(super) fn close_reason_text(conn: &Connection) -> Option<String> {
+    match conn.close_reason()? {
+        iroh::endpoint::ConnectionError::ApplicationClosed(close) => {
+            let text = String::from_utf8_lossy(&close.reason).trim().to_owned();
+            (!text.is_empty()).then_some(text)
+        }
+        _ => None,
+    }
+}
+
 impl Home {
     pub(super) fn keep(self: &Arc<Self>, conn: Connection, outgoing: bool) -> io::Result<Peer> {
         let mut view = self.view.lock().unwrap();
@@ -121,6 +131,9 @@ impl Home {
         {
             Ok(Ok(instance)) => instance,
             _ => {
+                if let Some(reason) = close_reason_text(conn) {
+                    return Err(error(reason));
+                }
                 conn.close(1u32.into(), b"Home shared connection handshake failed");
                 return Err(error("Home shared connection handshake failed"));
             }
@@ -130,10 +143,19 @@ impl Home {
             conn.close(2u32.into(), b"Home access ended");
             return Err(error("Home access denied"));
         }
-        let identity = view.book.members[&key].core.as_ref().expect("shared peer has a core");
-        if !super::identity_available(core, identity) {
-            conn.close(2u32.into(), b"Home core identity collides with a local machine");
-            return Err(error("Home core identity collides with a local machine"));
+        let member = &view.book.members[&key];
+        let identity = member.core.as_ref().expect("shared peer has a core");
+        if let Some(ssh_name) = super::colliding_ssh_machine(core, &identity.id) {
+            let reason = format!(
+                "Home member {} shares a core with SSH machine {ssh_name} on {}; run `hc machine rm {ssh_name}` on {} to switch to Home",
+                member.name, core.info.name, core.info.name
+            );
+            conn.close(2u32.into(), reason.as_bytes());
+            return Err(error(reason));
+        }
+        if identity.id == core.info.id {
+            conn.close(2u32.into(), b"Home core identity matches this core");
+            return Err(error("Home core identity matches this core"));
         }
         if let Some(previous) = view.shared_conn(key) {
             // Both sides use the same tie-break if their permission updates cross.

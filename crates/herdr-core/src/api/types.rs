@@ -44,6 +44,14 @@ pub struct HomeBlockedMember {
 }
 
 #[derive(Serialize, JsonSchema)]
+pub struct HomeShadowedMember {
+    /// Home member name hidden by the local SSH entry.
+    pub member: String,
+    /// Local SSH machine name colliding on the same core id.
+    pub machine: String,
+}
+
+#[derive(Serialize, JsonSchema)]
 pub struct HomeStatusResult {
     /// Whether this core has a saved Home enrollment.
     pub joined: bool,
@@ -64,6 +72,9 @@ pub struct HomeStatusResult {
     pub control: Option<String>,
     /// Members locally blocked on this core.
     pub blocked: Vec<HomeBlockedMember>,
+    /// Home members hidden by a local SSH machine with the same core id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shadowed: Vec<HomeShadowedMember>,
 }
 
 #[derive(Serialize, JsonSchema)]

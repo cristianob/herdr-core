@@ -712,6 +712,9 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
     crate::machines::save(&core.paths.state, &st.machines);
     drop(st);
     crate::remote::keep_up(core.core, machine.id.clone());
+    if let Some(home) = core.home.lock().unwrap().clone() {
+        home.sync_machines(core.core);
+    }
     Ok(machine)
 }
 
@@ -746,8 +749,18 @@ async fn home_block(core: Ctx<'_>, p: HomeBlockParams) -> Result<HomeBlockResult
 }
 
 async fn machine_list(core: Ctx<'_>, _: Empty) -> Result<MachineListResult, RpcError> {
-    let st = core.lock();
-    Ok(MachineListResult { machines: st.machines.iter().map(|m| crate::remote::view(&st, m)).collect() })
+    let mut machines: Vec<_> = {
+        let st = core.lock();
+        st.machines.iter().map(|m| crate::remote::view(&st, m)).collect()
+    };
+    if let Some(home) = core.home.lock().unwrap().clone() {
+        for view in &mut machines {
+            if !view.home {
+                view.shadows_home = home.shadowed_name(&view.machine.id);
+            }
+        }
+    }
+    Ok(MachineListResult { machines })
 }
 
 async fn machine_connect(core: Ctx<'_>, p: MachineParams) -> Result<crate::remote::MachineView, RpcError> {
@@ -806,6 +819,9 @@ async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, Rpc
     drop(st);
     if last_on_target {
         crate::machines::logout(&core.paths, gone.reach());
+    }
+    if let Some(home) = core.home.lock().unwrap().clone() {
+        home.sync_machines(core.core);
     }
     Ok(RemoveResult { removed: gone.name })
 }

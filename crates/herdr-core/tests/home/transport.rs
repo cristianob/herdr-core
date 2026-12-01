@@ -219,11 +219,28 @@ fn a_home_core_cannot_claim_an_existing_ssh_machine() {
     join(&desk, &home.invite(), &["--name", "desk"]);
     home.0.json(&["home", "access", "desk", "--outbound", "off"]);
     join(&claimant, &home.invite(), &["--name", "claimant"]);
-    eventually(Duration::from_secs(8), || machine(&claimant, "desk")["state"] == "unreachable");
+    eventually(Duration::from_secs(8), || {
+        let m = machine(&claimant, "desk");
+        m["state"] == "unreachable" && m["why"].as_str().is_some_and(|w| w.contains("hc machine rm sshbox"))
+    });
     assert_eq!(machine(&desk, "sshbox")["id"], claimant_id);
+    assert_eq!(machine(&desk, "sshbox")["shadows_home"], "claimant");
+    assert_eq!(desk.json(&["home", "status"])["shadowed"], json!([{"member": "claimant", "machine": "sshbox"}]));
     assert!(machine(&desk, "claimant").is_null());
     assert_eq!(machine(&desk, "sshbox")["state"], "connected");
     assert!(desk.hc(&["exec", "--on", "sshbox", "true"]).status.success());
+
+    // Even with outbound access enabled, sshbox still hides claimant until removed; removing sshbox reveals Home immediately.
+    home.0.json(&["home", "access", "desk", "--outbound", "on"]);
+    eventually(Duration::from_secs(5), || machine(&desk, "sshbox")["shadows_home"] == "claimant");
+    assert!(machine(&desk, "claimant").is_null());
+    desk.json(&["machine", "rm", "sshbox"]);
+    eventually(Duration::from_secs(8), || {
+        machine(&desk, "claimant")["home"] == true
+            && machine(&desk, "claimant")["state"] == "connected"
+            && machine(&claimant, "desk")["state"] == "connected"
+    });
+    assert!(desk.json(&["home", "status"]).get("shadowed").is_none());
     drop(desk);
 }
 

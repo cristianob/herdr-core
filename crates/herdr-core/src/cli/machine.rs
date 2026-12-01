@@ -90,11 +90,18 @@ pub(super) fn machine(
                     let state = line_state(m);
                     let logout = if m["keeps_running_after_logout"] == false { "  ! stops at logout" } else { "" };
                     let target = if m["home"] == true { "Home".into() } else { s(&m["target"]) };
-                    format!(
+                    let mut row = format!(
                         "{:<16} {state}{logout}  \x1b[2m{target}{session} \u{b7} hc {}\x1b[22m",
                         s(&m["name"]),
                         s(&m["version"])
-                    )
+                    );
+                    if let Some(member) = m["shadows_home"].as_str() {
+                        row.push_str(&format!(
+                            "\n  hides Home member {member}; run `hc machine rm {}` to switch to Home",
+                            s(&m["name"])
+                        ));
+                    }
+                    row
                 })
                 .collect();
             let human =

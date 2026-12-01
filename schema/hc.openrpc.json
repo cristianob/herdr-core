@@ -457,6 +457,23 @@
         ],
         "type": "object"
       },
+      "HomeShadowedMember": {
+        "properties": {
+          "machine": {
+            "description": "Local SSH machine name colliding on the same core id.",
+            "type": "string"
+          },
+          "member": {
+            "description": "Home member name hidden by the local SSH entry.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "member",
+          "machine"
+        ],
+        "type": "object"
+      },
       "HomeStatusResult": {
         "properties": {
           "address": {
@@ -504,6 +521,13 @@
               "string",
               "null"
             ]
+          },
+          "shadowed": {
+            "description": "Home members hidden by a local SSH machine with the same core id.",
+            "items": {
+              "$ref": "#/components/schemas/HomeShadowedMember"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -751,6 +775,13 @@
           },
           "session": {
             "description": "The hc session there (null: its default).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shadows_home": {
+            "description": "When this local SSH entry hides a Home member with the same core id, that member's name.",
             "type": [
               "string",
               "null"
