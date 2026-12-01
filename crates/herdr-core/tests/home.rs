@@ -724,6 +724,14 @@ fn hc_update_restarts_a_running_home_on_the_new_binary() {
     assert_eq!(home.state()["addr"]["key"], before["addr"]["key"]);
     assert_eq!(home.state()["addr"]["server"], before["addr"]["server"]);
     assert!(home.0.hc(&["home", "ls"]).status.success());
+
+    // If restarting Home fails during update, the message points to `hc home init` (the Home was stopped without disabling auto-start).
+    std::fs::write(home.0.root.join("state/herdr-home/test/home.json"), b"{corrupt").unwrap();
+    let failed = home.0.hc(&["update", "--from", common::BIN, "--force"]);
+    assert!(failed.status.success(), "{}", String::from_utf8_lossy(&failed.stderr));
+    let out: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(out["home_restarted"], false, "{out}");
+    assert!(!home.0.hc(&["home", "ls"]).status.success());
 }
 
 #[test]

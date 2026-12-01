@@ -55,9 +55,7 @@ pub(super) fn up_to_date(paths: &Paths, release: &str, human: String) -> Result<
             }
             Err(err) => {
                 out.json["home_restarted"] = false.into();
-                out.human.push_str(&format!(
-                    "; older Home could not be restarted ({err}); run `hc home stop && hc home init`"
-                ));
+                out.human.push_str(&format!("; older Home could not be restarted ({err}); run `hc home init`"));
             }
         }
     }
@@ -123,9 +121,7 @@ pub(super) fn update(paths: &Paths, from: &std::path::Path, force: bool) -> Resu
             }
             Err(err) => {
                 json["home_restarted"] = false.into();
-                human.push_str(&format!(
-                    "; Home still runs on the old binary ({err}); run `hc home stop && hc home init`"
-                ));
+                human.push_str(&format!("; Home could not be restarted ({err}); run `hc home init`"));
             }
         }
     }

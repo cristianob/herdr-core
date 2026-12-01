@@ -876,20 +876,28 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
             }
         }
         HomeCmd::Stop => {
-            let _init = lock_file(location.state.join("init.lock"))?;
-            let result = manage(&location, json!({"method": "stop"}))?;
-            let running = open_lock(location.state.join("home.lock"))?;
-            let start = std::time::Instant::now();
-            while !platform::try_lock(&running) {
-                if start.elapsed() >= Duration::from_secs(5) {
-                    return Err(error("Home did not stop within 5 seconds"));
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
+            let result = stop_process(&location);
             platform::disable_home_service(&location.session);
-            Ok(result)
+            result
         }
     }
+}
+
+fn stop_process(location: &Location) -> io::Result<Value> {
+    if !location.state.exists() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no Home runs here; start one with hc home init"));
+    }
+    let _init = lock_file(location.state.join("init.lock"))?;
+    let result = manage(location, json!({"method": "stop"}))?;
+    let running = open_lock(location.state.join("home.lock"))?;
+    let start = std::time::Instant::now();
+    while !platform::try_lock(&running) {
+        if start.elapsed() >= Duration::from_secs(5) {
+            return Err(error("Home did not stop within 5 seconds"));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(result)
 }
 
 pub(super) fn runtime() -> io::Result<tokio::runtime::Runtime> {
@@ -1124,7 +1132,9 @@ pub(crate) fn running_version() -> Option<String> {
 }
 
 pub(crate) fn restart_with(exe: &Path) -> io::Result<()> {
-    let _ = run(HomeCmd::Stop)?;
+    let location = Location::new()?;
+    // Keep any installed auto-start unit/LaunchAgent/Run entry enabled while swapping binaries.
+    let _ = stop_process(&location)?;
     let out = std::process::Command::new(exe).args(["home", "init"]).stdin(std::process::Stdio::null()).output()?;
     if out.status.success() {
         Ok(())
