@@ -226,6 +226,13 @@ fn a_home_core_cannot_claim_an_existing_ssh_machine() {
     assert_eq!(machine(&desk, "sshbox")["id"], claimant_id);
     assert_eq!(machine(&desk, "sshbox")["shadows_home"], "claimant");
     assert_eq!(desk.json(&["home", "status"])["shadowed"], json!([{"member": "claimant", "machine": "sshbox"}]));
+    // Blocking the colliding member clears both machine ls shadows_home and home status shadowed.
+    desk.json(&["home", "block", "claimant"]);
+    assert!(machine(&desk, "sshbox").get("shadows_home").is_none());
+    assert!(desk.json(&["home", "status"]).get("shadowed").is_none());
+    desk.json(&["home", "block", "claimant", "--off"]);
+    assert_eq!(machine(&desk, "sshbox")["shadows_home"], "claimant");
+    assert_eq!(desk.json(&["home", "status"])["shadowed"], json!([{"member": "claimant", "machine": "sshbox"}]));
     assert!(machine(&desk, "claimant").is_null());
     assert_eq!(machine(&desk, "sshbox")["state"], "connected");
     assert!(desk.hc(&["exec", "--on", "sshbox", "true"]).status.success());

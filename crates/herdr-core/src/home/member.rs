@@ -653,7 +653,9 @@ impl Home {
             Ok(Err(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
                 return Err(RpcError::new("unreachable", e.to_string(), "hc machine ls"));
             }
-            Ok(Err(e)) if !relay_off => return Err(unavailable(e.to_string())),
+            Ok(Err(e)) if e.kind() == io::ErrorKind::InvalidData || !relay_off => {
+                return Err(unavailable(e.to_string()));
+            }
             Err(_) if !relay_off => return Err(unavailable("no answer within 10 s".into())),
             _ => return Err(RpcError::new("unreachable", tailscale_unreachable(&m.name, &hints), "hc machine ls")),
         };
@@ -748,12 +750,13 @@ pub(crate) fn status(core: &Core) -> Result<crate::api::HomeStatusResult, RpcErr
     use crate::api::{HomeBlockedMember, HomeShadowedMember, HomeStatusResult};
     let ssh_machines: Vec<(String, String)> =
         { core.lock().machines.iter().filter(|m| !m.is_home()).map(|m| (m.id.clone(), m.name.clone())).collect() };
-    let shadowed_views = |book: Option<&Book>, own: EndpointId| {
+    let shadowed_views = |book: Option<&Book>, blocked: &BTreeSet<EndpointId>, own: EndpointId| {
         let Some(book) = book else { return Vec::new() };
-        let now = clock();
         book.members
             .values()
-            .filter(|member| member.key != own && member.policy.live(now))
+            .filter(|member| {
+                allowed(book, blocked, own, member.key, true) || allowed(book, blocked, own, member.key, false)
+            })
             .filter_map(|member| {
                 let id = &member.core.as_ref()?.id;
                 let (_, machine) = ssh_machines.iter().find(|(ssh_id, _)| ssh_id == id)?;
@@ -769,25 +772,28 @@ pub(crate) fn status(core: &Core) -> Result<crate::api::HomeStatusResult, RpcErr
             })
             .collect()
     };
-    let joined_status =
-        |home_id: EndpointId, address: String, own: EndpointId, book: Option<&Book>, control: &str, blocked| {
-            HomeStatusResult {
-                joined: true,
-                home_id: Some(home_id.to_string()),
-                address: Some(address),
-                name: book.and_then(|book| book.members.get(&own)).map(|member| member.name.clone()),
-                key: Some(own.to_string()),
-                control: Some(control.into()),
-                blocked,
-                shadowed: shadowed_views(book, own),
-            }
-        };
+    let joined_status = |home_id: EndpointId,
+                         address: String,
+                         own: EndpointId,
+                         book: Option<&Book>,
+                         control: &str,
+                         blocked_keys: &BTreeSet<EndpointId>| {
+        HomeStatusResult {
+            joined: true,
+            home_id: Some(home_id.to_string()),
+            address: Some(address),
+            name: book.and_then(|book| book.members.get(&own)).map(|member| member.name.clone()),
+            key: Some(own.to_string()),
+            control: Some(control.into()),
+            blocked: blocked_views(blocked_keys, book),
+            shadowed: shadowed_views(book, blocked_keys, own),
+        }
+    };
     if let Some(home) = core.home.lock().unwrap().clone() {
         let view = home.view.lock().unwrap();
         let address = view.book.home.as_ref().unwrap_or(&home.addr).server.to_string();
         let control = if home.control_connected.load(Ordering::Relaxed) { "connected" } else { "offline" };
-        let blocked = blocked_views(&view.blocked, Some(&view.book));
-        return Ok(joined_status(home.addr.key, address, home.endpoint.id(), Some(&view.book), control, blocked));
+        return Ok(joined_status(home.addr.key, address, home.endpoint.id(), Some(&view.book), control, &view.blocked));
     }
     let blocked_keys: BTreeSet<EndpointId> =
         read_state(&core.paths.state.join("home-blocked.json")).unwrap_or_default();
@@ -811,8 +817,7 @@ pub(crate) fn status(core: &Core) -> Result<crate::api::HomeStatusResult, RpcErr
     let member = book.as_ref().and_then(|book| book.members.get(&own));
     let removed = local.revoked.is_some() || member.is_none() || member.is_some_and(|m| !m.policy.live(clock()));
     let control = if removed { "removed" } else { "offline" };
-    let blocked = blocked_views(&blocked_keys, book.as_ref());
-    Ok(joined_status(local.home.key, local.home.server.to_string(), own, book.as_ref(), control, blocked))
+    Ok(joined_status(local.home.key, local.home.server.to_string(), own, book.as_ref(), control, &blocked_keys))
 }
 
 async fn leave_local(paths: &Paths) -> io::Result<crate::api::HomeLeaveResult> {

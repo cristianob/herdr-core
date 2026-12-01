@@ -136,7 +136,7 @@ impl Home {
                     return Err(denied(reason));
                 }
                 conn.close(1u32.into(), b"Home shared connection handshake failed");
-                return Err(error("Home shared connection handshake failed"));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Home shared connection handshake failed"));
             }
         };
         let mut view = self.view.lock().unwrap();
@@ -181,7 +181,7 @@ impl Home {
         Ok(instance)
     }
 
-    pub(super) async fn wait_for_shared_conn(&self, key: EndpointId) -> io::Result<Connection> {
+    pub(super) async fn wait_for_shared_conn(&self, key: EndpointId, skip_id: Option<usize>) -> io::Result<Connection> {
         let me = self.endpoint.id();
         loop {
             let changed = self.link_changed.notified();
@@ -190,7 +190,9 @@ impl Home {
                 if !view.trusts(me, key, true) {
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Home access denied"));
                 }
-                if let Some(conn) = view.shared_conn(key) {
+                if let Some(conn) = view.shared_conn(key)
+                    && Some(conn.stable_id()) != skip_id
+                {
                     return Ok(conn);
                 }
             }
@@ -203,7 +205,8 @@ impl Home {
             std::future::pending::<()>().await;
             return;
         };
-        if self.wait_for_shared_conn(key).await.is_err() {
+        let current = self.view.lock().unwrap().shared_conn(key).map(|c| c.stable_id());
+        if self.wait_for_shared_conn(key, current).await.is_err() {
             std::future::pending::<()>().await;
         }
     }
@@ -234,7 +237,7 @@ impl Home {
                 continue;
             }
             let conn = tokio::select! {
-                res = self.wait_for_shared_conn(key) => return res,
+                res = self.wait_for_shared_conn(key, None) => return res,
                 res = self.endpoint.connect(address.clone(), SHARED_CORE_ALPN) => res.map_err(error)?,
             };
             if self.share(core, &conn, true).await? {
@@ -284,5 +287,109 @@ impl Home {
         if let Some(member) = member {
             let _ = crate::server::serve_home_peer(core.clone(), peer, member.core.as_ref(), rx, tx).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::CoreInfo;
+    use crate::home::book::{Book, HomeAddr, Member, Policy, Server};
+    use iroh::SecretKey;
+    use std::collections::BTreeMap;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    async fn loopback_endpoint(alpn: &'static [u8]) -> iroh::Endpoint {
+        iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .secret_key(SecretKey::generate())
+            .alpns(vec![alpn.to_vec()])
+            .relay_mode(iroh::RelayMode::Disabled)
+            .clear_address_lookup()
+            .clear_ip_transports()
+            .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .unwrap()
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn wait_for_peer_link_ignores_existing_shared_conn_and_wakes_on_new_one() {
+        let a = loopback_endpoint(SHARED_CORE_ALPN).await;
+        let b = loopback_endpoint(SHARED_CORE_ALPN).await;
+        let b_accept = b.clone();
+        let acceptor = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            for _ in 0..2 {
+                let Some(inc) = b_accept.accept().await else { break };
+                conns.push(inc.await.unwrap());
+            }
+            conns
+        });
+        let mut b_addr = EndpointAddr::new(b.id());
+        for addr in b.bound_sockets() {
+            b_addr = b_addr.with_ip_addr(addr);
+        }
+        let conn1 = a.connect(b_addr.clone(), SHARED_CORE_ALPN).await.unwrap();
+        let mut members = BTreeMap::new();
+        members.insert(
+            a.id(),
+            Member {
+                key: a.id(),
+                name: "a".into(),
+                core: Some(CoreInfo { id: "core-a".into(), name: "a".into() }),
+                policy: Policy::default(),
+            },
+        );
+        members.insert(
+            b.id(),
+            Member {
+                key: b.id(),
+                name: "b".into(),
+                core: Some(CoreInfo { id: "core-b".into(), name: "b".into() }),
+                policy: Policy::default(),
+            },
+        );
+        let mut view = View { book: Book { revision: 1, members, home: None }, ..View::default() };
+        view.shared.insert(b.id(), Shared { conn: conn1.weak_handle(), instance: [1; 32] });
+        let home = Arc::new(Home {
+            addr: HomeAddr {
+                key: a.id(),
+                server: Server { host: "127.0.0.1".into(), port: 1 },
+                known: Vec::new(),
+                qad: None,
+                ca_sha256: [0; 32],
+                relay_off: true,
+            },
+            endpoint: a.clone(),
+            view: Mutex::new(view),
+            link_changed: tokio::sync::Notify::new(),
+            control_connected: AtomicBool::new(false),
+            instance: [0; 32],
+        });
+        let target = format!("{}{}", super::super::TARGET, b.id());
+
+        // With conn1 already open, wait_for_peer_link must NOT resolve immediately (would spin supervise).
+        let waiter = {
+            let home = home.clone();
+            let target = target.clone();
+            tokio::spawn(async move { home.wait_for_peer_link(&target).await })
+        };
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!waiter.is_finished(), "must wait for a NEW shared connection, not reuse the same open one");
+
+        // Replacing with a new shared connection wakes wait_for_peer_link immediately.
+        let conn2 = a.connect(b_addr, SHARED_CORE_ALPN).await.unwrap();
+        home.view.lock().unwrap().shared.insert(b.id(), Shared { conn: conn2.weak_handle(), instance: [2; 32] });
+        home.link_changed.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(1), waiter).await.expect("must wake on new shared conn").unwrap();
+
+        drop(conn1);
+        drop(conn2);
+        let _ = acceptor.await;
+        a.close().await;
+        b.close().await;
     }
 }
