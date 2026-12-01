@@ -193,9 +193,27 @@ fn home_init_reports_the_bind_failure_without_waiting_for_startup() {
     assert_ne!(code, 0);
     assert!(error["error"]["message"].as_str().unwrap().contains("in use"), "{error}");
     assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(!session.connect_ok(), "failed bind must not start or designate the core");
+    assert!(!session.root.join("state/herdr-home/test/home.json").exists());
+    assert!(!session.root.join("state/herdr-core/test/home-member.json").exists());
     drop(occupied);
     session.json(&["home", "init", "--ip", "127.0.0.1", "--port", &port]);
     session.json(&["home", "stop"]);
+}
+
+#[test]
+fn home_init_on_privileged_port_explains_permission_and_does_not_designate_core() {
+    if TcpListener::bind("127.0.0.1:443").err().map(|e| e.kind()) != Some(std::io::ErrorKind::PermissionDenied) {
+        return;
+    }
+    let session = enabled_session();
+    let (code, error) = session.err(&["home", "init", "--ip", "127.0.0.1"]);
+    assert_ne!(code, 0);
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("ports below 1024") && message.contains("--port"), "{error}");
+    assert!(!session.connect_ok(), "failed privileged bind must not start or designate the core");
+    assert!(!session.root.join("state/herdr-home/test/home.json").exists());
+    assert!(!session.root.join("state/herdr-core/test/home-member.json").exists());
 }
 
 #[test]

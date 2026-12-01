@@ -116,20 +116,67 @@ pub(super) fn server_tls(state: &State) -> io::Result<(Arc<rustls::ServerConfig>
     Ok((Arc::new(tls), leaf))
 }
 
+pub(super) fn format_bind_error(bind: SocketAddr, err: io::Error) -> io::Error {
+    if err.kind() == io::ErrorKind::PermissionDenied && bind.port() < 1024 {
+        return io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("cannot bind {bind}: ports below 1024 need root or CAP_NET_BIND_SERVICE; pick one with --port"),
+        );
+    }
+    err
+}
+
+pub(super) fn bind_listeners(binds: &[SocketAddr]) -> io::Result<Vec<TcpListener>> {
+    let mut http = Vec::new();
+    for bind in binds {
+        match listener(*bind) {
+            Ok(listener) => http.push(listener),
+            Err(err) if bind.is_ipv6() && binds.iter().any(SocketAddr::is_ipv4) && platform_ipv6_absent(&err) => {}
+            Err(err) => return Err(format_bind_error(*bind, err)),
+        }
+    }
+    Ok(http)
+}
+
+pub(super) fn check_binds(binds: &[SocketAddr], home: &HomeAddr) -> io::Result<()> {
+    let mut http = Vec::new();
+    for bind in binds {
+        match bind_tcp(*bind) {
+            Ok(listener) => http.push(listener),
+            Err(err) if bind.is_ipv6() && binds.iter().any(SocketAddr::is_ipv4) && platform_ipv6_absent(&err) => {}
+            Err(err) => return Err(format_bind_error(*bind, err)),
+        }
+    }
+    let udp_port = home.qad.or_else(|| home.relay_off.then_some(home.server.port));
+    if let Some(port) = udp_port {
+        let ipv6_loopback = home.server.host.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
+        let mut udp_binds = http.iter().map(std::net::TcpListener::local_addr).collect::<io::Result<Vec<_>>>()?;
+        if !crate::platform::QAD_IPV6_LOOPBACK && !ipv6_loopback && udp_binds.iter().any(SocketAddr::is_ipv4) {
+            udp_binds.retain(|addr| !(addr.is_ipv6() && addr.ip().is_loopback()));
+        }
+        for mut bind in udp_binds {
+            bind.set_port(port);
+            let sock = socket2::Socket::new(
+                socket2::Domain::for_address(bind),
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )?;
+            if bind.is_ipv6() {
+                let _ = sock.set_only_v6(true);
+            }
+            sock.bind(&bind.into()).map_err(|err| format_bind_error(bind, err))?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn listen(
     shared: Arc<Shared>,
     tls: &rustls::ServerConfig,
     binds: &[SocketAddr],
     home: &HomeAddr,
 ) -> io::Result<(Vec<TcpListener>, RelayService, Vec<Server>)> {
-    let mut http = Vec::new();
-    for bind in binds {
-        match listener(*bind) {
-            Ok(listener) => http.push(listener),
-            Err(err) if bind.is_ipv6() && binds.iter().any(SocketAddr::is_ipv4) && platform_ipv6_absent(&err) => {}
-            Err(err) => return Err(err),
-        }
-    }
+    let http = bind_listeners(binds)?;
     let relay = RelayService::new(
         Handlers::default(),
         Default::default(),
@@ -184,7 +231,7 @@ async fn address_discovery(
     Ok(servers)
 }
 
-fn listener(bind: SocketAddr) -> io::Result<TcpListener> {
+fn bind_tcp(bind: SocketAddr) -> io::Result<std::net::TcpListener> {
     let sock =
         socket2::Socket::new(socket2::Domain::for_address(bind), socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     if bind.is_ipv6() {
@@ -194,7 +241,11 @@ fn listener(bind: SocketAddr) -> io::Result<TcpListener> {
     sock.set_nonblocking(true)?;
     sock.bind(&bind.into())?;
     sock.listen(128)?;
-    TcpListener::from_std(sock.into())
+    Ok(sock.into())
+}
+
+fn listener(bind: SocketAddr) -> io::Result<TcpListener> {
+    TcpListener::from_std(bind_tcp(bind)?)
 }
 
 pub(super) async fn accept(listeners: &[TcpListener]) -> io::Result<TcpStream> {
@@ -351,6 +402,29 @@ mod tests {
     use super::*;
     use rustls::pki_types::ServerName;
     use std::net::IpAddr;
+
+    #[test]
+    fn privileged_port_permission_denied_explains_how_to_fix() {
+        let low = format_bind_error(
+            "0.0.0.0:443".parse().unwrap(),
+            io::Error::new(io::ErrorKind::PermissionDenied, "permission denied"),
+        );
+        assert_eq!(low.kind(), io::ErrorKind::PermissionDenied);
+        assert!(low.to_string().contains("ports below 1024"));
+        assert!(low.to_string().contains("--port"));
+
+        let high = format_bind_error(
+            "0.0.0.0:8443".parse().unwrap(),
+            io::Error::new(io::ErrorKind::PermissionDenied, "permission denied"),
+        );
+        assert!(!high.to_string().contains("ports below 1024"));
+
+        let busy = format_bind_error(
+            "0.0.0.0:443".parse().unwrap(),
+            io::Error::new(io::ErrorKind::AddrInUse, "address in use"),
+        );
+        assert_eq!(busy.kind(), io::ErrorKind::AddrInUse);
+    }
 
     #[test]
     fn the_ca_has_one_home_common_name() {

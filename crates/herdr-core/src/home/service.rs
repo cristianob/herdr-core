@@ -600,6 +600,12 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
             } else {
                 let _running = lock_file(location.state.join("home.lock"))?;
                 let runtime = runtime()?;
+                let mut candidate = state.addr.clone();
+                candidate.server = server.clone();
+                candidate.qad = qad_port;
+                candidate.relay_off = relay_off;
+                let binds = runtime.block_on(net::binds(&candidate, server.port, server.port))?;
+                https::check_binds(&binds, &candidate)?;
                 let known = runtime.block_on(net::known_servers(&server, relay_off));
                 let readdressed = state.addr.server != server;
                 state.addr.server = server.clone();
