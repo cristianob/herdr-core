@@ -957,6 +957,16 @@ async fn serve(location: Location) -> io::Result<()> {
     let shared = Arc::new(Shared::new(path, state));
     let term = platform::termination();
     tokio::pin!(term);
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let waiting: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let mut tasks = tokio::task::JoinSet::new();
+    // Interactive `home init` treats the socket opening as "ready"; boot/service starts bind
+    // the control socket up front so `hc home ls` and `hc home stop` work while retrying binds.
+    let mut local = if !interactive_init {
+        Some(AsyncListener::serve(AsyncListener::bind(&location.socket)?)?)
+    } else {
+        None
+    };
     let local_relay = addr.relay_loopback();
     let (http, relay, _qad, endpoint) = {
         let mut backoff = Duration::from_secs(1);
@@ -973,28 +983,71 @@ async fn serve(location: Location) -> io::Result<()> {
             }
             .await;
             match attempt {
-                Ok(bound) => break bound,
+                Ok(bound) => {
+                    *waiting.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    break bound;
+                }
                 Err(err) if !interactive_init && net::is_transient_bind_error(&err) => {
+                    let message = format!("waiting for {}: {err}", addr.server);
+                    *waiting.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
                     eprintln!("Home: startup bind failed (retrying in {}s): {err}", backoff.as_secs());
-                    tokio::select! {
-                        _ = &mut term => return Ok(()),
-                        _ = tokio::time::sleep(backoff) => {
-                            backoff = (backoff * 2).min(Duration::from_secs(30));
-                        }
-                        _ = net::wait_network_change() => {
-                            tokio::time::sleep(Duration::from_millis(250)).await;
-                            backoff = Duration::from_secs(1);
+                    let sleep = tokio::time::sleep(backoff);
+                    tokio::pin!(sleep);
+                    let net_change = net::wait_network_change();
+                    tokio::pin!(net_change);
+                    loop {
+                        tokio::select! {
+                            socket = local.as_mut().expect("control socket bound").accept() => match socket {
+                                Ok((rx, tx)) => {
+                                    tasks.spawn(local_request(
+                                        shared.clone(),
+                                        None,
+                                        waiting.clone(),
+                                        stop.clone(),
+                                        rx,
+                                        tx,
+                                    ));
+                                }
+                                Err(e) => {
+                                    eprintln!("Home: local accept error: {e}");
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                }
+                            },
+                            Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+                            _ = stop.notified() => {
+                                platform::remove_endpoint(&location.socket);
+                                return Ok(());
+                            }
+                            _ = &mut term => {
+                                platform::remove_endpoint(&location.socket);
+                                return Ok(());
+                            }
+                            _ = &mut sleep => {
+                                backoff = (backoff * 2).min(Duration::from_secs(30));
+                                break;
+                            }
+                            _ = &mut net_change => {
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                backoff = Duration::from_secs(1);
+                                break;
+                            }
                         }
                     }
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    if local.is_some() {
+                        platform::remove_endpoint(&location.socket);
+                    }
+                    return Err(err);
+                }
             }
         }
     };
-    let mut local = AsyncListener::serve(AsyncListener::bind(&location.socket)?)?;
+    let mut local = match local {
+        Some(local) => local,
+        None => AsyncListener::serve(AsyncListener::bind(&location.socket)?)?,
+    };
     let _ = std::fs::remove_file(location.state.join("start-error"));
-    let stop = Arc::new(tokio::sync::Notify::new());
-    let mut tasks = tokio::task::JoinSet::new();
     let mut https_tasks = tokio::task::JoinSet::new();
     let conn_limit = Arc::new(https::ConnLimit::default());
     let mut accept_delay: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
@@ -1006,7 +1059,14 @@ async fn serve(location: Location) -> io::Result<()> {
             socket = local.accept() => {
                 match socket {
                     Ok((rx, tx)) => {
-                        tasks.spawn(local_request(shared.clone(), relay.clone(), stop.clone(), rx, tx));
+                        tasks.spawn(local_request(
+                            shared.clone(),
+                            Some(relay.clone()),
+                            waiting.clone(),
+                            stop.clone(),
+                            rx,
+                            tx,
+                        ));
                     }
                     Err(e) => {
                         eprintln!("Home: local accept error: {e}");
@@ -1065,7 +1125,8 @@ async fn serve(location: Location) -> io::Result<()> {
 
 async fn local_request(
     shared: Arc<Shared>,
-    relay: iroh_relay::server::http_server::RelayService,
+    relay: Option<iroh_relay::server::http_server::RelayService>,
+    waiting: Arc<Mutex<Option<String>>>,
     stop: Arc<tokio::sync::Notify>,
     mut rx: platform::AsyncRead,
     mut tx: platform::AsyncWrite,
@@ -1075,11 +1136,18 @@ async fn local_request(
     else {
         return;
     };
+    let wait_msg = waiting.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let result = match request["method"].as_str() {
         Some("invite") => {
             serde_json::from_value(request["args"].clone()).map_err(error).and_then(|args| shared.invite(args))
         }
-        Some("status") => Ok(json!({"version": env!("CARGO_PKG_VERSION"), "listening": shared.lock().addr.server})),
+        Some("status") => {
+            let mut out = json!({"version": env!("CARGO_PKG_VERSION"), "listening": shared.lock().addr.server});
+            if let Some(reason) = wait_msg {
+                out["waiting"] = reason.into();
+            }
+            Ok(out)
+        }
         Some("ls") => {
             let state = shared.lock();
             let online = shared.online.lock().unwrap_or_else(|p| p.into_inner());
@@ -1096,10 +1164,16 @@ async fn local_request(
                     entry
                 })
                 .collect();
-            Ok(json!({"members": members}))
+            let mut out = json!({"members": members});
+            if let Some(reason) = wait_msg {
+                out["waiting"] = reason.into();
+            }
+            Ok(out)
         }
         Some("rm") => shared.remove(request["member"].as_str().unwrap_or_default()).map(|key| {
-            kick_removed(&relay, key);
+            if let Some(relay) = &relay {
+                kick_removed(relay, key);
+            }
             json!({"removed": key})
         }),
         Some("stop") => Ok(json!({"stopped": true})),

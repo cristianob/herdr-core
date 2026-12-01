@@ -723,7 +723,7 @@ fn home_output(value: &Value) -> String {
         return human;
     }
     if let Some(members) = value["members"].as_array() {
-        return if members.is_empty() {
+        let mut out = if members.is_empty() {
             "No devices are enrolled.".into()
         } else {
             members
@@ -749,6 +749,10 @@ fn home_output(value: &Value) -> String {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        if let Some(waiting) = value["waiting"].as_str() {
+            out = format!("Home is not listening yet ({waiting}).\n{out}");
+        }
+        return out;
     }
     if let Some(name) = value["member"]["name"].as_str() {
         let outbound = if value["policy"]["outbound_off"] == true { "off" } else { "on" };

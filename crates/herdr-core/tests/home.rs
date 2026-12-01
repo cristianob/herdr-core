@@ -212,6 +212,27 @@ fn home_init_reports_the_bind_failure_without_waiting_for_startup() {
 }
 
 #[test]
+fn waiting_home_serve_can_be_inspected_and_stopped_with_hc() {
+    use std::process::Stdio;
+    let home = Home::new();
+    let server = home.state()["addr"]["server"].as_str().unwrap().to_string();
+    home.0.json(&["home", "stop"]);
+    let occupied = TcpListener::bind(&server).unwrap();
+    let mut daemon = home.0.cmd().args(["home", "serve"]).stdin(Stdio::null()).spawn().unwrap();
+    eventually(Duration::from_secs(5), || {
+        let out = home.0.hc(&["--json", "home", "ls"]);
+        if !out.status.success() {
+            return false;
+        }
+        let val: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        val["waiting"].as_str().is_some_and(|w| w.contains(&server) && w.contains("in use"))
+    });
+    assert_eq!(home.0.json(&["home", "stop"])["stopped"], true);
+    assert!(daemon.wait().unwrap().success());
+    drop(occupied);
+}
+
+#[test]
 fn home_serve_retries_transient_bind_race_until_port_is_free() {
     use std::process::Stdio;
     let home = Home::new();
@@ -222,7 +243,11 @@ fn home_serve_retries_transient_bind_race_until_port_is_free() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(daemon.try_wait().unwrap().is_none(), "home serve should retry transient bind race instead of exiting");
     drop(occupied);
-    eventually(Duration::from_secs(5), || home.0.hc(&["home", "ls"]).status.success());
+    eventually(Duration::from_secs(5), || {
+        let out = home.0.hc(&["--json", "home", "ls"]);
+        out.status.success()
+            && serde_json::from_slice::<Value>(&out.stdout).ok().is_some_and(|v| v["waiting"].is_null())
+    });
     home.0.json(&["home", "stop"]);
     assert!(daemon.wait().unwrap().success());
 }
