@@ -714,6 +714,7 @@ pub fn boot_id() -> io::Result<Option<String>> {
 pub fn process_exe(pid: u32) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
+        use std::os::unix::ffi::OsStrExt;
         let mut buf = [0u8; 4096];
         let len = unsafe { libc::proc_pidpath(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
         if len <= 0 {
