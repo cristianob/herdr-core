@@ -378,6 +378,13 @@ mod windows;
 #[cfg(windows)]
 pub use windows::*;
 #[cfg(windows)]
+#[path = "windows_console.rs"]
+pub mod console;
+#[cfg(windows)]
+mod windows_pty;
+#[cfg(windows)]
+pub use windows_pty::*;
+#[cfg(windows)]
 mod windows_exec;
 #[cfg(windows)]
 pub use windows_exec::*;
