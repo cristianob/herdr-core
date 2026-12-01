@@ -16,15 +16,12 @@ use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, SemaphorePermit};
 
 const JOIN_PATH: &str = "/join";
 const MAX_CONNS_PER_IP: usize = 16;
-const MAX_JOINS_PER_IP_CONCURRENT: usize = 8;
-const MAX_JOINS_PER_IP_PER_SEC: u32 = 24;
-const MAX_TRACKED_IPS: usize = 4096;
+pub(super) const MAX_JOIN_INFLIGHT: usize = 64;
 const TLS_TIMEOUT: Duration = Duration::from_secs(2);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(2);
 const BODY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -67,69 +64,6 @@ impl Drop for ConnGuard {
                 counts.remove(&self.ip);
             }
         }
-    }
-}
-
-struct IpJoinState {
-    window_start: Instant,
-    window_count: u32,
-    inflight: usize,
-}
-
-pub(super) struct JoinLimit {
-    slots: Semaphore,
-    per_ip: Mutex<HashMap<IpAddr, IpJoinState>>,
-}
-
-pub(super) struct JoinPermit<'a> {
-    _global: SemaphorePermit<'a>,
-    limit: &'a JoinLimit,
-    ip: IpAddr,
-}
-
-impl Drop for JoinPermit<'_> {
-    fn drop(&mut self) {
-        let mut per_ip = self.limit.per_ip.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(state) = per_ip.get_mut(&self.ip) {
-            state.inflight = state.inflight.saturating_sub(1);
-            if state.inflight == 0 && state.window_start.elapsed() >= Duration::from_secs(1) {
-                per_ip.remove(&self.ip);
-            }
-        }
-    }
-}
-
-impl Default for JoinLimit {
-    fn default() -> Self {
-        Self { slots: Semaphore::new(16), per_ip: Mutex::new(HashMap::new()) }
-    }
-}
-
-impl JoinLimit {
-    fn enter(&self, ip: IpAddr) -> Option<JoinPermit<'_>> {
-        let ip = source_key(ip);
-        let global = self.slots.try_acquire().ok()?;
-        let mut per_ip = self.per_ip.lock().unwrap_or_else(|p| p.into_inner());
-        let now = Instant::now();
-        if per_ip.len() >= MAX_TRACKED_IPS && !per_ip.contains_key(&ip) {
-            per_ip.retain(|_, state| {
-                state.inflight > 0 || now.duration_since(state.window_start) < Duration::from_secs(1)
-            });
-            if per_ip.len() >= MAX_TRACKED_IPS {
-                return None;
-            }
-        }
-        let state = per_ip.entry(ip).or_insert(IpJoinState { window_start: now, window_count: 0, inflight: 0 });
-        if now.duration_since(state.window_start) >= Duration::from_secs(1) {
-            state.window_start = now;
-            state.window_count = 0;
-        }
-        if state.inflight >= MAX_JOINS_PER_IP_CONCURRENT || state.window_count >= MAX_JOINS_PER_IP_PER_SEC {
-            return None;
-        }
-        state.inflight += 1;
-        state.window_count += 1;
-        Some(JoinPermit { _global: global, limit: self, ip })
     }
 }
 
@@ -351,7 +285,6 @@ pub(super) fn acceptor(tls: &Arc<rustls::ServerConfig>) -> tokio_rustls::TlsAcce
 
 pub(super) async fn connection(
     stream: TcpStream,
-    peer_ip: IpAddr,
     _guard: ConnGuard,
     shared: Arc<Shared>,
     relay: RelayService,
@@ -361,7 +294,7 @@ pub(super) async fn connection(
     let io = TokioIo::new(MaybeTlsStream::Tls(stream));
     let service = hyper::service::service_fn(move |req| {
         let (shared, relay) = (shared.clone(), relay.clone());
-        async move { Ok::<_, Infallible>(dispatch(req, peer_ip, &shared, relay).await) }
+        async move { Ok::<_, Infallible>(dispatch(req, &shared, relay).await) }
     });
     let _ = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
@@ -372,12 +305,7 @@ pub(super) async fn connection(
         .await;
 }
 
-async fn dispatch(
-    req: Request<Incoming>,
-    peer_ip: IpAddr,
-    shared: &Shared,
-    relay: RelayService,
-) -> Response<BytesBody> {
+async fn dispatch(req: Request<Incoming>, shared: &Shared, relay: RelayService) -> Response<BytesBody> {
     match (req.method(), req.uri().path().strip_prefix('/').unwrap_or_default()) {
         (&Method::GET, RELAY_RELATIVE_PATH) if !shared.relay_off => {
             RelayServiceWithNotify::new(relay, Arc::new(tokio::sync::Notify::new()))
@@ -392,7 +320,7 @@ async fn dispatch(
                 "leave" => "leave",
                 _ => "removed",
             };
-            let Some(_permit) = shared.join_limit.enter(peer_ip) else {
+            let Ok(_permit) = shared.join_limit.try_acquire() else {
                 return response(StatusCode::TOO_MANY_REQUESTS, "Home is busy, try again shortly");
             };
             let body =
@@ -516,7 +444,7 @@ mod tests {
     use std::net::IpAddr;
 
     #[test]
-    fn per_ip_connection_and_join_limits_isolate_flooding_sources() {
+    fn per_ip_connection_limits_isolate_flooding_sources() {
         let a: IpAddr = "198.51.100.1".parse().unwrap();
         let a_v4mapped: IpAddr = "::ffff:198.51.100.1".parse().unwrap();
         let b: IpAddr = "198.51.100.2".parse().unwrap();
@@ -541,13 +469,6 @@ mod tests {
         }
         assert!(conns.try_acquire(v6_a2).is_none(), "second host in same /64 shares bucket");
         assert!(conns.try_acquire(v6_other).is_some(), "different /64 is unaffected");
-
-        let joins = JoinLimit::default();
-        for _ in 0..MAX_JOINS_PER_IP_PER_SEC {
-            assert!(joins.enter(v6_a1).is_some());
-        }
-        assert!(joins.enter(v6_a2).is_none(), "flooding /64 hits per-prefix join rate");
-        assert!(joins.enter(v6_other).is_some(), "other /64 still enters join");
     }
 
     #[tokio::test]
@@ -572,10 +493,9 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(10)).await;
         });
         let (stream, peer) = running.accept().await.unwrap();
-        let ip = peer.ip().to_canonical();
-        let guard = conns.try_acquire(ip).unwrap();
-        let start = Instant::now();
-        connection(stream, ip, guard, shared, relay, acceptor(&tls)).await;
+        let guard = conns.try_acquire(peer.ip().to_canonical()).unwrap();
+        let start = std::time::Instant::now();
+        connection(stream, guard, shared, relay, acceptor(&tls)).await;
         assert!(start.elapsed() < Duration::from_secs(4), "TLS timeout took {:?}", start.elapsed());
         client.abort();
     }

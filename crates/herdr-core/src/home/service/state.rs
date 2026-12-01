@@ -60,7 +60,7 @@ pub(super) struct Shared {
     pub(super) waiting: Mutex<Option<String>>,
     pub(super) relay: OnceLock<iroh_relay::server::http_server::RelayService>,
     pub(super) updates: tokio::sync::watch::Sender<()>,
-    pub(super) join_limit: https::JoinLimit,
+    pub(super) join_limit: tokio::sync::Semaphore,
     pub(super) relay_off: bool,
 }
 
@@ -77,7 +77,7 @@ impl Shared {
             waiting: Mutex::new(None),
             relay: OnceLock::new(),
             updates: tokio::sync::watch::channel(()).0,
-            join_limit: Default::default(),
+            join_limit: tokio::sync::Semaphore::new(https::MAX_JOIN_INFLIGHT),
             relay_off,
         }
     }

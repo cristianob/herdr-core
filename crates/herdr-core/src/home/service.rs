@@ -560,7 +560,6 @@ async fn serve(location: Location, startup_failure: &Path) -> io::Result<()> {
                             if let Some(guard) = conn_limit.try_acquire(peer_ip) {
                                 https_tasks.spawn(https::connection(
                                     stream,
-                                    peer_ip,
                                     guard,
                                     shared.clone(),
                                     relay.clone(),

@@ -154,9 +154,8 @@ async fn removed_probe_outer_timeout_covers_fallback_past_stalled_addresses() {
     });
     let answer = tokio::spawn(async move {
         let (stream, peer) = real.accept().await.unwrap();
-        let ip = peer.ip().to_canonical();
-        let guard = conns.try_acquire(ip).unwrap();
-        https::connection(stream, ip, guard, shared, relay, https::acceptor(&tls)).await;
+        let guard = conns.try_acquire(peer.ip().to_canonical()).unwrap();
+        https::connection(stream, guard, shared, relay, https::acceptor(&tls)).await;
     });
 
     let receipt = super::removed(&addr, &revoked_key).await.unwrap().expect("must reach 3rd address");
