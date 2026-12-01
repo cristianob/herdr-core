@@ -576,12 +576,12 @@ impl Home {
             // Create the waiter before reading the view so notify_waiters covers changes before its first poll.
             let changed = self.link_changed.notified();
             let now = clock();
-            let (own_live, deadline) = {
+            let (own_expired, deadline) = {
                 let view = self.view.lock().unwrap();
-                let own_live = view.book.members.get(&me).is_some_and(|member| member.policy.live(now));
-                (own_live, view.book.next_expiry(checked))
+                let own_expired = view.book.members.get(&me).is_some_and(|member| !member.policy.live(now));
+                (own_expired, view.book.next_expiry(checked))
             };
-            if !own_live {
+            if own_expired {
                 return;
             }
             tokio::select! {
