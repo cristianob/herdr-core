@@ -562,6 +562,47 @@ impl Home {
     }
 }
 
+enum RunError {
+    Permanent(io::Error),
+    Transient(io::Error),
+}
+
+async fn wait_after_error<N, NFut>(
+    err: RunError,
+    backoff: &mut Duration,
+    changes: &mut tokio::sync::watch::Receiver<()>,
+    net_change: N,
+) -> bool
+where
+    N: FnOnce() -> NFut,
+    NFut: Future<Output = ()>,
+{
+    match err {
+        RunError::Permanent(err) => {
+            eprintln!("core: Home unavailable: {err}");
+            *backoff = Duration::from_secs(1);
+            changes.changed().await.is_ok()
+        }
+        RunError::Transient(err) => {
+            eprintln!("core: Home startup failed (retrying in {}s): {err}", backoff.as_secs());
+            tokio::select! {
+                result = changes.changed() => {
+                    *backoff = Duration::from_secs(1);
+                    result.is_ok()
+                }
+                _ = tokio::time::sleep(*backoff) => {
+                    *backoff = (*backoff * 2).min(Duration::from_secs(30));
+                    true
+                }
+                _ = net_change() => {
+                    *backoff = Duration::from_secs(1);
+                    true
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn reload(core: &Arc<Core>) -> io::Result<()> {
     let Some(enrollment) = &core.home_enrollment else { return Ok(()) };
     let mut sender = enrollment.0.lock().unwrap();
@@ -578,14 +619,19 @@ pub(crate) fn reload(core: &Arc<Core>) -> io::Result<()> {
     let core = core.clone();
     tokio::spawn(async move {
         let mut next = Some(local);
+        let mut backoff = Duration::from_secs(1);
         loop {
             if let Some(local) = next.take() {
-                match run(&core, local, &mut changes).await {
-                    Ok(true) => {}
+                match run(&core, local, &mut changes, &mut backoff).await {
+                    Ok(true) => backoff = Duration::from_secs(1),
                     Ok(false) => return,
                     Err(err) => {
-                        eprintln!("core: Home unavailable: {err}");
-                        if changes.changed().await.is_err() {
+                        let keep_going = wait_after_error(err, &mut backoff, &mut changes, || async {
+                            net::wait_network_change().await;
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        })
+                        .await;
+                        if !keep_going {
                             return;
                         }
                     }
@@ -603,38 +649,48 @@ pub(crate) fn reload(core: &Arc<Core>) -> io::Result<()> {
     Ok(())
 }
 
-async fn run(core: &Arc<Core>, mut local: Local, changes: &mut tokio::sync::watch::Receiver<()>) -> io::Result<bool> {
+async fn run(
+    core: &Arc<Core>,
+    mut local: Local,
+    changes: &mut tokio::sync::watch::Receiver<()>,
+    retry_backoff: &mut Duration,
+) -> Result<bool, RunError> {
     let key = SecretKey::from_bytes(&local.key);
     let snapshot = local.snapshot.as_ref().unwrap();
-    let book = snapshot.book.verify(local.home.key)?;
+    let book = snapshot.book.verify(local.home.key).map_err(RunError::Permanent)?;
     if let Some(receipt) = &local.revoked {
-        receipt.verify(local.home.key, key.public(), book.revision)?;
-        return Err(removed_error());
+        receipt.verify(local.home.key, key.public(), book.revision).map_err(RunError::Permanent)?;
+        return Err(RunError::Permanent(removed_error()));
     }
     let Some(member) = book.members.get(&key.public()) else {
-        return Err(removed_error());
+        return Err(RunError::Permanent(removed_error()));
     };
     if member.core.as_ref().is_none_or(|info| info.id != core.info.id) {
-        return Err(error("Home enrollment does not belong to this core"));
+        return Err(RunError::Permanent(error("Home enrollment does not belong to this core")));
     }
     let port_file = core.paths.state.join("home-udp.json");
-    let Ports { v4, v6 } = read_state(&port_file)?;
-    let binds: Vec<_> = net::binds(&local.home, v4, v6).await?.into_iter().map(net::free_port).collect();
-    let blocked = read_state(&core.paths.state.join("home-blocked.json"))?;
+    let Ports { v4, v6 } = read_state(&port_file).map_err(RunError::Permanent)?;
+    let startup_err = |err: io::Error| {
+        if err.kind() == io::ErrorKind::PermissionDenied { RunError::Permanent(err) } else { RunError::Transient(err) }
+    };
+    let binds: Vec<_> =
+        net::binds(&local.home, v4, v6).await.map_err(startup_err)?.into_iter().map(net::free_port).collect();
+    let blocked = read_state(&core.paths.state.join("home-blocked.json")).map_err(RunError::Permanent)?;
     let alpns = &[CORE_ALPN, SHARED_CORE_ALPN];
     let endpoint = match net::endpoint(key.clone(), alpns, Some(&local.home), &binds).await {
         Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
-            let fallback = net::binds(&local.home, 0, 0).await?;
-            net::endpoint(key.clone(), alpns, Some(&local.home), &fallback).await?
+            let fallback = net::binds(&local.home, 0, 0).await.map_err(startup_err)?;
+            net::endpoint(key.clone(), alpns, Some(&local.home), &fallback).await.map_err(startup_err)?
         }
-        other => other?,
+        other => other.map_err(startup_err)?,
     };
     let sockets = endpoint.bound_sockets();
     let port4 = sockets.iter().find(|addr| addr.is_ipv4()).map_or(0, SocketAddr::port);
     let port6 = sockets.iter().find(|addr| addr.is_ipv6()).map_or(0, SocketAddr::port);
     if (v4, v6) != (port4, port6) {
         let ports = Ports { v4: port4, v6: port6 };
-        write_atomic(&port_file, &serde_json::to_vec(&ports)?)?;
+        write_atomic(&port_file, &serde_json::to_vec(&ports).map_err(|e| RunError::Permanent(e.into()))?)
+            .map_err(RunError::Transient)?;
     }
     let home = Arc::new(Home {
         addr: local.home.clone(),
@@ -644,13 +700,14 @@ async fn run(core: &Arc<Core>, mut local: Local, changes: &mut tokio::sync::watc
         instance: SecretKey::generate().to_bytes(),
     });
     *core.home.lock().unwrap() = Some(home.clone());
+    *retry_backoff = Duration::from_secs(1);
     home.apply(core, book, snapshot.hints.clone());
     let follow = async {
         let mut backoff = Duration::from_secs(1);
         loop {
             let result = home.control(core, &mut local, &mut backoff).await;
             if result.as_ref().is_err_and(super::was_removed) {
-                return result.map(|()| false);
+                return Err(RunError::Permanent(result.unwrap_err()));
             }
             if !local.home.same_transport(&home.addr) {
                 return Ok(true);
@@ -658,8 +715,8 @@ async fn run(core: &Arc<Core>, mut local: Local, changes: &mut tokio::sync::watc
             if result.is_err()
                 && let Ok(Some(receipt)) = service::removed(&local.home, &key).await
             {
-                home.record_removal(core, &mut local, receipt).await?;
-                return Err(removed_error());
+                home.record_removal(core, &mut local, receipt).await.map_err(RunError::Permanent)?;
+                return Err(RunError::Permanent(removed_error()));
             }
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(Duration::from_secs(30));
@@ -670,10 +727,44 @@ async fn run(core: &Arc<Core>, mut local: Local, changes: &mut tokio::sync::watc
         result = changes.changed() => Ok(result.is_ok()),
         _ = home.expiry(core) => unreachable!(),
         _ = net::watch_network(&home.endpoint) => unreachable!(),
-        _ = home.clone().accept(core.clone()) => Err(error("Home endpoint stopped accepting")),
+        _ = home.clone().accept(core.clone()) => Err(RunError::Transient(error("Home endpoint stopped accepting"))),
     };
     *core.home.lock().unwrap() = None;
     home.apply(core, Book::default(), Hints::default());
     home.endpoint.close().await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn transient_startup_errors_retry_with_backoff_and_wake_on_network_change() {
+        let (_tx, mut changes) = tokio::sync::watch::channel(());
+        let mut backoff = Duration::from_millis(20);
+        let transient = || RunError::Transient(io::Error::new(io::ErrorKind::AddrNotAvailable, "no tailscale"));
+        // Retries after backoff and doubles it.
+        assert!(wait_after_error(transient(), &mut backoff, &mut changes, std::future::pending::<()>).await);
+        assert_eq!(backoff, Duration::from_millis(40));
+        // Network change wakes immediately and resets backoff.
+        backoff = Duration::from_secs(30);
+        let start = tokio::time::Instant::now();
+        assert!(wait_after_error(transient(), &mut backoff, &mut changes, || async {}).await);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(backoff, Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn permanent_startup_errors_park_until_enrollment_changes() {
+        let (tx, mut changes) = tokio::sync::watch::channel(());
+        let mut backoff = Duration::from_millis(10);
+        let waiter = tokio::spawn(async move {
+            wait_after_error(RunError::Permanent(removed_error()), &mut backoff, &mut changes, || async {}).await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!waiter.is_finished(), "permanent error must park instead of retrying");
+        tx.send_replace(());
+        assert!(waiter.await.unwrap());
+    }
 }

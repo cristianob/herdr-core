@@ -746,6 +746,7 @@ fn manage(location: &Location, request: Value) -> io::Result<Value> {
 }
 
 async fn serve(location: Location) -> io::Result<()> {
+    let interactive_init = std::env::var_os(START_ERROR).is_some();
     platform::private_dir(&location.state)?;
     platform::private_dir(location.socket.parent().expect("socket has a parent"))?;
     let _running = lock_file(location.state.join("home.lock"))?;
@@ -756,7 +757,6 @@ async fn serve(location: Location) -> io::Result<()> {
     let state: State = serde_json::from_slice(&std::fs::read(&path)?)?;
     let addr = state.addr.clone();
     let key = SecretKey::from_bytes(&state.key);
-    let binds = net::binds(&addr, addr.server.port, addr.server.port).await?;
     let (tls, leaf) = https::server_tls(&state)?;
     let shared = Arc::new(Shared {
         path,
@@ -766,14 +766,41 @@ async fn serve(location: Location) -> io::Result<()> {
         join_limit: Default::default(),
         relay_off: addr.relay_off,
     });
-    let (http, relay, _qad) = https::listen(shared.clone(), &tls, &binds, &addr).await?;
     let term = platform::termination();
     tokio::pin!(term);
     let local_relay = addr.relay_loopback();
-    let endpoint = if addr.relay_off {
-        net::endpoint(key, &[HOME_ALPN], Some(&addr), &binds).await?
-    } else {
-        net::endpoint(key, &[HOME_ALPN], Some(&local_relay), &[]).await?
+    let (http, relay, _qad, endpoint) = {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            let attempt = async {
+                let binds = net::binds(&addr, addr.server.port, addr.server.port).await?;
+                let (http, relay, qad) = https::listen(shared.clone(), &tls, &binds, &addr).await?;
+                let endpoint = if addr.relay_off {
+                    net::endpoint(key.clone(), &[HOME_ALPN], Some(&addr), &binds).await?
+                } else {
+                    net::endpoint(key.clone(), &[HOME_ALPN], Some(&local_relay), &[]).await?
+                };
+                Ok::<_, io::Error>((http, relay, qad, endpoint))
+            }
+            .await;
+            match attempt {
+                Ok(bound) => break bound,
+                Err(err) if !interactive_init && net::is_transient_bind_error(&err) => {
+                    eprintln!("Home: startup bind failed (retrying in {}s): {err}", backoff.as_secs());
+                    tokio::select! {
+                        _ = &mut term => return Ok(()),
+                        _ = tokio::time::sleep(backoff) => {
+                            backoff = (backoff * 2).min(Duration::from_secs(30));
+                        }
+                        _ = net::wait_network_change() => {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            backoff = Duration::from_secs(1);
+                        }
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
     };
     let mut local = AsyncListener::serve(AsyncListener::bind(&location.socket)?)?;
     let _ = std::fs::remove_file(location.state.join("start-error"));

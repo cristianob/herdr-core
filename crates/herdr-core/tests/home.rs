@@ -202,6 +202,22 @@ fn home_init_reports_the_bind_failure_without_waiting_for_startup() {
 }
 
 #[test]
+fn home_serve_retries_transient_bind_race_until_port_is_free() {
+    use std::process::Stdio;
+    let home = Home::new();
+    let server = home.state()["addr"]["server"].as_str().unwrap().to_string();
+    home.0.json(&["home", "stop"]);
+    let occupied = TcpListener::bind(&server).unwrap();
+    let mut daemon = home.0.cmd().args(["home", "serve"]).stdin(Stdio::null()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(daemon.try_wait().unwrap().is_none(), "home serve should retry transient bind race instead of exiting");
+    drop(occupied);
+    eventually(Duration::from_secs(5), || home.0.hc(&["home", "ls"]).status.success());
+    home.0.json(&["home", "stop"]);
+    assert!(daemon.wait().unwrap().success());
+}
+
+#[test]
 fn home_init_on_privileged_port_explains_permission_and_does_not_designate_core() {
     if TcpListener::bind("127.0.0.1:443").err().map(|e| e.kind()) != Some(std::io::ErrorKind::PermissionDenied) {
         return;

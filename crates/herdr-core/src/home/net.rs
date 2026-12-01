@@ -202,7 +202,10 @@ pub(super) async fn binds(home: &HomeAddr, v4: u16, v6: u16) -> io::Result<Vec<S
             _ => None,
         });
         if ip4.is_none() && ip6.is_none() {
-            return Err(error("relay-off Home needs an active Tailscale address"));
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "relay-off Home needs an active Tailscale address",
+            ));
         }
         (ip4, ip6)
     } else {
@@ -236,6 +239,34 @@ pub(super) async fn control_addr(home: &HomeAddr) -> io::Result<EndpointAddr> {
         }
     }
     Ok(address)
+}
+
+pub(super) fn is_transient_bind_error(err: &io::Error) -> bool {
+    matches!(err.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::AddrNotAvailable)
+}
+
+pub(super) async fn wait_network_change() {
+    let Ok(monitor) = netwatch::netmon::Monitor::new().await else {
+        std::future::pending::<()>().await;
+        unreachable!()
+    };
+    let mut states = monitor.interface_state();
+    let initial = states.get();
+    let initial_ips: BTreeSet<_> = interface_ips(&initial).collect();
+    loop {
+        match states.updated().await {
+            Ok(updated) => {
+                let ips: BTreeSet<_> = interface_ips(&updated).collect();
+                if ips != initial_ips
+                    || updated.is_major_change(&initial)
+                    || updated.last_unsuspend != initial.last_unsuspend
+                {
+                    return;
+                }
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    }
 }
 
 pub(super) async fn watch_network(endpoint: &Endpoint) -> ! {
