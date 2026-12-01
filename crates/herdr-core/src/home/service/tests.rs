@@ -77,6 +77,22 @@ async fn rapid_hint_updates_coalesce_to_the_newest_address_after_one_interval() 
     updates.changed().await.unwrap();
     assert_eq!(shared.hints.lock().unwrap().get(&desk_key), Some(&a4));
     assert!(start.elapsed() < Duration::from_millis(200), "coalesced flush queued instead of taking one interval");
+
+    // A frame split across a flush timer wakeup must not be truncated or corrupt the stream.
+    use tokio::io::AsyncWriteExt;
+    let a5: Vec<SocketAddr> = vec!["10.0.0.1:1005".parse().unwrap()];
+    let a6: Vec<SocketAddr> = vec!["10.0.0.1:1006".parse().unwrap()];
+    book::write(&mut client, &a5).await.unwrap();
+    let mut frame = Vec::new();
+    let payload = serde_json::to_vec(&a6).unwrap();
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&payload);
+    client.write_all(&frame[..6]).await.unwrap();
+    updates.changed().await.unwrap();
+    assert_eq!(shared.hints.lock().unwrap().get(&desk_key), Some(&a5));
+    client.write_all(&frame[6..]).await.unwrap();
+    updates.changed().await.unwrap();
+    assert_eq!(shared.hints.lock().unwrap().get(&desk_key), Some(&a6));
     drop(client);
     let _ = runner.await;
 }

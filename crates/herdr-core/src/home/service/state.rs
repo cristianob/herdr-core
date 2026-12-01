@@ -423,45 +423,60 @@ impl Shared {
         rx: &mut (impl tokio::io::AsyncRead + Unpin),
         interval: Duration,
     ) -> io::Result<()> {
-        let mut pending: Option<Vec<SocketAddr>> = None;
-        let mut flush: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
-        loop {
-            tokio::select! {
-                read = book::read::<Vec<SocketAddr>>(rx, book::MAX_JOIN) => {
-                    let mut addresses = read?;
-                    addresses.truncate(32);
-                    addresses.sort_unstable();
-                    addresses.dedup();
-                    if !is_core || !self.lock().book.members.contains_key(&id) {
-                        continue;
-                    }
-                    if self.hints.lock().unwrap().get(&id) == Some(&addresses) {
-                        pending = None;
-                        flush = None;
-                        continue;
-                    }
-                    if let Some(wait) = self.hint_wait(id, interval) {
-                        pending = Some(addresses);
-                        if flush.is_none() {
-                            flush = Some(Box::pin(tokio::time::sleep(wait)));
+        let (tx, mut latest) = tokio::sync::watch::channel::<Option<Vec<SocketAddr>>>(None);
+        let reader = async move {
+            loop {
+                let mut addresses = book::read::<Vec<SocketAddr>>(rx, book::MAX_JOIN).await?;
+                addresses.truncate(32);
+                addresses.sort_unstable();
+                addresses.dedup();
+                let _ = tx.send(Some(addresses));
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), io::Error>(())
+        };
+        let publisher = async move {
+            let mut pending: Option<Vec<SocketAddr>> = None;
+            let mut flush: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+            loop {
+                tokio::select! {
+                    changed = latest.changed() => {
+                        if changed.is_err() {
+                            return Ok::<(), io::Error>(());
                         }
-                    } else {
-                        pending = None;
-                        flush = None;
-                        self.publish_hints(id, addresses);
+                        let Some(addresses) = latest.borrow_and_update().clone() else { continue };
+                        if !is_core || !self.lock().book.members.contains_key(&id) {
+                            continue;
+                        }
+                        if self.hints.lock().unwrap().get(&id) == Some(&addresses) {
+                            pending = None;
+                            flush = None;
+                            continue;
+                        }
+                        if let Some(wait) = self.hint_wait(id, interval) {
+                            pending = Some(addresses);
+                            if flush.is_none() {
+                                flush = Some(Box::pin(tokio::time::sleep(wait)));
+                            }
+                        } else {
+                            pending = None;
+                            flush = None;
+                            self.publish_hints(id, addresses);
+                        }
                     }
-                }
-                _ = async { flush.as_mut().unwrap().await }, if flush.is_some() => {
-                    flush = None;
-                    if let Some(addresses) = pending.take()
-                        && is_core
-                        && self.lock().book.members.contains_key(&id)
-                    {
-                        self.publish_hints(id, addresses);
+                    _ = async { flush.as_mut().unwrap().await }, if flush.is_some() => {
+                        flush = None;
+                        if let Some(addresses) = pending.take()
+                            && is_core
+                            && self.lock().book.members.contains_key(&id)
+                        {
+                            self.publish_hints(id, addresses);
+                        }
                     }
                 }
             }
-        }
+        };
+        tokio::try_join!(reader, publisher).map(|((), ())| ())
     }
 
     pub(super) async fn control(&self, conn: &iroh::endpoint::Connection) -> io::Result<()> {
