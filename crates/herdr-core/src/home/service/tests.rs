@@ -43,6 +43,41 @@ fn filtered_hints_only_include_peers_reachable_in_either_direction() {
     assert_eq!(desk_hints.keys().copied().collect::<BTreeSet<_>>(), BTreeSet::from([phone_key, sandbox_key]));
 }
 
+#[tokio::test]
+async fn rapid_hint_updates_coalesce_to_the_newest_address_after_one_interval() {
+    let mut state = State::new(Server::new("127.0.0.1".into(), 8443).unwrap(), None, false).unwrap();
+    let desk = make_member("desk", Policy::default());
+    let desk_key = desk.key;
+    state.book.members.insert(desk_key, desk);
+    let shared = Arc::new(Shared::new(PathBuf::new(), state));
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    let mut updates = shared.updates.subscribe();
+    let runner = {
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let _ = shared.announce_hints(desk_key, true, &mut server, Duration::from_millis(80)).await;
+        })
+    };
+    let a1: Vec<SocketAddr> = vec!["10.0.0.1:1001".parse().unwrap()];
+    let a2: Vec<SocketAddr> = vec!["10.0.0.1:1002".parse().unwrap()];
+    let a3: Vec<SocketAddr> = vec!["10.0.0.1:1003".parse().unwrap()];
+    let a4: Vec<SocketAddr> = vec!["10.0.0.1:1004".parse().unwrap()];
+    book::write(&mut client, &a1).await.unwrap();
+    updates.changed().await.unwrap();
+    assert_eq!(shared.hints.lock().unwrap().get(&desk_key), Some(&a1));
+
+    // Burst three updates inside one rate-limit interval: only the final one should flush after ~80ms.
+    let start = std::time::Instant::now();
+    book::write(&mut client, &a2).await.unwrap();
+    book::write(&mut client, &a3).await.unwrap();
+    book::write(&mut client, &a4).await.unwrap();
+    updates.changed().await.unwrap();
+    assert_eq!(shared.hints.lock().unwrap().get(&desk_key), Some(&a4));
+    assert!(start.elapsed() < Duration::from_millis(200), "coalesced flush queued instead of taking one interval");
+    drop(client);
+    let _ = runner.await;
+}
+
 #[test]
 fn hint_rate_limit_enforces_per_member_interval() {
     let state = State::new(Server::new("127.0.0.1".into(), 8443).unwrap(), None, false).unwrap();

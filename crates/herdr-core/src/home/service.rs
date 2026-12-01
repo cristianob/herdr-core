@@ -48,6 +48,9 @@ pub enum HomeCmd {
         /// Use a Tailscale network without running a relay.
         #[arg(long, conflicts_with = "qad_port")]
         relay_off: bool,
+        /// Re-enable the relay when readdressing a relay-off Home.
+        #[arg(long, conflicts_with = "relay_off")]
+        relay_on: bool,
         /// Change the saved Home's address, port, or relay mode (requires the Home to be stopped).
         #[arg(long)]
         readdress: bool,
@@ -538,6 +541,62 @@ impl Shared {
         Ok(())
     }
 
+    fn publish_hints(&self, id: EndpointId, addresses: Vec<SocketAddr>) {
+        let previous = self.hints.lock().unwrap().insert(id, addresses.clone());
+        if previous.as_ref() != Some(&addresses) {
+            self.hint_times.lock().unwrap_or_else(|p| p.into_inner()).insert(id, std::time::Instant::now());
+            self.updates.send_replace(());
+        }
+    }
+
+    async fn announce_hints(
+        &self,
+        id: EndpointId,
+        is_core: bool,
+        rx: &mut (impl tokio::io::AsyncRead + Unpin),
+        interval: Duration,
+    ) -> io::Result<()> {
+        let mut pending: Option<Vec<SocketAddr>> = None;
+        let mut flush: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        loop {
+            tokio::select! {
+                read = book::read::<Vec<SocketAddr>>(rx, book::MAX_JOIN) => {
+                    let mut addresses = read?;
+                    addresses.truncate(32);
+                    addresses.sort_unstable();
+                    addresses.dedup();
+                    if !is_core || !self.lock().book.members.contains_key(&id) {
+                        continue;
+                    }
+                    if self.hints.lock().unwrap().get(&id) == Some(&addresses) {
+                        pending = None;
+                        flush = None;
+                        continue;
+                    }
+                    if let Some(wait) = self.hint_wait(id, interval) {
+                        pending = Some(addresses);
+                        if flush.is_none() {
+                            flush = Some(Box::pin(tokio::time::sleep(wait)));
+                        }
+                    } else {
+                        pending = None;
+                        flush = None;
+                        self.publish_hints(id, addresses);
+                    }
+                }
+                _ = async { flush.as_mut().unwrap().await }, if flush.is_some() => {
+                    flush = None;
+                    if let Some(addresses) = pending.take()
+                        && is_core
+                        && self.lock().book.members.contains_key(&id)
+                    {
+                        self.publish_hints(id, addresses);
+                    }
+                }
+            }
+        }
+    }
+
     async fn control(&self, conn: &iroh::endpoint::Connection) -> io::Result<()> {
         let id = conn.remote_id();
         let is_core = {
@@ -550,30 +609,7 @@ impl Shared {
         let (mut tx, mut rx) =
             tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await.map_err(error)?.map_err(error)?;
         let _online = OnlineGuard::enter(&self.online, id);
-        let announce = async {
-            loop {
-                let mut addresses: Vec<SocketAddr> = book::read(&mut rx, book::MAX_JOIN).await?;
-                addresses.truncate(32);
-                addresses.sort_unstable();
-                addresses.dedup();
-                if !is_core || !self.lock().book.members.contains_key(&id) {
-                    continue;
-                }
-                if self.hints.lock().unwrap().get(&id) == Some(&addresses) {
-                    continue;
-                }
-                if let Some(wait) = self.hint_wait(id, HINT_MIN_INTERVAL) {
-                    tokio::time::sleep(wait).await;
-                }
-                if self.lock().book.members.contains_key(&id) {
-                    let previous = self.hints.lock().unwrap().insert(id, addresses.clone());
-                    if previous.as_ref() != Some(&addresses) {
-                        self.hint_times.lock().unwrap_or_else(|p| p.into_inner()).insert(id, std::time::Instant::now());
-                        self.updates.send_replace(());
-                    }
-                }
-            }
-        };
+        let announce = self.announce_hints(id, is_core, &mut rx, HINT_MIN_INTERVAL);
         let push = async {
             let mut updates = self.updates.subscribe();
             let mut last_sent: Option<(u64, Hints)> = None;
@@ -738,6 +774,17 @@ impl State {
     }
 }
 
+fn describe_addr(addr: &HomeAddr) -> String {
+    let mut extras = Vec::new();
+    if addr.relay_off {
+        extras.push("relay-off".to_string());
+    }
+    if let Some(qad) = addr.qad {
+        extras.push(format!("qad-port {qad}"));
+    }
+    if extras.is_empty() { addr.server.to_string() } else { format!("{} ({})", addr.server, extras.join(", ")) }
+}
+
 pub fn run(cmd: HomeCmd) -> io::Result<Value> {
     let location = Location::new()?;
     let file = location.state.join("home.json");
@@ -751,12 +798,13 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
             }
             result.map(|()| Value::Null)
         }
-        HomeCmd::Init { ip, host, port, qad_port, relay_off, readdress } => {
+        HomeCmd::Init { ip, host, port, qad_port, relay_off, relay_on, readdress } => {
             let paths = Paths::from_env().map_err(|e| error(e.message))?;
             if qad_port == Some(0) {
                 return Err(error("the UDP port must be nonzero"));
             }
-            let any_flag = ip.is_some() || host.is_some() || port.is_some() || qad_port.is_some() || relay_off;
+            let any_flag =
+                ip.is_some() || host.is_some() || port.is_some() || qad_port.is_some() || relay_off || relay_on;
             platform::private_dir(&location.state)?;
             platform::private_dir(location.socket.parent().expect("socket has a parent"))?;
             let _init = lock_file(location.state.join("init.lock"))?;
@@ -766,19 +814,42 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
                     if !any_flag {
                         let addr = saved.addr.clone();
                         (saved, addr.server, addr.qad, addr.relay_off, false)
+                    } else if readdress {
+                        let req_host = host
+                            .or_else(|| ip.map(|ip| ip.to_string()))
+                            .unwrap_or_else(|| saved.addr.server.host.clone());
+                        let req_port = port.unwrap_or(saved.addr.server.port);
+                        let req_server = Server::new(req_host, req_port)?;
+                        let req_relay_off = if relay_off {
+                            true
+                        } else if relay_on || qad_port.is_some() {
+                            false
+                        } else {
+                            saved.addr.relay_off
+                        };
+                        let req_qad = if req_relay_off { None } else { qad_port.or(saved.addr.qad) };
+                        (saved, req_server, req_qad, req_relay_off, false)
                     } else {
                         let req_host = host
                             .or_else(|| ip.map(|ip| ip.to_string()))
                             .unwrap_or_else(|| saved.addr.server.host.clone());
-                        let req_port = port.unwrap_or(if readdress { saved.addr.server.port } else { 443 });
+                        let req_port = port.unwrap_or(443);
                         let req_server = Server::new(req_host, req_port)?;
-                        let changed = saved.addr.server != req_server
-                            || saved.addr.qad != qad_port
-                            || saved.addr.relay_off != relay_off;
-                        if changed && !readdress {
+                        let mut diffs = Vec::new();
+                        if saved.addr.server != req_server {
+                            diffs.push("address");
+                        }
+                        if saved.addr.qad != qad_port {
+                            diffs.push("qad-port");
+                        }
+                        if saved.addr.relay_off != relay_off {
+                            diffs.push("relay mode");
+                        }
+                        if !diffs.is_empty() {
                             return Err(error(format!(
-                                "Home already uses {}; run `hc home init` with no address flags to start it unchanged, or pass --readdress to change it",
-                                saved.addr.server
+                                "Home already uses {} ({} differs); run `hc home init` with no address flags to start it unchanged, or pass --readdress to change it",
+                                describe_addr(&saved.addr),
+                                diffs.join(" and ")
                             )));
                         }
                         (saved, req_server, qad_port, relay_off, false)

@@ -29,6 +29,14 @@ const TLS_TIMEOUT: Duration = Duration::from_secs(2);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(2);
 const BODY_TIMEOUT: Duration = Duration::from_secs(2);
 
+pub(super) fn source_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) if v6.is_loopback() => IpAddr::V6(v6),
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (!0u128 << 64))),
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ConnLimit(Mutex<HashMap<IpAddr, usize>>);
 
@@ -39,6 +47,7 @@ pub(super) struct ConnGuard {
 
 impl ConnLimit {
     pub(super) fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
+        let ip = source_key(ip);
         let mut counts = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let count = counts.entry(ip).or_insert(0);
         if *count >= MAX_CONNS_PER_IP {
@@ -98,6 +107,7 @@ impl Default for JoinLimit {
 
 impl JoinLimit {
     fn enter(&self, ip: IpAddr) -> Option<JoinPermit<'_>> {
+        let ip = source_key(ip);
         let global = self.slots.try_acquire().ok()?;
         let mut per_ip = self.per_ip.lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
@@ -325,7 +335,7 @@ fn listener(bind: SocketAddr) -> io::Result<TcpListener> {
 }
 
 pub(super) async fn accept(listeners: &[TcpListener]) -> io::Result<(TcpStream, IpAddr)> {
-    let normalize = |(stream, peer): (TcpStream, SocketAddr)| (stream, peer.ip().to_canonical());
+    let normalize = |(stream, peer): (TcpStream, SocketAddr)| (stream, source_key(peer.ip()));
     match listeners {
         [a, b] => {
             tokio::select! { result = a.accept() => result.map(normalize), result = b.accept() => result.map(normalize) }
@@ -494,7 +504,11 @@ mod tests {
     #[test]
     fn per_ip_connection_and_join_limits_isolate_flooding_sources() {
         let a: IpAddr = "198.51.100.1".parse().unwrap();
+        let a_v4mapped: IpAddr = "::ffff:198.51.100.1".parse().unwrap();
         let b: IpAddr = "198.51.100.2".parse().unwrap();
+        let v6_a1: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let v6_a2: IpAddr = "2001:db8:1:2::9999".parse().unwrap();
+        let v6_other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
 
         let conns = Arc::new(ConnLimit::default());
         let mut guards = Vec::new();
@@ -502,16 +516,24 @@ mod tests {
             guards.push(conns.try_acquire(a).expect("under per-IP conn cap"));
         }
         assert!(conns.try_acquire(a).is_none(), "flooding IP hits per-IP conn cap");
+        assert!(conns.try_acquire(a_v4mapped).is_none(), "v4-mapped IP shares v4 bucket");
         assert!(conns.try_acquire(b).is_some(), "other IP is unaffected");
         guards.pop();
         assert!(conns.try_acquire(a).is_some(), "slot returns on drop");
 
+        let mut v6_guards = Vec::new();
+        for _ in 0..MAX_CONNS_PER_IP {
+            v6_guards.push(conns.try_acquire(v6_a1).expect("under /64 cap"));
+        }
+        assert!(conns.try_acquire(v6_a2).is_none(), "second host in same /64 shares bucket");
+        assert!(conns.try_acquire(v6_other).is_some(), "different /64 is unaffected");
+
         let joins = JoinLimit::default();
         for _ in 0..MAX_JOINS_PER_IP_PER_SEC {
-            assert!(joins.enter(a).is_some());
+            assert!(joins.enter(v6_a1).is_some());
         }
-        assert!(joins.enter(a).is_none(), "flooding IP hits per-IP join rate");
-        assert!(joins.enter(b).is_some(), "other IP still enters join");
+        assert!(joins.enter(v6_a2).is_none(), "flooding /64 hits per-prefix join rate");
+        assert!(joins.enter(v6_other).is_some(), "other /64 still enters join");
     }
 
     #[tokio::test]

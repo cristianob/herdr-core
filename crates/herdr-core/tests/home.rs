@@ -735,6 +735,40 @@ fn a_new_address_preserves_home_and_member_keys() {
 }
 
 #[test]
+fn readdress_keeps_saved_relay_mode_and_qad_port_and_refusal_names_what_differs() {
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let qad_port = udp.local_addr().unwrap().port();
+    drop(udp);
+    let home = Home::start("--ip", "127.0.0.1", Some(qad_port));
+    let server = home.state()["addr"]["server"].as_str().unwrap().to_string();
+    let (_, port) = server.rsplit_once(':').unwrap();
+    home.0.json(&["home", "stop"]);
+
+    // Same ip & port without --qad-port must explain that qad-port differs.
+    let (_, err) = home.0.err(&["home", "init", "--ip", "127.0.0.1", "--port", port]);
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("qad-port"), "{msg}");
+
+    // --readdress with only --host keeps the saved port and qad_port.
+    let moved = home.0.json(&["home", "init", "--readdress", "--host", "localhost"]);
+    assert_eq!(moved["listening"], format!("localhost:{port}"));
+    assert_eq!(moved["qad_port"], qad_port);
+    assert_eq!(moved["relay_off"], false);
+
+    // Turning relay_off on keeps relay_off across a subsequent --readdress --host.
+    home.0.json(&["home", "stop"]);
+    let moved_off = home.0.json(&["home", "init", "--readdress", "--relay-off"]);
+    assert_eq!(moved_off["relay_off"], true);
+    assert_eq!(moved_off["qad_port"], Value::Null);
+    home.0.json(&["home", "stop"]);
+    let (_, relay_diff) = home.0.err(&["home", "init", "--host", "localhost", "--port", port]);
+    assert!(relay_diff["error"]["message"].as_str().unwrap().contains("relay mode"), "{relay_diff}");
+    let still_off = home.0.json(&["home", "init", "--readdress", "--ip", "127.0.0.1"]);
+    assert_eq!(still_off["relay_off"], true);
+    assert_eq!(still_off["listening"], format!("127.0.0.1:{port}"));
+}
+
+#[test]
 fn hc_update_restarts_a_running_home_on_the_new_binary() {
     let mut session = enabled_session();
     let copy = session.root.join("herdr-core");
