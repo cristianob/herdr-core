@@ -22,6 +22,23 @@ pub fn test_tmp() -> PathBuf {
     std::env::var_os("HC_TEST_TMPDIR").map_or_else(|| "/var/tmp".into(), Into::into)
 }
 
+/// Host PATH without any directory under the real user HOME that holds `hc` or `herdr-core`,
+/// so isolated test sessions never discover the host's installed binary.
+fn isolated_path() -> std::ffi::OsString {
+    let real_home = std::env::var_os("HOME").map(PathBuf::from);
+    let kept: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| {
+            std::env::split_paths(&p)
+                .filter(|dir| {
+                    let under_home = real_home.as_ref().is_some_and(|h| dir.starts_with(h));
+                    !(under_home && (dir.join("hc").exists() || dir.join("herdr-core").exists()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    std::env::join_paths(kept).unwrap_or_default()
+}
+
 /// An isolated core: its own HC_SESSION and XDG dirs under [`test_tmp`].
 pub struct Session {
     pub root: PathBuf,
@@ -70,7 +87,7 @@ impl Session {
     pub fn program(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut cmd = Command::new(program);
         cmd.env_clear()
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("PATH", isolated_path())
             .env("HOME", &self.root)
             // Without it the core falls back to the account's login shell; zsh in an empty HOME waits in its new-user menu.
             .env("SHELL", "/bin/sh")

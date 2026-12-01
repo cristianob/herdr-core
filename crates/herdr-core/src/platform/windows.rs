@@ -462,6 +462,36 @@ pub fn make_executable(_: &Path) -> io::Result<()> {
 /// The files of a release, as they sit beside herdr-core.exe.
 const RELEASE: [&str; 3] = ["herdr-core.exe", r"conpty\conpty.dll", r"conpty\x64\OpenConsole.exe"];
 
+/// The executable path of a running process, when the OS can report it.
+pub fn process_exe(pid: u32) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    unsafe {
+        let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if raw.is_null() {
+            return None;
+        }
+        let _handle = OwnedHandle::from_raw_handle(raw);
+        let mut path = [0u16; 1024];
+        let mut len = path.len() as u32;
+        if QueryFullProcessImageNameW(raw as HANDLE, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut len) == 0 {
+            return None;
+        }
+        Some(PathBuf::from(std::ffi::OsString::from_wide(&path[..len as usize])))
+    }
+}
+
+/// Default user-level install locations (never PATH).
+pub fn default_install_candidates() -> Vec<PathBuf> {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else { return Vec::new() };
+    let dir = PathBuf::from(local).join(r"Programs\herdr-core");
+    vec![dir.join("herdr-core.exe"), dir.join("hc.exe")]
+}
+
 /// Puts the release whose herdr-core.exe is `from` where `dest`'s folder
 /// is. Windows won't overwrite a running file but will rename one: every
 /// file is staged and checked first, then each old one is moved aside and

@@ -139,7 +139,8 @@ fn waiting_home_serve_can_be_inspected_and_stopped_with_hc() {
 fn hc_update_on_a_waiting_home_keeps_it_retrying_until_the_port_frees() {
     use std::process::Stdio;
     let mut session = enabled_session();
-    let copy = session.root.join("herdr-core");
+    let copy = session.root.join(".local/bin/herdr-core");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
     std::fs::copy(common::BIN, &copy).unwrap();
     session.bin = copy;
     let home = Home(session);
@@ -241,7 +242,8 @@ fn readdress_keeps_saved_relay_mode_and_qad_port_and_refusal_names_what_differs(
 #[test]
 fn hc_update_restarts_a_running_home_on_the_new_binary() {
     let mut session = enabled_session();
-    let copy = session.root.join("herdr-core");
+    let copy = session.root.join(".local/bin/herdr-core");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
     std::fs::copy(common::BIN, &copy).unwrap();
     session.bin = copy;
     let home = Home(session);
@@ -266,7 +268,8 @@ fn hc_update_restarts_a_running_home_on_the_new_binary() {
 #[test]
 fn leaving_the_home_on_the_home_machine_still_allows_restart_and_update() {
     let mut session = enabled_session();
-    let copy = session.root.join("herdr-core");
+    let copy = session.root.join(".local/bin/herdr-core");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
     std::fs::copy(common::BIN, &copy).unwrap();
     session.bin = copy;
     let home = Home(session);

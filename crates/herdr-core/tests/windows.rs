@@ -152,6 +152,8 @@ fn cmd(session: &str, root: &Path) -> Command {
 fn cmd_at(exe: &Path, session: &str, root: &Path) -> Command {
     let mut cmd = Command::new(exe);
     cmd.current_dir(root)
+        .env("LOCALAPPDATA", root.join("local"))
+        .env("USERPROFILE", root)
         .env("HC_SESSION", session)
         .env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_CONFIG_HOME", root.join("config"))

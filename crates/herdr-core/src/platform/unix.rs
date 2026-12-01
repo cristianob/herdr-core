@@ -710,6 +710,31 @@ pub fn boot_id() -> io::Result<Option<String>> {
     }
 }
 
+/// The executable path of a running process, when the OS can report it.
+pub fn process_exe(pid: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = [0u8; 4096];
+        let len = unsafe { libc::proc_pidpath(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        if len <= 0 {
+            return None;
+        }
+        let len = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len])))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+    }
+}
+
+/// Default user-level install locations (never PATH).
+pub fn default_install_candidates() -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME") else { return Vec::new() };
+    let dir = PathBuf::from(home).join(".local/bin");
+    vec![dir.join("herdr-core"), dir.join("hc")]
+}
+
 // --- Terminals -------------------------------------------------------------
 
 /// A program on its own terminal.
