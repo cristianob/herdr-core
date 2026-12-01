@@ -237,6 +237,45 @@ fn waiting_home_serve_can_be_inspected_and_stopped_with_hc() {
 }
 
 #[test]
+fn hc_update_on_a_waiting_home_keeps_it_retrying_until_the_port_frees() {
+    use std::process::Stdio;
+    let mut session = enabled_session();
+    let copy = session.root.join("herdr-core");
+    std::fs::copy(common::BIN, &copy).unwrap();
+    session.bin = copy;
+    let home = Home(session);
+    let port = free_port();
+    home.0.json(&["home", "init", "--ip", "127.0.0.1", "--port", &port]);
+    let server = home.state()["addr"]["server"].as_str().unwrap().to_string();
+    home.0.json(&["home", "stop"]);
+    let occupied = TcpListener::bind(&server).unwrap();
+    let mut old_daemon = home.0.cmd().args(["home", "serve"]).stdin(Stdio::null()).spawn().unwrap();
+    eventually(Duration::from_secs(5), || {
+        let out = home.0.hc(&["--json", "home", "ls"]);
+        out.status.success()
+            && serde_json::from_slice::<Value>(&out.stdout)
+                .ok()
+                .is_some_and(|v| v["waiting"].as_str().is_some_and(|w| w.contains("in use")))
+    });
+    let updated = home.0.json(&["update", "--from", common::BIN, "--force"]);
+    assert_eq!(updated["home_restarted"], true, "{updated}");
+    assert!(old_daemon.wait().unwrap().success());
+    eventually(Duration::from_secs(5), || {
+        let out = home.0.hc(&["--json", "home", "ls"]);
+        out.status.success()
+            && serde_json::from_slice::<Value>(&out.stdout)
+                .ok()
+                .is_some_and(|v| v["waiting"].as_str().is_some_and(|w| w.contains("in use")))
+    });
+    drop(occupied);
+    eventually(Duration::from_secs(5), || {
+        let out = home.0.hc(&["--json", "home", "ls"]);
+        out.status.success()
+            && serde_json::from_slice::<Value>(&out.stdout).ok().is_some_and(|v| v["waiting"].is_null())
+    });
+}
+
+#[test]
 fn home_serve_retries_transient_bind_race_until_port_is_free() {
     use std::process::Stdio;
     let home = Home::new();

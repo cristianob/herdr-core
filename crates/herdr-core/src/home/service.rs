@@ -332,13 +332,17 @@ fn init(location: &Location, file: &Path, opts: InitOpts) -> io::Result<Value> {
         }
         let exe = std::env::current_exe()?;
         let log = location.state.join("home.log");
-        if !platform::install_home_service(&exe, &location.session, &log)? {
+        let installed = platform::install_home_service(&exe, &location.session, &log)?;
+        if !installed {
             let mut cmd = std::process::Command::new(exe);
             cmd.args(["home", "serve"]).env(START_SOCKET, &location.socket).env(START_ERROR, &startup_failure);
             crate::client::spawn_service(cmd, &log, false)?;
         }
         crate::client::wait_for_startup(&location.socket, "Home", || std::fs::read_to_string(&startup_failure).ok())
             .map_err(error)?;
+        if installed {
+            confirm_listening(location, &startup_failure)?;
+        }
     }
     let (keeps_running_after_logout, logout_linger_user) = rt.block_on(platform::home_logout_linger());
     let mut out = json!({
@@ -354,6 +358,30 @@ fn init(location: &Location, file: &Path, opts: InitOpts) -> io::Result<Value> {
         out["logout_linger_user"] = user.into();
     }
     Ok(out)
+}
+
+fn confirm_listening(location: &Location, startup_failure: &Path) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match manage(location, json!({"method": "status"})) {
+            Ok(status) => match status["waiting"].as_str() {
+                None => return Ok(()),
+                Some(msg) if msg.starts_with("starting on ") && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Some(msg) => return Err(error(format!("Home is running but {msg}"))),
+            },
+            Err(err) => {
+                if let Ok(reason) = std::fs::read_to_string(startup_failure) {
+                    let reason = reason.trim();
+                    if !reason.is_empty() {
+                        return Err(error(reason));
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
 }
 
 fn stop_process(location: &Location) -> io::Result<Value> {
@@ -431,7 +459,8 @@ async fn serve(location: Location) -> io::Result<()> {
     let term = platform::termination();
     tokio::pin!(term);
     let stop = Arc::new(tokio::sync::Notify::new());
-    let waiting: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let waiting: Arc<Mutex<Option<String>>> =
+        Arc::new(Mutex::new((!interactive_init).then(|| format!("starting on {}", addr.server))));
     let mut tasks = tokio::task::JoinSet::new();
     // Interactive `home init` treats the socket opening as "ready"; boot/service starts bind
     // the control socket up front so `hc home ls` and `hc home stop` work while retrying binds.
@@ -677,8 +706,18 @@ pub(crate) fn running_version() -> Option<String> {
 
 pub(crate) fn restart_with(exe: &Path) -> io::Result<()> {
     let location = Location::new()?;
+    let was_waiting = manage(&location, json!({"method": "status"})).ok().is_some_and(|v| v["waiting"].is_string());
     // Keep any installed auto-start unit/LaunchAgent/Run entry enabled while swapping binaries.
     let _ = stop_process(&location)?;
+    if was_waiting {
+        let log = location.state.join("home.log");
+        if !platform::install_home_service(exe, &location.session, &log)? {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(["home", "serve"]);
+            crate::client::spawn_service(cmd, &log, false)?;
+        }
+        return crate::client::wait_for_startup(&location.socket, "Home", || None).map(|_| ()).map_err(error);
+    }
     let out = std::process::Command::new(exe).args(["home", "init"]).stdin(std::process::Stdio::null()).output()?;
     if out.status.success() {
         Ok(())
