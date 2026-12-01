@@ -102,7 +102,9 @@ impl JoinLimit {
         let mut per_ip = self.per_ip.lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
         if per_ip.len() >= MAX_TRACKED_IPS && !per_ip.contains_key(&ip) {
-            per_ip.retain(|_, state| state.inflight > 0 || now.duration_since(state.window_start) < Duration::from_secs(1));
+            per_ip.retain(|_, state| {
+                state.inflight > 0 || now.duration_since(state.window_start) < Duration::from_secs(1)
+            });
             if per_ip.len() >= MAX_TRACKED_IPS {
                 return None;
             }
@@ -360,7 +362,12 @@ pub(super) async fn connection(
         .await;
 }
 
-async fn dispatch(req: Request<Incoming>, peer_ip: IpAddr, shared: &Shared, relay: RelayService) -> Response<BytesBody> {
+async fn dispatch(
+    req: Request<Incoming>,
+    peer_ip: IpAddr,
+    shared: &Shared,
+    relay: RelayService,
+) -> Response<BytesBody> {
     match (req.method(), req.uri().path().strip_prefix('/').unwrap_or_default()) {
         (&Method::GET, RELAY_RELATIVE_PATH) if !shared.relay_off => {
             RelayServiceWithNotify::new(relay, Arc::new(tokio::sync::Notify::new()))

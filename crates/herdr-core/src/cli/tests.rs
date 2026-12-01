@@ -194,8 +194,14 @@ fn home_output_formats_access_names_ls_online_and_linger_warning() {
              "inbound_names": ["desk"]},
         ]
     }));
-    assert!(ls.contains("desk") && ls.contains("(core)") && ls.contains("online") && ls.contains("in: everyone, out: on"), "{ls}");
-    assert!(ls.contains("box") && ls.contains("(sandbox)") && ls.contains("offline") && ls.contains("in: desk, out: off"), "{ls}");
+    assert!(
+        ls.contains("desk") && ls.contains("(core)") && ls.contains("online") && ls.contains("in: everyone, out: on"),
+        "{ls}"
+    );
+    assert!(
+        ls.contains("box") && ls.contains("(sandbox)") && ls.contains("offline") && ls.contains("in: desk, out: off"),
+        "{ls}"
+    );
 
     let init = home_output(&json!({
         "listening": "1.2.3.4:8443",

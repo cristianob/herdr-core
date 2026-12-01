@@ -4,12 +4,7 @@ use crate::home::book::Member;
 
 fn make_member(name: &str, policy: Policy) -> Member {
     let key = SecretKey::generate().public();
-    Member {
-        key,
-        name: name.into(),
-        core: Some(CoreInfo { id: format!("{name:0<32}"), name: name.into() }),
-        policy,
-    }
+    Member { key, name: name.into(), core: Some(CoreInfo { id: format!("{name:0<32}"), name: name.into() }), policy }
 }
 
 #[test]
@@ -101,7 +96,8 @@ async fn removed_probe_outer_timeout_covers_fallback_past_stalled_addresses() {
     let real = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let real_port = real.local_addr().unwrap().port();
 
-    let mut state = State::new(Server::new("127.0.0.1".into(), stall1.local_addr().unwrap().port()).unwrap(), None, false).unwrap();
+    let mut state =
+        State::new(Server::new("127.0.0.1".into(), stall1.local_addr().unwrap().port()).unwrap(), None, false).unwrap();
     state.addr.known = vec![
         Server::new("127.0.0.1".into(), stall2.local_addr().unwrap().port()).unwrap(),
         Server::new("127.0.0.1".into(), real_port).unwrap(),

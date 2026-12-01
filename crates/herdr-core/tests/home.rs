@@ -180,22 +180,14 @@ fn home_outlives_its_launching_terminal_and_recreates_its_socket_directory() {
     eventually(Duration::from_secs(5), || {
         !home.0.hc(&["get", terminal]).status.success() && home.0.hc(&["home", "ls"]).status.success()
     });
-    let before: Vec<_> = home.0.json(&["home", "ls"])["members"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m["key"].clone())
-        .collect();
+    let before: Vec<_> =
+        home.0.json(&["home", "ls"])["members"].as_array().unwrap().iter().map(|m| m["key"].clone()).collect();
     home.0.json(&["home", "stop"]);
     std::fs::remove_dir_all(home.0.root.join("run/herdr-core/home")).unwrap();
     let mut daemon = home.0.cmd().args(["home", "serve"]).stdin(Stdio::null()).spawn().unwrap();
     eventually(Duration::from_secs(5), || home.0.hc(&["home", "ls"]).status.success());
-    let after: Vec<_> = home.0.json(&["home", "ls"])["members"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m["key"].clone())
-        .collect();
+    let after: Vec<_> =
+        home.0.json(&["home", "ls"])["members"].as_array().unwrap().iter().map(|m| m["key"].clone()).collect();
     assert_eq!(after, before);
     home.0.json(&["home", "stop"]);
     assert!(daemon.wait().unwrap().success());
@@ -754,10 +746,19 @@ fn a_sandbox_accepts_only_selected_members_and_expires_with_home_offline() {
     assert_eq!(box_core.json(&["machine", "ls"])["machines"], json!([]));
     // Hints are scoped to reachable peers: sandbox never learns phone's addresses, and phone never learns sandbox's.
     let box_hints = load(&box_core, "state/herdr-core/test/home-member.json")["snapshot"]["hints"].clone();
-    assert!(box_hints.get(phone_joined["key"].as_str().unwrap()).is_none(), "sandbox got unreachable peer hint: {box_hints}");
-    assert!(box_hints.get(desk_joined["key"].as_str().unwrap()).is_some(), "sandbox missing allowed peer hint: {box_hints}");
+    assert!(
+        box_hints.get(phone_joined["key"].as_str().unwrap()).is_none(),
+        "sandbox got unreachable peer hint: {box_hints}"
+    );
+    assert!(
+        box_hints.get(desk_joined["key"].as_str().unwrap()).is_some(),
+        "sandbox missing allowed peer hint: {box_hints}"
+    );
     let phone_hints = load(&phone, "state/herdr-core/test/home-member.json")["snapshot"]["hints"].clone();
-    assert!(phone_hints.get(box_joined["key"].as_str().unwrap()).is_none(), "phone got unreachable sandbox hint: {phone_hints}");
+    assert!(
+        phone_hints.get(box_joined["key"].as_str().unwrap()).is_none(),
+        "phone got unreachable sandbox hint: {phone_hints}"
+    );
     let terminal = box_core.json(&["run", "--bg", "stty raw -echo; printf ready; cat"]);
     let address = format!("box/{}", terminal["address"].as_str().unwrap());
     let mut viewer = Viewer::attach(&desk, &address, 80, 24, json!({}));

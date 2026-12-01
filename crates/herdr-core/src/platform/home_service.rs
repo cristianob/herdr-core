@@ -129,13 +129,15 @@ fn systemd_unit(
     let exec_start = if systemd_version >= 240 {
         format!("{} home serve", systemd_quote(exe_str))
     } else {
-        format!("/bin/sh -c {} {} {} home serve", systemd_quote("exec \"$@\" 2>>\"$0\""), systemd_quote(log_str), systemd_quote(exe_str))
+        format!(
+            "/bin/sh -c {} {} {} home serve",
+            systemd_quote("exec \"$@\" 2>>\"$0\""),
+            systemd_quote(log_str),
+            systemd_quote(exe_str)
+        )
     };
-    let stderr = if systemd_version >= 240 {
-        format!("append:{}", log_str.replace('%', "%%"))
-    } else {
-        "journal".into()
-    };
+    let stderr =
+        if systemd_version >= 240 { format!("append:{}", log_str.replace('%', "%%")) } else { "journal".into() };
     let mut unit = format!(
         "[Unit]\n\
          Description=Herdr Home\n\
@@ -194,18 +196,11 @@ fn install_systemd(exe: &Path, session: &str, log: &Path) -> io::Result<bool> {
     let content = systemd_unit(exe, session, log, &refs, super::systemd::version())?;
     crate::paths::write_atomic(&dir.join(&unit_name), content.as_bytes())?;
 
-    let systemctl = |args: &[&str]| {
-        Command::new("systemctl")
-            .env("XDG_RUNTIME_DIR", &run)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-    };
-    for args in [
-        &["--user", "daemon-reload"][..],
-        &["--user", "enable", &unit_name],
-        &["--user", "restart", &unit_name],
-    ] {
+    let systemctl =
+        |args: &[&str]| Command::new("systemctl").env("XDG_RUNTIME_DIR", &run).args(args).stdin(Stdio::null()).output();
+    for args in
+        [&["--user", "daemon-reload"][..], &["--user", "enable", &unit_name], &["--user", "restart", &unit_name]]
+    {
         match systemctl(args) {
             Ok(out) if out.status.success() => {}
             Ok(out) => {
@@ -241,11 +236,7 @@ fn disable_systemd(session: &str) {
 
 #[cfg(any(test, target_os = "macos"))]
 fn launchagent_label(session: &str) -> String {
-    if session == "default" {
-        "dev.herdr.home".into()
-    } else {
-        format!("dev.herdr.home.{}", session_slug(session))
-    }
+    if session == "default" { "dev.herdr.home".into() } else { format!("dev.herdr.home.{}", session_slug(session)) }
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -287,17 +278,10 @@ fn launchagent_plist(exe: &Path, session: &str, log: &Path, extra_env: &[(&str, 
     if session != "default" || !extra_env.is_empty() {
         out.push_str("\t<key>EnvironmentVariables</key>\n\t<dict>\n");
         if session != "default" {
-            out.push_str(&format!(
-                "\t\t<key>HC_SESSION</key>\n\t\t<string>{}</string>\n",
-                xml_escape(session)?
-            ));
+            out.push_str(&format!("\t\t<key>HC_SESSION</key>\n\t\t<string>{}</string>\n", xml_escape(session)?));
         }
         for (k, v) in extra_env {
-            out.push_str(&format!(
-                "\t\t<key>{}</key>\n\t\t<string>{}</string>\n",
-                xml_escape(k)?,
-                xml_escape(v)?
-            ));
+            out.push_str(&format!("\t\t<key>{}</key>\n\t\t<string>{}</string>\n", xml_escape(k)?, xml_escape(v)?));
         }
         out.push_str("\t</dict>\n");
     }
@@ -354,12 +338,8 @@ fn install_launchagent(exe: &Path, session: &str, log: &Path) -> io::Result<bool
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    let bootstrapped = Command::new("/bin/launchctl")
-        .arg("bootstrap")
-        .arg(&domain)
-        .arg(&plist_path)
-        .stdin(Stdio::null())
-        .output();
+    let bootstrapped =
+        Command::new("/bin/launchctl").arg("bootstrap").arg(&domain).arg(&plist_path).stdin(Stdio::null()).output();
     match bootstrapped {
         Ok(out) if out.status.success() => {
             let _ = Command::new("/bin/launchctl")
@@ -433,10 +413,7 @@ fn install_windows_run(exe: &Path, session: &str) -> io::Result<()> {
         .stdin(Stdio::null())
         .output()?;
     if !out.status.success() {
-        eprintln!(
-            "hc: could not register Home logon startup: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        eprintln!("hc: could not register Home logon startup: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(())
 }
@@ -505,7 +482,9 @@ mod tests {
         )
         .unwrap();
         assert!(plist.contains("<string>dev.herdr.home</string>"));
-        assert!(plist.contains("<string>/Users/u/Applications/Herdr &amp; Core.app/Contents/MacOS/herdr-core</string>"));
+        assert!(
+            plist.contains("<string>/Users/u/Applications/Herdr &amp; Core.app/Contents/MacOS/herdr-core</string>")
+        );
         assert!(plist.contains("<key>RunAtLoad</key>\n\t<true/>"));
         assert!(plist.contains("<key>SuccessfulExit</key>\n\t\t<false/>"));
         assert!(!plist.contains("HC_SESSION"));

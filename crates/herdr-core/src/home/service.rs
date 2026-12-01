@@ -302,10 +302,7 @@ impl Shared {
     }
 
     fn snapshot(&self, state: &State, recipient: EndpointId) -> io::Result<Snapshot> {
-        Ok(Snapshot {
-            book: self.signed_book(state)?,
-            hints: self.filtered_hints(&state.book, recipient, clock()),
-        })
+        Ok(Snapshot { book: self.signed_book(state)?, hints: self.filtered_hints(&state.book, recipient, clock()) })
     }
 
     fn hint_wait(&self, id: EndpointId, interval: Duration) -> Option<Duration> {
@@ -577,7 +574,8 @@ impl Shared {
                 };
                 match &message {
                     Control::Book(snapshot)
-                        if revision.is_some() && last_sent.as_ref() == Some(&(revision.unwrap(), snapshot.hints.clone())) => {}
+                        if revision.is_some()
+                            && last_sent.as_ref() == Some(&(revision.unwrap(), snapshot.hints.clone())) => {}
                     Control::Book(snapshot) => {
                         book::write(&mut tx, &message).await?;
                         last_sent = revision.map(|rev| (rev, snapshot.hints.clone()));
@@ -723,9 +721,8 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
     let file = location.state.join("home.json");
     match cmd {
         HomeCmd::Serve => {
-            let startup_failure = std::env::var_os(START_ERROR)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| location.state.join("start-error"));
+            let startup_failure =
+                std::env::var_os(START_ERROR).map(PathBuf::from).unwrap_or_else(|| location.state.join("start-error"));
             let result = runtime().and_then(|runtime| runtime.block_on(serve(location)));
             if let Err(reason) = &result {
                 let _ = write_secret(&startup_failure, reason.to_string().as_bytes());
@@ -1052,9 +1049,7 @@ async fn local_request(
         Some("invite") => {
             serde_json::from_value(request["args"].clone()).map_err(error).and_then(|args| shared.invite(args))
         }
-        Some("status") => {
-            Ok(json!({"version": env!("CARGO_PKG_VERSION"), "listening": shared.lock().addr.server}))
-        }
+        Some("status") => Ok(json!({"version": env!("CARGO_PKG_VERSION"), "listening": shared.lock().addr.server})),
         Some("ls") => {
             let state = shared.lock();
             let online = shared.online.lock().unwrap_or_else(|p| p.into_inner());
@@ -1108,10 +1103,7 @@ pub(crate) fn running_version() -> Option<String> {
 
 pub(crate) fn restart_with(exe: &Path) -> io::Result<()> {
     let _ = run(HomeCmd::Stop)?;
-    let out = std::process::Command::new(exe)
-        .args(["home", "init"])
-        .stdin(std::process::Stdio::null())
-        .output()?;
+    let out = std::process::Command::new(exe).args(["home", "init"]).stdin(std::process::Stdio::null()).output()?;
     if out.status.success() {
         Ok(())
     } else {

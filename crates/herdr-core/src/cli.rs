@@ -767,10 +767,8 @@ fn home_output(value: &Value) -> String {
         let control = value["control"].as_str().unwrap_or("offline");
         let mut out = format!("Joined Home at {address} as {name} ({control}).");
         if let Some(blocked) = value["blocked"].as_array().filter(|list| !list.is_empty()) {
-            let names: Vec<&str> = blocked
-                .iter()
-                .filter_map(|m| m["name"].as_str().or_else(|| m["key"].as_str()))
-                .collect();
+            let names: Vec<&str> =
+                blocked.iter().filter_map(|m| m["name"].as_str().or_else(|| m["key"].as_str())).collect();
             out.push_str(&format!("\nBlocked locally: {}", names.join(", ")));
         }
         return out;
