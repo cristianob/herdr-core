@@ -62,6 +62,34 @@ pub(super) fn up_to_date(paths: &Paths, release: &str, human: String) -> Result<
     Ok(out)
 }
 
+/// Finds the installed `hc` / `herdr-core` on PATH or in the standard user bin
+/// directory, skipping `exclude` (so `--from` is never overwritten in place).
+fn find_installed_other_than(exclude: &std::path::Path) -> Option<std::path::PathBuf> {
+    let names: &[&str] = if cfg!(windows) { &["hc.exe", "herdr-core.exe"] } else { &["hc", "herdr-core"] };
+    let mut dirs: Vec<std::path::PathBuf> =
+        std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    #[cfg(unix)]
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(std::path::PathBuf::from(home).join(".local/bin"));
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(std::path::PathBuf::from(local).join(r"Programs\herdr-core"));
+    }
+    for dir in dirs {
+        for name in names {
+            let candidate = dir.join(name);
+            if let Ok(canon) = candidate.canonicalize()
+                && canon.is_file()
+                && canon != exclude
+            {
+                return Some(canon);
+            }
+        }
+    }
+    None
+}
+
 /// Swaps the binary this hc runs from for `from`, then restarts the core
 /// the planned way: every terminal keeps running. One swap path, for people
 /// and for apps that bundle hc.
@@ -69,9 +97,20 @@ pub(super) fn update(paths: &Paths, from: &std::path::Path, force: bool) -> Resu
     let source = crate::platform::update_source(from);
     let from = source.as_path();
     let refused = |why: String, hint: &str| RpcError::new("refused", why, hint);
-    let dest = std::env::current_exe().and_then(|e| e.canonicalize()).map_err(|e| RpcError::internal(e.to_string()))?;
+    let exe = std::env::current_exe().and_then(|e| e.canonicalize()).map_err(|e| RpcError::internal(e.to_string()))?;
+    let from_canon = from.canonicalize().ok();
+    let dest = if from_canon.as_deref() == Some(exe.as_path()) {
+        find_installed_other_than(&exe).ok_or_else(|| {
+            refused(
+                format!("{} is the --from source itself; refusing to replace it in place", exe.display()),
+                &format!("run your installed hc instead: hc update --from {}", from.display()),
+            )
+        })?
+    } else {
+        exe.clone()
+    };
     let shown = dest.display().to_string();
-    if let Some(manager) = client::installed_by() {
+    if let Some(manager) = client::installed_by_path(&dest) {
         let how = match manager {
             "homebrew" => "brew upgrade herdr-core",
             "nix" => "update it in your Nix configuration",
@@ -85,7 +124,11 @@ pub(super) fn update(paths: &Paths, from: &std::path::Path, force: bool) -> Resu
         };
         return Err(refused(format!("{shown} belongs to {manager}"), how));
     }
-    let was = format!("hc {}", env!("CARGO_PKG_VERSION"));
+    let was = if dest == exe {
+        format!("hc {}", env!("CARGO_PKG_VERSION"))
+    } else {
+        version_of(&dest).unwrap_or_else(|| format!("hc {}", env!("CARGO_PKG_VERSION")))
+    };
     let now = version_of(from).ok_or_else(|| refused(format!("{} is not a working hc", from.display()), ""))?;
     if older(&now, &was) && !force {
         return Err(refused(format!("{now} is older than this {was}"), "--force to go back anyway"));
@@ -106,7 +149,19 @@ pub(super) fn update(paths: &Paths, from: &std::path::Path, force: bool) -> Resu
         }
         None => false,
     };
-    let status = call(paths, "server.status", json!({}))?;
+    let status = if !restarted && dest != exe {
+        let out = std::process::Command::new(&dest)
+            .args(["--json", "server", "status"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| RpcError::internal(e.to_string()))?;
+        if !out.status.success() {
+            return Err(RpcError::internal(String::from_utf8_lossy(&out.stderr).trim().to_string()));
+        }
+        serde_json::from_slice(&out.stdout).map_err(|e| RpcError::internal(e.to_string()))?
+    } else {
+        call(paths, "server.status", json!({}))?
+    };
     let mut human = format!(
         "{shown}: {was} -> {now}; core running again (pid {}), terminals kept{}",
         status["pid"],

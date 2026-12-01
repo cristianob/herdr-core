@@ -148,3 +148,35 @@ fn update_from_a_file_swaps_hc_and_keeps_everything_running() {
         "no leftovers"
     );
 }
+
+#[test]
+fn running_the_new_binary_with_from_itself_updates_installed_hc_or_refuses() {
+    let mut s = Session::new();
+    // Scope PATH so this test never sees the host's real installed hc.
+    s.env.push(("PATH".into(), "/usr/bin:/bin".into()));
+    let staged = s.root.join("new/herdr-core");
+    std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    std::fs::copy(BIN, &staged).unwrap();
+    s.bin = staged.clone();
+
+    // Case 1: no installed hc on PATH or $HOME/.local/bin -> refuses rather than overwriting --from in place.
+    let (_, refused) = s.err(&["--json", "update", "--from", staged.to_str().unwrap()]);
+    assert_eq!(refused["error"]["kind"], "refused", "{refused}");
+    assert!(refused["error"]["message"].as_str().unwrap().contains("refusing to replace it in place"), "{refused}");
+
+    // Case 2: installed hc exists in $HOME/.local/bin -> updates that installed binary instead of staged.
+    let installed_dir = s.root.join(".local/bin");
+    std::fs::create_dir_all(&installed_dir).unwrap();
+    let installed = installed_dir.join("herdr-core");
+    std::fs::copy(BIN, &installed).unwrap();
+    s.bin = installed.clone();
+    s.json(&["server", "start"]);
+    let pid_before = s.json(&["server", "status"])["pid"].clone();
+
+    s.bin = staged.clone();
+    let updated = s.json(&["update", "--from", staged.to_str().unwrap(), "--force"]);
+    assert_eq!(updated["path"], installed.canonicalize().unwrap().display().to_string(), "{updated}");
+    assert_eq!(updated["restarted"], true, "{updated}");
+    assert_ne!(updated["pid"], pid_before);
+    assert!(staged.is_file(), "source file must remain intact");
+}
