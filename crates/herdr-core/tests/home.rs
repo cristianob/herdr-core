@@ -227,6 +227,10 @@ fn waiting_home_serve_can_be_inspected_and_stopped_with_hc() {
         let val: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
         val["waiting"].as_str().is_some_and(|w| w.contains(&server) && w.contains("in use"))
     });
+    let (_, init_err) = home.0.err(&["home", "init"]);
+    assert!(init_err["error"]["message"].as_str().unwrap().contains("waiting for"), "{init_err}");
+    let log = std::fs::read_to_string(home.0.root.join("state/herdr-home/test/home.log")).unwrap();
+    assert!(log.contains("Home: init failed:"), "{log}");
     assert_eq!(home.0.json(&["home", "stop"])["stopped"], true);
     assert!(daemon.wait().unwrap().success());
     drop(occupied);

@@ -299,9 +299,12 @@ fn init(location: &Location, file: &Path, opts: InitOpts) -> io::Result<Value> {
         Err(e) => return Err(e),
     };
     let rt = runtime()?;
-    if platform::connect(&location.socket).is_ok() {
+    if let Ok(status) = manage(location, json!({"method": "status"})) {
         if state.addr.server != server || state.addr.qad != qad_port || state.addr.relay_off != relay_off {
             return Err(error("stop the Home before changing its address or relay mode"));
+        }
+        if let Some(waiting) = status["waiting"].as_str() {
+            return Err(error(format!("Home is running but {waiting}")));
         }
     } else {
         let _running = lock_file(location.state.join("home.lock"))?;
