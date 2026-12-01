@@ -30,20 +30,23 @@ pub enum HomeCmd {
     )]
     Init {
         /// IPv4 or IPv6 address clients will use.
-        #[arg(long, required_unless_present = "host", conflicts_with = "host")]
+        #[arg(long, conflicts_with = "host")]
         ip: Option<IpAddr>,
         /// DNS name clients will use.
         #[arg(long)]
         host: Option<String>,
-        /// HTTPS and relay port.
-        #[arg(long, default_value_t = 443)]
-        port: u16,
+        /// HTTPS and relay port (default: 443 when creating a new Home).
+        #[arg(long)]
+        port: Option<u16>,
         /// Optional UDP port for QUIC address discovery.
         #[arg(long)]
         qad_port: Option<u16>,
         /// Use a Tailscale network without running a relay.
         #[arg(long, conflicts_with = "qad_port")]
         relay_off: bool,
+        /// Change the saved Home's address, port, or relay mode (requires the Home to be stopped).
+        #[arg(long)]
+        readdress: bool,
     },
     /// Run this Home in the foreground.
     Serve,
@@ -121,7 +124,6 @@ pub struct Join {
 }
 
 struct Location {
-    #[allow(dead_code)]
     session: String,
     state: PathBuf,
     socket: PathBuf,
@@ -571,42 +573,71 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
     let file = location.state.join("home.json");
     match cmd {
         HomeCmd::Serve => {
-            let startup_failure = std::env::var_os(START_ERROR).map(PathBuf::from);
+            let startup_failure = std::env::var_os(START_ERROR)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| location.state.join("start-error"));
             let result = runtime().and_then(|runtime| runtime.block_on(serve(location)));
-            if let (Err(reason), Some(path)) = (&result, startup_failure) {
-                let _ = write_secret(&path, reason.to_string().as_bytes());
+            if let Err(reason) = &result {
+                let _ = write_secret(&startup_failure, reason.to_string().as_bytes());
             }
             result.map(|()| Value::Null)
         }
-        HomeCmd::Init { ip, host, port, qad_port, relay_off } => {
+        HomeCmd::Init { ip, host, port, qad_port, relay_off, readdress } => {
             let paths = Paths::from_env().map_err(|e| error(e.message))?;
-            let host = host.or_else(|| ip.map(|ip| ip.to_string())).ok_or_else(|| error("give --host or --ip"))?;
-            let server = Server::new(host, port)?;
             if qad_port == Some(0) {
                 return Err(error("the UDP port must be nonzero"));
             }
+            let any_flag = ip.is_some() || host.is_some() || port.is_some() || qad_port.is_some() || relay_off;
             platform::private_dir(&location.state)?;
             platform::private_dir(location.socket.parent().expect("socket has a parent"))?;
             let _init = lock_file(location.state.join("init.lock"))?;
-            let mut state = match std::fs::read(&file) {
-                Ok(bytes) => serde_json::from_slice::<State>(&bytes)?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => State::new(server.clone(), qad_port, relay_off)?,
+            let (mut state, server, qad_port, relay_off) = match std::fs::read(&file) {
+                Ok(bytes) => {
+                    let saved = serde_json::from_slice::<State>(&bytes)?;
+                    if !any_flag {
+                        let addr = saved.addr.clone();
+                        (saved, addr.server, addr.qad, addr.relay_off)
+                    } else {
+                        let req_host = host
+                            .or_else(|| ip.map(|ip| ip.to_string()))
+                            .unwrap_or_else(|| saved.addr.server.host.clone());
+                        let req_port = port.unwrap_or(if readdress { saved.addr.server.port } else { 443 });
+                        let req_server = Server::new(req_host, req_port)?;
+                        let changed = saved.addr.server != req_server
+                            || saved.addr.qad != qad_port
+                            || saved.addr.relay_off != relay_off;
+                        if changed && !readdress {
+                            return Err(error(format!(
+                                "Home already uses {}; run `hc home init` with no address flags to start it unchanged, or pass --readdress to change it",
+                                saved.addr.server
+                            )));
+                        }
+                        (saved, req_server, qad_port, relay_off)
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let host =
+                        host.or_else(|| ip.map(|ip| ip.to_string())).ok_or_else(|| error("give --host or --ip"))?;
+                    let server = Server::new(host, port.unwrap_or(443))?;
+                    let fresh = State::new(server.clone(), qad_port, relay_off)?;
+                    (fresh, server, qad_port, relay_off)
+                }
                 Err(e) => return Err(e),
             };
+            let rt = runtime()?;
             if platform::connect(&location.socket).is_ok() {
                 if state.addr.server != server || state.addr.qad != qad_port || state.addr.relay_off != relay_off {
                     return Err(error("stop the Home before changing its address or relay mode"));
                 }
             } else {
                 let _running = lock_file(location.state.join("home.lock"))?;
-                let runtime = runtime()?;
                 let mut candidate = state.addr.clone();
                 candidate.server = server.clone();
                 candidate.qad = qad_port;
                 candidate.relay_off = relay_off;
-                let binds = runtime.block_on(net::binds(&candidate, server.port, server.port))?;
+                let binds = rt.block_on(net::binds(&candidate, server.port, server.port))?;
                 https::check_binds(&binds, &candidate)?;
-                let known = runtime.block_on(net::known_servers(&server, relay_off));
+                let known = rt.block_on(net::known_servers(&server, relay_off));
                 let readdressed = state.addr.server != server;
                 state.addr.server = server.clone();
                 state.addr.qad = qad_port;
@@ -623,17 +654,32 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                     Err(err) => return Err(err),
                 }
-                let mut cmd = std::process::Command::new(std::env::current_exe()?);
-                cmd.args(["home", "serve"]).env(START_SOCKET, &location.socket).env(START_ERROR, &startup_failure);
-                crate::client::spawn_service(cmd, &location.state.join("home.log"), false)?;
+                let exe = std::env::current_exe()?;
+                let log = location.state.join("home.log");
+                if !platform::install_home_service(&exe, &location.session, &log)? {
+                    let mut cmd = std::process::Command::new(exe);
+                    cmd.args(["home", "serve"]).env(START_SOCKET, &location.socket).env(START_ERROR, &startup_failure);
+                    crate::client::spawn_service(cmd, &log, false)?;
+                }
                 crate::client::wait_for_startup(&location.socket, "Home", || {
                     std::fs::read_to_string(&startup_failure).ok()
                 })
                 .map_err(error)?;
             }
-            Ok(
-                json!({"listening": server, "qad_port": qad_port, "relay_off": relay_off, "designated_core": state.designated}),
-            )
+            let (keeps_running_after_logout, logout_linger_user) = rt.block_on(platform::home_logout_linger());
+            let mut out = json!({
+                "listening": server,
+                "qad_port": qad_port,
+                "relay_off": relay_off,
+                "designated_core": state.designated,
+            });
+            if let Some(keeps) = keeps_running_after_logout {
+                out["keeps_running_after_logout"] = keeps.into();
+            }
+            if let Some(user) = logout_linger_user {
+                out["logout_linger_user"] = user.into();
+            }
+            Ok(out)
         }
         HomeCmd::Ls => manage(&location, json!({"method": "ls"})),
         HomeCmd::Invite(args) => manage(&location, json!({"method": "invite", "args": args})),
@@ -657,6 +703,7 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
+            platform::disable_home_service(&location.session);
             Ok(result)
         }
     }
@@ -729,6 +776,7 @@ async fn serve(location: Location) -> io::Result<()> {
         net::endpoint(key, &[HOME_ALPN], Some(&local_relay), &[]).await?
     };
     let mut local = AsyncListener::serve(AsyncListener::bind(&location.socket)?)?;
+    let _ = std::fs::remove_file(location.state.join("start-error"));
     let stop = Arc::new(tokio::sync::Notify::new());
     let mut tasks = tokio::task::JoinSet::new();
     let expiry = shared.expire_members(&relay);
@@ -787,6 +835,9 @@ async fn local_request(
         Some("invite") => {
             serde_json::from_value(request["args"].clone()).map_err(error).and_then(|args| shared.invite(args))
         }
+        Some("status") => {
+            Ok(json!({"version": env!("CARGO_PKG_VERSION"), "listening": shared.lock().addr.server}))
+        }
         Some("ls") => Ok(json!({"members": shared.lock().book.members.values().collect::<Vec<_>>()})),
         Some("rm") => shared.remove(request["member"].as_str().unwrap_or_default()).map(|key| {
             kick_removed(&relay, key);
@@ -807,6 +858,31 @@ async fn local_request(
     let _ = book::write(&mut tx, &response).await;
     if request["method"] == "stop" {
         stop.notify_one();
+    }
+}
+
+pub(crate) fn running_version() -> Option<String> {
+    let location = Location::new().ok()?;
+    if platform::connect(&location.socket).is_err() {
+        return None;
+    }
+    match manage(&location, json!({"method": "status"})) {
+        Ok(value) => Some(value["version"].as_str().unwrap_or_default().to_string()),
+        Err(_) => Some(String::new()),
+    }
+}
+
+pub(crate) fn restart_with(exe: &Path) -> io::Result<()> {
+    let _ = run(HomeCmd::Stop)?;
+    let out = std::process::Command::new(exe)
+        .args(["home", "init"])
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(error(if stderr.is_empty() { format!("hc home init exited with {}", out.status) } else { stderr }))
     }
 }
 

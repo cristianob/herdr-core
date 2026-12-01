@@ -2,6 +2,9 @@
 //! surface: connections, terminals, process trees, the console, files.
 //! Everything above it is shared.
 
+mod home_service;
+pub(crate) use home_service::{disable_home_service, home_logout_linger, install_home_service};
+
 mod session;
 pub use session::{LoginSession, holder_current};
 

@@ -20,7 +20,7 @@ pub(super) enum MachineCmd {
     Rm(MachineParams),
 }
 
-fn linger_user(m: &Value) -> String {
+pub(super) fn linger_user(m: &Value) -> String {
     let user = m["logout_linger_user"].as_str().unwrap_or("<user>");
     if user.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c)) {
         user.to_owned()

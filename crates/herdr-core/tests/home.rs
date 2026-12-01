@@ -541,8 +541,18 @@ fn a_new_address_preserves_home_and_member_keys() {
     let joined = join(&member, &home.invite(), &["--name", "boat"]);
     let original = home.state();
     home.0.json(&["home", "stop"]);
+    // Omitting --port or changing host without --readdress must never silently readdress.
+    let (_, refused_default_port) = home.0.err(&["home", "init", "--ip", "127.0.0.1"]);
+    assert!(refused_default_port["error"]["message"].as_str().unwrap().contains("--readdress"));
     let port = free_port();
-    home.0.json(&["home", "init", "--host", "localhost", "--port", &port]);
+    let (_, refused_readdress) = home.0.err(&["home", "init", "--host", "localhost", "--port", &port]);
+    assert!(refused_readdress["error"]["message"].as_str().unwrap().contains("--readdress"));
+    // No address flags restarts the saved Home unchanged.
+    let restarted = home.0.json(&["home", "init"]);
+    assert_eq!(restarted["listening"], original["addr"]["server"]);
+    assert_eq!(home.state()["addr"]["server"], original["addr"]["server"]);
+    home.0.json(&["home", "stop"]);
+    home.0.json(&["home", "init", "--readdress", "--host", "localhost", "--port", &port]);
     let moved = home.state();
     assert_eq!(original["ca"], moved["ca"]);
     assert_eq!(original["addr"]["key"], moved["addr"]["key"]);
@@ -551,6 +561,23 @@ fn a_new_address_preserves_home_and_member_keys() {
     assert_eq!(join(&member, &token, &["--name", "boat"]), joined);
     assert_eq!(join(&member, &token, &["--name", "boat"]), joined);
     assert_eq!(load(&member, "state/herdr-core/test/home-member.json")["home"]["server"], moved["addr"]["server"]);
+}
+
+#[test]
+fn hc_update_restarts_a_running_home_on_the_new_binary() {
+    let mut session = enabled_session();
+    let copy = session.root.join("herdr-core");
+    std::fs::copy(common::BIN, &copy).unwrap();
+    session.bin = copy;
+    let home = Home(session);
+    let port = free_port();
+    home.0.json(&["home", "init", "--ip", "127.0.0.1", "--port", &port]);
+    let before = home.state();
+    let updated = home.0.json(&["update", "--from", common::BIN, "--force"]);
+    assert_eq!(updated["home_restarted"], true, "{updated}");
+    assert_eq!(home.state()["addr"]["key"], before["addr"]["key"]);
+    assert_eq!(home.state()["addr"]["server"], before["addr"]["server"]);
+    assert!(home.0.hc(&["home", "ls"]).status.success());
 }
 
 #[test]

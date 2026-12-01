@@ -701,7 +701,14 @@ fn home_output(value: &Value) -> String {
         return token.into();
     }
     if let Some(address) = value["listening"].as_str() {
-        return format!("Home is listening on {address}.");
+        let mut human = format!("Home is listening on {address}.");
+        if value["keeps_running_after_logout"] == false {
+            human.push_str(&format!(
+                "\nwarning: Home stops when your last login ends. To fix it, run this once: sudo loginctl enable-linger -- {}",
+                linger_user(value)
+            ));
+        }
+        return human;
     }
     if let Some(members) = value["members"].as_array() {
         return if members.is_empty() {
