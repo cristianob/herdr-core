@@ -806,14 +806,24 @@ async fn serve(location: Location) -> io::Result<()> {
     let _ = std::fs::remove_file(location.state.join("start-error"));
     let stop = Arc::new(tokio::sync::Notify::new());
     let mut tasks = tokio::task::JoinSet::new();
+    let mut https_tasks = tokio::task::JoinSet::new();
+    let conn_limit = Arc::new(https::ConnLimit::default());
+    let mut accept_delay: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
     let expiry = shared.expire_members(&relay);
     tokio::pin!(expiry);
     let mut certificates = tokio::time::interval(Duration::from_secs(60));
     let result = loop {
         tokio::select! {
             socket = local.accept() => {
-                let (rx, tx) = match socket { Ok(socket) => socket, Err(e) => break Err(e) };
-                tasks.spawn(local_request(shared.clone(), relay.clone(), stop.clone(), rx, tx));
+                match socket {
+                    Ok((rx, tx)) => {
+                        tasks.spawn(local_request(shared.clone(), relay.clone(), stop.clone(), rx, tx));
+                    }
+                    Err(e) => {
+                        eprintln!("Home: local accept error: {e}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
             }
             connection = endpoint.accept() => {
                 let Some(connection) = connection else { break Err(error("Home endpoint closed")); };
@@ -829,11 +839,29 @@ async fn serve(location: Location) -> io::Result<()> {
                     }
                 });
             }
-            result = https::accept(&http), if tasks.len() < 256 => {
-                let stream = match result { Ok(socket) => socket, Err(e) => break Err(e) };
-                tasks.spawn(https::connection(stream, shared.clone(), relay.clone(), https::acceptor(&tls)));
+            _ = async { accept_delay.as_mut().unwrap().await }, if accept_delay.is_some() => {
+                accept_delay = None;
             }
+            result = https::accept(&http), if accept_delay.is_none() && https_tasks.len() < 256 => match result {
+                Ok((stream, peer_ip)) => {
+                    if let Some(guard) = conn_limit.try_acquire(peer_ip) {
+                        https_tasks.spawn(https::connection(
+                            stream,
+                            peer_ip,
+                            guard,
+                            shared.clone(),
+                            relay.clone(),
+                            https::acceptor(&tls),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Home: HTTPS accept error: {e}");
+                    accept_delay = Some(Box::pin(tokio::time::sleep(Duration::from_millis(50))));
+                }
+            },
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+            Some(_) = https_tasks.join_next(), if !https_tasks.is_empty() => {},
             _ = &mut expiry => unreachable!(),
             _ = certificates.tick() => {
                 if let Err(e) = shared.refresh_leaf(&leaf).await { eprintln!("Home: cannot renew its certificate: {e}"); }

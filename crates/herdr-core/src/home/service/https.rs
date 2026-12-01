@@ -11,39 +11,113 @@ use iroh_relay::server::streams::MaybeTlsStream;
 use iroh_relay::server::{Metrics, QuicConfig, Server, ServerConfig};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 const JOIN_PATH: &str = "/join";
+const MAX_CONNS_PER_IP: usize = 16;
+const MAX_JOINS_PER_IP_CONCURRENT: usize = 8;
+const MAX_JOINS_PER_IP_PER_SEC: u32 = 24;
+const MAX_TRACKED_IPS: usize = 4096;
+const TLS_TIMEOUT: Duration = Duration::from_secs(2);
+const HEADER_TIMEOUT: Duration = Duration::from_secs(2);
+const BODY_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+pub(super) struct ConnLimit(Mutex<HashMap<IpAddr, usize>>);
+
+pub(super) struct ConnGuard {
+    limit: Arc<ConnLimit>,
+    ip: IpAddr,
+}
+
+impl ConnLimit {
+    pub(super) fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
+        let mut counts = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let count = counts.entry(ip).or_insert(0);
+        if *count >= MAX_CONNS_PER_IP {
+            return None;
+        }
+        *count += 1;
+        Some(ConnGuard { limit: self.clone(), ip })
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        let mut counts = self.limit.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
+struct IpJoinState {
+    window_start: Instant,
+    window_count: u32,
+    inflight: usize,
+}
 
 pub(super) struct JoinLimit {
     slots: Semaphore,
-    window: Mutex<(Instant, u32)>,
+    per_ip: Mutex<HashMap<IpAddr, IpJoinState>>,
+}
+
+pub(super) struct JoinPermit<'a> {
+    _global: SemaphorePermit<'a>,
+    limit: &'a JoinLimit,
+    ip: IpAddr,
+}
+
+impl Drop for JoinPermit<'_> {
+    fn drop(&mut self) {
+        let mut per_ip = self.limit.per_ip.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(state) = per_ip.get_mut(&self.ip) {
+            state.inflight = state.inflight.saturating_sub(1);
+            if state.inflight == 0 && state.window_start.elapsed() >= Duration::from_secs(1) {
+                per_ip.remove(&self.ip);
+            }
+        }
+    }
 }
 
 impl Default for JoinLimit {
     fn default() -> Self {
-        Self { slots: Semaphore::new(8), window: Mutex::new((Instant::now(), 0)) }
+        Self { slots: Semaphore::new(16), per_ip: Mutex::new(HashMap::new()) }
     }
 }
 
 impl JoinLimit {
-    fn enter(&self) -> Option<SemaphorePermit<'_>> {
-        let permit = self.slots.try_acquire().ok()?;
-        let mut window = self.window.lock().unwrap();
-        if window.0.elapsed() >= Duration::from_secs(1) {
-            *window = (Instant::now(), 0);
+    fn enter(&self, ip: IpAddr) -> Option<JoinPermit<'_>> {
+        let global = self.slots.try_acquire().ok()?;
+        let mut per_ip = self.per_ip.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        if per_ip.len() >= MAX_TRACKED_IPS && !per_ip.contains_key(&ip) {
+            per_ip.retain(|_, state| state.inflight > 0 || now.duration_since(state.window_start) < Duration::from_secs(1));
+            if per_ip.len() >= MAX_TRACKED_IPS {
+                return None;
+            }
         }
-        if window.1 >= 64 {
+        let state = per_ip.entry(ip).or_insert(IpJoinState { window_start: now, window_count: 0, inflight: 0 });
+        if now.duration_since(state.window_start) >= Duration::from_secs(1) {
+            state.window_start = now;
+            state.window_count = 0;
+        }
+        if state.inflight >= MAX_JOINS_PER_IP_CONCURRENT || state.window_count >= MAX_JOINS_PER_IP_PER_SEC {
             return None;
         }
-        window.1 += 1;
-        Some(permit)
+        state.inflight += 1;
+        state.window_count += 1;
+        Some(JoinPermit { _global: global, limit: self, ip })
     }
 }
 
@@ -248,12 +322,13 @@ fn listener(bind: SocketAddr) -> io::Result<TcpListener> {
     TcpListener::from_std(bind_tcp(bind)?)
 }
 
-pub(super) async fn accept(listeners: &[TcpListener]) -> io::Result<TcpStream> {
+pub(super) async fn accept(listeners: &[TcpListener]) -> io::Result<(TcpStream, IpAddr)> {
+    let normalize = |(stream, peer): (TcpStream, SocketAddr)| (stream, peer.ip().to_canonical());
     match listeners {
         [a, b] => {
-            tokio::select! { result = a.accept() => result.map(|(stream, _)| stream), result = b.accept() => result.map(|(stream, _)| stream) }
+            tokio::select! { result = a.accept() => result.map(normalize), result = b.accept() => result.map(normalize) }
         }
-        [a] => a.accept().await.map(|(stream, _)| stream),
+        [a] => a.accept().await.map(normalize),
         _ => Err(error("no Home HTTPS listener")),
     }
 }
@@ -264,26 +339,28 @@ pub(super) fn acceptor(tls: &Arc<rustls::ServerConfig>) -> tokio_rustls::TlsAcce
 
 pub(super) async fn connection(
     stream: TcpStream,
+    peer_ip: IpAddr,
+    _guard: ConnGuard,
     shared: Arc<Shared>,
     relay: RelayService,
     tls: tokio_rustls::TlsAcceptor,
 ) {
-    let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(5), tls.accept(stream)).await else { return };
+    let Ok(Ok(stream)) = tokio::time::timeout(TLS_TIMEOUT, tls.accept(stream)).await else { return };
     let io = TokioIo::new(MaybeTlsStream::Tls(stream));
     let service = hyper::service::service_fn(move |req| {
         let (shared, relay) = (shared.clone(), relay.clone());
-        async move { Ok::<_, Infallible>(dispatch(req, &shared, relay).await) }
+        async move { Ok::<_, Infallible>(dispatch(req, peer_ip, &shared, relay).await) }
     });
     let _ = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(5))
+        .header_read_timeout(HEADER_TIMEOUT)
         .keep_alive(false)
         .serve_connection(io, service)
         .with_upgrades()
         .await;
 }
 
-async fn dispatch(req: Request<Incoming>, shared: &Shared, relay: RelayService) -> Response<BytesBody> {
+async fn dispatch(req: Request<Incoming>, peer_ip: IpAddr, shared: &Shared, relay: RelayService) -> Response<BytesBody> {
     match (req.method(), req.uri().path().strip_prefix('/').unwrap_or_default()) {
         (&Method::GET, RELAY_RELATIVE_PATH) if !shared.relay_off => {
             RelayServiceWithNotify::new(relay, Arc::new(tokio::sync::Notify::new()))
@@ -294,12 +371,11 @@ async fn dispatch(req: Request<Incoming>, shared: &Shared, relay: RelayService) 
         (&Method::GET, RELAY_PROBE_RELATIVE_PATH) => response(StatusCode::OK, Bytes::new()),
         (&Method::POST, route @ ("join" | "removed")) => {
             let joining = route == "join";
-            let Some(_permit) = shared.join_limit.enter() else {
+            let Some(_permit) = shared.join_limit.enter(peer_ip) else {
                 return response(StatusCode::TOO_MANY_REQUESTS, "Home is busy, try again shortly");
             };
             let body =
-                tokio::time::timeout(Duration::from_secs(5), Limited::new(req.into_body(), book::MAX_JOIN).collect())
-                    .await;
+                tokio::time::timeout(BODY_TIMEOUT, Limited::new(req.into_body(), book::MAX_JOIN).collect()).await;
             let Ok(Ok(body)) = body else { return response(StatusCode::BAD_REQUEST, "invalid Home request") };
             let body = body.to_bytes();
             let result = if joining {
@@ -402,6 +478,66 @@ mod tests {
     use super::*;
     use rustls::pki_types::ServerName;
     use std::net::IpAddr;
+
+    #[test]
+    fn per_ip_connection_and_join_limits_isolate_flooding_sources() {
+        let a: IpAddr = "198.51.100.1".parse().unwrap();
+        let b: IpAddr = "198.51.100.2".parse().unwrap();
+
+        let conns = Arc::new(ConnLimit::default());
+        let mut guards = Vec::new();
+        for _ in 0..MAX_CONNS_PER_IP {
+            guards.push(conns.try_acquire(a).expect("under per-IP conn cap"));
+        }
+        assert!(conns.try_acquire(a).is_none(), "flooding IP hits per-IP conn cap");
+        assert!(conns.try_acquire(b).is_some(), "other IP is unaffected");
+        guards.pop();
+        assert!(conns.try_acquire(a).is_some(), "slot returns on drop");
+
+        let joins = JoinLimit::default();
+        for _ in 0..MAX_JOINS_PER_IP_PER_SEC {
+            assert!(joins.enter(a).is_some());
+        }
+        assert!(joins.enter(a).is_none(), "flooding IP hits per-IP join rate");
+        assert!(joins.enter(b).is_some(), "other IP still enters join");
+    }
+
+    #[tokio::test]
+    async fn stalled_tls_handshake_closes_within_tight_timeout() {
+        let running = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = running.local_addr().unwrap();
+        let state =
+            State::new(super::super::Server::try_from("127.0.0.1:443".to_string()).unwrap(), None, false).unwrap();
+        let (tls, _) = server_tls(&state).unwrap();
+        let shared = Arc::new(Shared {
+            path: std::path::PathBuf::new(),
+            state: Mutex::new(state),
+            hints: Default::default(),
+            updates: tokio::sync::watch::channel(()).0,
+            join_limit: Default::default(),
+            relay_off: false,
+        });
+        let relay = RelayService::new(
+            Handlers::default(),
+            Default::default(),
+            None,
+            iroh_relay::KeyCache::new(16),
+            shared.clone(),
+            Arc::new(Metrics::default()),
+        );
+        let conns = Arc::new(ConnLimit::default());
+        let client = tokio::spawn(async move {
+            let _stream = TcpStream::connect(addr).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let (stream, peer) = running.accept().await.unwrap();
+        let ip = peer.ip().to_canonical();
+        let guard = conns.try_acquire(ip).unwrap();
+        let start = Instant::now();
+        connection(stream, ip, guard, shared, relay, acceptor(&tls)).await;
+        assert!(start.elapsed() < Duration::from_secs(4), "TLS timeout took {:?}", start.elapsed());
+        client.abort();
+    }
 
     #[test]
     fn privileged_port_permission_denied_explains_how_to_fix() {
