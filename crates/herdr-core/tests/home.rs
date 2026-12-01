@@ -333,8 +333,9 @@ fn cores_attach_from_cached_direct_hints_and_lose_access_on_removal() {
     let a_state = a.root.join("state/herdr-core/test");
     let b_state = b.root.join("state/herdr-core/test");
     eventually(Duration::from_secs(8), || {
-        let cache: Value = serde_json::from_slice(&std::fs::read(a_state.join("home-member.json")).unwrap()).unwrap();
-        cache["snapshot"]["hints"][key].as_array().is_some_and(|hints| !hints.is_empty())
+        let Ok(bytes) = std::fs::read(a_state.join("home-hints.json")) else { return false };
+        let cache: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        cache[key].as_array().is_some_and(|hints| !hints.is_empty())
     });
     let port = std::fs::read(b_state.join("home-udp.json")).unwrap();
     home.0.json(&["home", "stop"]);
@@ -863,8 +864,15 @@ fn a_sandbox_accepts_only_selected_members_and_expires_with_home_offline() {
     eventually(Duration::from_secs(4), || machine(&desk, "box")["state"] == "connected");
     assert!(machine(&phone, "box").is_null());
     assert_eq!(box_core.json(&["machine", "ls"])["machines"], json!([]));
-    // Hints are scoped to reachable peers: sandbox never learns phone's addresses, and phone never learns sandbox's.
-    let box_hints = load(&box_core, "state/herdr-core/test/home-member.json")["snapshot"]["hints"].clone();
+    // Hints are scoped to reachable peers and stored separately from home-member.json.
+    eventually(Duration::from_secs(5), || {
+        let Ok(bytes) = std::fs::read(box_core.root.join("state/herdr-core/test/home-hints.json")) else {
+            return false;
+        };
+        let hints: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        hints.get(desk_joined["key"].as_str().unwrap()).is_some()
+    });
+    let box_hints = load(&box_core, "state/herdr-core/test/home-hints.json");
     assert!(
         box_hints.get(phone_joined["key"].as_str().unwrap()).is_none(),
         "sandbox got unreachable peer hint: {box_hints}"
@@ -873,7 +881,7 @@ fn a_sandbox_accepts_only_selected_members_and_expires_with_home_offline() {
         box_hints.get(desk_joined["key"].as_str().unwrap()).is_some(),
         "sandbox missing allowed peer hint: {box_hints}"
     );
-    let phone_hints = load(&phone, "state/herdr-core/test/home-member.json")["snapshot"]["hints"].clone();
+    let phone_hints = load(&phone, "state/herdr-core/test/home-hints.json");
     assert!(
         phone_hints.get(box_joined["key"].as_str().unwrap()).is_none(),
         "phone got unreachable sandbox hint: {phone_hints}"
@@ -886,6 +894,11 @@ fn a_sandbox_accepts_only_selected_members_and_expires_with_home_offline() {
     viewer.until("sandbox to expire without Home online", |viewer| viewer.closed.is_some());
     assert!(machine(&desk, "box").is_null());
     assert!(box_core.hc(&["get", terminal["address"].as_str().unwrap()]).status.success());
+    // The expired sandbox stops retrying and reports removed even with the Home offline.
+    eventually(Duration::from_secs(5), || {
+        let st = box_core.json(&["home", "status"]);
+        st["removed"] == true && st["control"] == "removed"
+    });
 }
 
 #[test]
@@ -898,10 +911,11 @@ fn local_block_survives_restart_and_can_be_cleared_offline() {
     eventually(Duration::from_secs(5), || machine(&desk, "boat")["state"] == "connected");
     eventually(Duration::from_secs(5), || {
         [(&desk, &boat_key), (&boat, &desk_key)].into_iter().all(|(session, joined)| {
-            load(session, "state/herdr-core/test/home-member.json")["snapshot"]["hints"]
-                [joined["key"].as_str().unwrap()]
-            .as_array()
-            .is_some_and(|hints| !hints.is_empty())
+            let Ok(bytes) = std::fs::read(session.root.join("state/herdr-core/test/home-hints.json")) else {
+                return false;
+            };
+            let hints: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            hints[joined["key"].as_str().unwrap()].as_array().is_some_and(|addrs| !addrs.is_empty())
         })
     });
     home.0.json(&["home", "stop"]);

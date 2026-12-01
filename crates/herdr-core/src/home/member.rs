@@ -57,12 +57,30 @@ fn notify_core(paths: &Paths) -> io::Result<()> {
     Ok(())
 }
 
-fn save_local(path: &Path, data: &Local, sync: bool) -> io::Result<()> {
-    let bytes = serde_json::to_vec(data)?;
-    if sync { write_secret(path, &bytes) } else { write_secret_nosync(path, &bytes) }
+fn save_local(path: &Path, data: &Local) -> io::Result<()> {
+    write_secret(path, &serde_json::to_vec(data)?)
 }
 
-async fn save_current(paths: &Paths, data: &Local, sync: bool) -> io::Result<()> {
+fn load_hints(paths: &Paths) -> Hints {
+    let path = paths.state.join("home-hints.json");
+    match read_state::<Hints>(&path) {
+        Ok(hints) => hints,
+        Err(err) => {
+            eprintln!("core: ignoring unreadable {}: {err}", path.display());
+            Hints::default()
+        }
+    }
+}
+
+fn save_hints(paths: &Paths, hints: &Hints) {
+    if let Ok(bytes) = serde_json::to_vec(hints)
+        && let Err(err) = write_secret_nosync(&paths.state.join("home-hints.json"), &bytes)
+    {
+        eprintln!("core: cannot cache Home hints: {err}");
+    }
+}
+
+async fn save_current(paths: &Paths, data: &Local) -> io::Result<()> {
     let _lock = loop {
         if let Some(lock) = join_lock(paths)? {
             break lock;
@@ -78,7 +96,7 @@ async fn save_current(paths: &Paths, data: &Local, sync: bool) -> io::Result<()>
     if let (Some(next), Some(previous)) = (&data.snapshot, &current.snapshot) {
         next.book.verify_update(data.home.key, &previous.book)?;
     }
-    save_local(&path, data, sync)
+    save_local(&path, data)
 }
 
 fn join_lock(paths: &Paths) -> io::Result<Option<std::fs::File>> {
@@ -149,13 +167,17 @@ pub(super) fn designate(
     let key = SecretKey::from_bytes(&local.key).public();
     let member = Member { key, name: info.name.clone(), core: Some(info), policy: Default::default() };
     let mut snapshot = record(member)?;
+    let cached_hints = load_hints(paths);
     if let Some(previous) = local.snapshot {
         let book = snapshot.book.verify_update(addr.key, &previous.book)?;
+        merge_hints(&mut snapshot.hints, &cached_hints, &book, key);
         merge_hints(&mut snapshot.hints, &previous.hints, &book, key);
     }
+    save_hints(paths, &snapshot.hints);
+    snapshot.hints.clear();
     local.home = addr.clone();
     local.snapshot = Some(snapshot);
-    save_local(&file, &local, true)?;
+    save_local(&file, &local)?;
     drop(_lock);
     notify_core(paths)
 }
@@ -233,7 +255,7 @@ pub(super) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Valu
     }
     let addr = invite.home.clone();
     if local.snapshot.is_none() {
-        save_local(&file, &local, true)?;
+        save_local(&file, &local)?;
     }
     if enrolled
         .as_ref()
@@ -244,18 +266,22 @@ pub(super) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Valu
     let member = enrolled.unwrap_or(Member { key: key.public(), name, core, policy: Default::default() });
     let request = Enroll::new(invite, member, &key)?;
     let mut snapshot = service::runtime()?.block_on(service::enroll(&addr, request))?;
+    let cached_hints = load_hints(paths);
     let book = if let Some(previous) = &local.snapshot {
         let book = snapshot.book.verify_update(addr.key, &previous.book)?;
+        merge_hints(&mut snapshot.hints, &cached_hints, &book, key.public());
         merge_hints(&mut snapshot.hints, &previous.hints, &book, key.public());
         book
     } else {
         snapshot.book.verify(addr.key)?
     };
     let member = book.members.get(&key.public()).ok_or_else(|| error("Home did not enroll this key"))?;
+    save_hints(paths, &snapshot.hints);
+    snapshot.hints.clear();
     local.home = book.home.filter(|home| home.identity_matches(&addr)).unwrap_or(addr);
     local.request_id = request_id;
     local.snapshot = Some(snapshot);
-    save_local(&file, &local, true)?;
+    save_local(&file, &local)?;
     drop(_lock);
     if !args.client {
         notify_core(paths)?;
@@ -525,8 +551,12 @@ impl Home {
                 local.home = addr.clone();
             }
             self.apply(core, book, snapshot.hints.clone());
-            local.snapshot = Some(snapshot);
-            save_current(&core.paths, local, book_changed).await?;
+            save_hints(&core.paths, &snapshot.hints);
+            if book_changed {
+                snapshot.hints.clear();
+                local.snapshot = Some(snapshot);
+                save_current(&core.paths, local).await?;
+            }
         }
         Ok(removed)
     }
@@ -536,16 +566,24 @@ impl Home {
         receipt.verify(local.home.key, self.endpoint.id(), revision)?;
         self.apply(core, Book::default(), Hints::default());
         local.revoked = Some(receipt);
-        save_current(&core.paths, local, true).await
+        save_current(&core.paths, local).await
     }
 
-    async fn expiry(&self, core: &Arc<Core>) -> ! {
+    async fn expiry(&self, core: &Arc<Core>) {
         let mut checked = 0;
+        let me = self.endpoint.id();
         loop {
             // Create the waiter before reading the view so notify_waiters covers changes before its first poll.
             let changed = self.link_changed.notified();
             let now = clock();
-            let deadline = self.view.lock().unwrap().book.next_expiry(checked);
+            let (own_live, deadline) = {
+                let view = self.view.lock().unwrap();
+                let own_live = view.book.members.get(&me).is_some_and(|member| member.policy.live(now));
+                (own_live, view.book.next_expiry(checked))
+            };
+            if !own_live {
+                return;
+            }
             tokio::select! {
                 _ = changed => {},
                 _ = book::until_expiry(deadline, now) => {
@@ -745,7 +783,7 @@ pub(super) fn leave_offline(paths: &Paths) -> io::Result<bool> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => false,
         Err(err) => return Err(err),
     };
-    for extra in ["home-blocked.json", "home-udp.json"] {
+    for extra in ["home-blocked.json", "home-udp.json", "home-hints.json"] {
         match std::fs::remove_file(paths.state.join(extra)) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -830,7 +868,7 @@ async fn run(
         receipt.verify(local.home.key, key.public(), book.revision).map_err(RunError::Permanent)?;
         return Err(RunError::Permanent(removed_error()));
     }
-    let Some(member) = book.members.get(&key.public()) else {
+    let Some(member) = book.members.get(&key.public()).filter(|member| member.policy.live(clock())) else {
         return Err(RunError::Permanent(removed_error()));
     };
     if member.core.as_ref().is_none_or(|info| info.id != core.info.id) {
@@ -868,9 +906,11 @@ async fn run(
         control_connected: AtomicBool::new(false),
         instance: SecretKey::generate().to_bytes(),
     });
+    let mut initial_hints = load_hints(&core.paths);
+    merge_hints(&mut initial_hints, &snapshot.hints, &book, key.public());
     *core.home.lock().unwrap() = Some(home.clone());
     *retry_backoff = Duration::from_secs(1);
-    home.apply(core, book, snapshot.hints.clone());
+    home.apply(core, book, initial_hints);
     let follow = async {
         let mut backoff = Duration::from_secs(1);
         loop {
@@ -894,7 +934,7 @@ async fn run(
     let result = tokio::select! {
         result = follow => result,
         result = changes.changed() => Ok(result.is_ok()),
-        _ = home.expiry(core) => unreachable!(),
+        _ = home.expiry(core) => Err(RunError::Permanent(removed_error())),
         _ = net::watch_network(&home.endpoint) => unreachable!(),
         _ = home.clone().accept(core.clone()) => Err(RunError::Transient(error("Home endpoint stopped accepting"))),
     };
