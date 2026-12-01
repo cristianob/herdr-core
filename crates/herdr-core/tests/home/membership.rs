@@ -435,4 +435,19 @@ fn join_supports_code_arg_ssh_target_and_tty_enter_prompt() {
             && tty_joiner.json(&["home", "status"])["name"] == "ttybox"
             && common::text(&tty_joiner, term).contains("JOIN_OK")
     });
+
+    // 4. `hc home invite` draws a half-block QR code on a TTY, while piped and --json stay unchanged.
+    let piped = home.0.hc(&["home", "invite"]);
+    assert!(piped.status.success(), "{}", String::from_utf8_lossy(&piped.stderr));
+    let piped_json: Value = serde_json::from_slice(&piped.stdout).unwrap();
+    assert!(piped_json["token"].as_str().unwrap().starts_with("herdr-home/0:"), "{piped_json}");
+    let piped_text = String::from_utf8_lossy(&piped.stdout);
+    assert!(!piped_text.contains('▀') && !piped_text.contains('▄') && !piped_text.contains('█'), "{piped_text}");
+
+    let tty_invite = home.0.json(&["run", "--bg", "--", home.0.bin.to_str().unwrap(), "home", "invite"]);
+    let invite_term = tty_invite["address"].as_str().unwrap();
+    eventually(Duration::from_secs(5), || home.0.json(&["get", invite_term])["state"] == "finished");
+    let screen = common::text(&home.0, invite_term);
+    assert!(screen.contains("hc join herdr-home/0:"), "{screen}");
+    assert!(screen.contains('▀') || screen.contains('▄') || screen.contains('█'), "expected QR on TTY: {screen}");
 }

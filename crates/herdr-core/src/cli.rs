@@ -376,7 +376,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             let human = if let Some(member) = removal {
                 format!("Removed {member} from Home.")
             } else {
-                home_output(&value, !restricted_invite)
+                home_output(&value, !restricted_invite, std::io::stdout().is_terminal())
             };
             Out { json: value, human }
         }));
@@ -712,13 +712,18 @@ fn format_inbound(policy: &Value, inbound_names: Option<&Value>) -> String {
 }
 
 /// A request as the JSON the API takes.
-fn home_output(value: &Value, show_ssh_invite: bool) -> String {
+fn home_output(value: &Value, show_ssh_invite: bool, tty: bool) -> String {
     if let Some(token) = value["token"].as_str() {
-        if !show_ssh_invite {
-            return format!("Run on the other device:\n  hc join {token}");
+        let mut out = format!("Run on the other device:\n  hc join {token}");
+        if show_ssh_invite {
+            let host = crate::platform::hostname();
+            out.push_str(&format!("\n\nOr over SSH:\n  hc join {host}"));
         }
-        let host = crate::platform::hostname();
-        return format!("Run on the other device:\n  hc join {token}\n\nOr over SSH:\n  hc join {host}");
+        if tty && let Some(qr) = render_qr(token, std::env::var_os("NO_COLOR").is_none()) {
+            out.push_str("\n\n");
+            out.push_str(&qr);
+        }
+        return out;
     }
     if let Some(address) = value["listening"].as_str() {
         let mut human = format!("Home is listening on {address}.");

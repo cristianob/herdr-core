@@ -14,7 +14,7 @@ fn home_output_shows_member_names_access_online_and_linger_warning() {
          "policy": {"inbound": {"selected": ["hex"]}, "expires_at": 100, "outbound_off": true},
          "inbound_names": ["boat"]}
     ]});
-    let shown = home_output(&list, true);
+    let shown = home_output(&list, true, false);
     assert!(
         shown.contains("boat")
             && shown.contains("(core)")
@@ -29,7 +29,7 @@ fn home_output_shows_member_names_access_online_and_linger_warning() {
     );
     let access_nobody = json!({"member": {"name": "sandbox"}, "policy": {"inbound": "nobody", "outbound_off": true}});
     assert_eq!(
-        home_output(&access_nobody, true),
+        home_output(&access_nobody, true, false),
         "sandbox can receive connections from nobody. Outbound access is off."
     );
     let access_names = home_output(
@@ -39,6 +39,7 @@ fn home_output_shows_member_names_access_online_and_linger_warning() {
             "inbound_names": ["desk", "phone"],
         }),
         true,
+        false,
     );
     assert_eq!(access_names, "box can receive connections from desk, phone. Outbound access is off.");
     let init = home_output(
@@ -48,13 +49,31 @@ fn home_output_shows_member_names_access_online_and_linger_warning() {
             "logout_linger_user": "alice",
         }),
         true,
+        false,
     );
     assert!(init.contains("warning:") && init.contains("sudo loginctl enable-linger -- alice"), "{init}");
-    let invite = home_output(&json!({"token": "herdr-home/0:abc", "expires_in_secs": 600}), true);
+    let invite_val = json!({"token": "herdr-home/0:abc", "expires_in_secs": 600});
     let host = crate::platform::hostname();
-    assert!(invite.contains("hc join herdr-home/0:abc") && invite.contains(&format!("hc join {host}")), "{invite}");
-    let temp_invite = home_output(&json!({"token": "herdr-home/0:abc", "expires_in_secs": 600}), false);
-    assert!(temp_invite.contains("hc join herdr-home/0:abc") && !temp_invite.contains("Or over SSH"), "{temp_invite}");
+    let piped = home_output(&invite_val, true, false);
+    assert!(piped.contains("hc join herdr-home/0:abc") && piped.contains(&format!("hc join {host}")), "{piped}");
+    assert!(!piped.contains('▀') && !piped.contains('▄') && !piped.contains('█'), "piped invite must not draw QR");
+    let tty = home_output(&invite_val, true, true);
+    assert!(tty.contains("hc join herdr-home/0:abc") && tty.contains(&format!("hc join {host}")));
+    assert!(tty.contains('▀') || tty.contains('▄') || tty.contains('█'), "tty invite must include QR");
+    let temp_invite = home_output(&invite_val, false, true);
+    assert!(temp_invite.contains("hc join herdr-home/0:abc") && !temp_invite.contains("Or over SSH"));
+    assert!(temp_invite.contains('▀') || temp_invite.contains('▄') || temp_invite.contains('█'));
+
+    let qr_color = render_qr("herdr-home/0:abc", true).unwrap();
+    let qr_plain = render_qr("herdr-home/0:abc", false).unwrap();
+    let color_lines: Vec<_> = qr_color.lines().collect();
+    let plain_lines: Vec<_> = qr_plain.lines().collect();
+    assert_eq!(color_lines.len(), plain_lines.len());
+    // Quiet zone top row is all light: spaces in black-on-white ANSI, full blocks in inverted plain mode.
+    assert!(color_lines[0].starts_with("\x1b[30;107m ") && color_lines[0].ends_with("\x1b[0m"));
+    assert!(plain_lines[0].chars().all(|c| c == '█'));
+    let row_width = plain_lines[0].chars().count();
+    assert!(plain_lines.iter().all(|l| l.chars().count() == row_width), "all QR rows must have equal width");
 }
 
 #[test]
