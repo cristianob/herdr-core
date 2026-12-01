@@ -240,43 +240,33 @@ fn init(location: &Location, file: &Path, opts: InitOpts) -> io::Result<Value> {
     if qad_port == Some(0) {
         return Err(error("the UDP port must be nonzero"));
     }
-    let any_flag = ip.is_some() || host.is_some() || port.is_some() || qad_port.is_some() || relay_off || relay_on;
     platform::private_dir(&location.state)?;
     platform::private_dir(location.socket.parent().expect("socket has a parent"))?;
     let _init = lock_file(location.state.join("init.lock"))?;
     let (mut state, server, qad_port, relay_off, fresh) = match std::fs::read(file) {
         Ok(bytes) => {
             let saved = serde_json::from_slice::<State>(&bytes)?;
-            if !any_flag {
-                let addr = saved.addr.clone();
-                (saved, addr.server, addr.qad, addr.relay_off, false)
-            } else if readdress {
-                let req_host =
-                    host.or_else(|| ip.map(|ip| ip.to_string())).unwrap_or_else(|| saved.addr.server.host.clone());
-                let req_port = port.unwrap_or(saved.addr.server.port);
-                let req_server = Server::new(req_host, req_port)?;
-                let req_relay_off = if relay_off {
-                    true
-                } else if relay_on || qad_port.is_some() {
-                    false
-                } else {
-                    saved.addr.relay_off
-                };
-                let req_qad = if req_relay_off { None } else { qad_port.or(saved.addr.qad) };
-                (saved, req_server, req_qad, req_relay_off, false)
+            let req_host =
+                host.or_else(|| ip.map(|ip| ip.to_string())).unwrap_or_else(|| saved.addr.server.host.clone());
+            let req_port = port.unwrap_or(saved.addr.server.port);
+            let req_server = Server::new(req_host, req_port)?;
+            let req_relay_off = if relay_off {
+                true
+            } else if relay_on || qad_port.is_some() {
+                false
             } else {
-                let req_host =
-                    host.or_else(|| ip.map(|ip| ip.to_string())).unwrap_or_else(|| saved.addr.server.host.clone());
-                let req_port = port.unwrap_or(443);
-                let req_server = Server::new(req_host, req_port)?;
+                saved.addr.relay_off
+            };
+            let req_qad = if req_relay_off { None } else { qad_port.or(saved.addr.qad) };
+            if !readdress {
                 let mut diffs = Vec::new();
                 if saved.addr.server != req_server {
                     diffs.push("address");
                 }
-                if saved.addr.qad != qad_port {
+                if saved.addr.qad != req_qad {
                     diffs.push("qad-port");
                 }
-                if saved.addr.relay_off != relay_off {
+                if saved.addr.relay_off != req_relay_off {
                     diffs.push("relay mode");
                 }
                 if !diffs.is_empty() {
@@ -286,8 +276,8 @@ fn init(location: &Location, file: &Path, opts: InitOpts) -> io::Result<Value> {
                         diffs.join(" and ")
                     )));
                 }
-                (saved, req_server, qad_port, relay_off, false)
             }
+            (saved, req_server, req_qad, req_relay_off, false)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let host = host.or_else(|| ip.map(|ip| ip.to_string())).ok_or_else(|| error("give --host or --ip"))?;

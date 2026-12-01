@@ -171,7 +171,6 @@ pub(super) fn designate(
     if let Some(previous) = local.snapshot {
         let book = snapshot.book.verify_update(addr.key, &previous.book)?;
         merge_hints(&mut snapshot.hints, &cached_hints, &book, key);
-        merge_hints(&mut snapshot.hints, &previous.hints, &book, key);
     }
     save_hints(paths, &snapshot.hints);
     snapshot.hints.clear();
@@ -270,7 +269,6 @@ pub(super) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Valu
     let book = if let Some(previous) = &local.snapshot {
         let book = snapshot.book.verify_update(addr.key, &previous.book)?;
         merge_hints(&mut snapshot.hints, &cached_hints, &book, key.public());
-        merge_hints(&mut snapshot.hints, &previous.hints, &book, key.public());
         book
     } else {
         snapshot.book.verify(addr.key)?
@@ -928,7 +926,7 @@ async fn run(
         instance: SecretKey::generate().to_bytes(),
     });
     let mut initial_hints = load_hints(&core.paths);
-    merge_hints(&mut initial_hints, &snapshot.hints, &book, key.public());
+    merge_hints(&mut initial_hints, &Hints::default(), &book, key.public());
     *core.home.lock().unwrap() = Some(home.clone());
     *retry_backoff = Duration::from_secs(1);
     home.apply(core, book, initial_hints);

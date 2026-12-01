@@ -216,14 +216,14 @@ fn a_new_address_preserves_home_and_member_keys() {
     let joined = join(&member, &home.invite(), &["--name", "boat"]);
     let original = home.state();
     home.0.json(&["home", "stop"]);
-    // Omitting --port or changing host without --readdress must never silently readdress.
-    let (_, refused_default_port) = home.0.err(&["home", "init", "--ip", "127.0.0.1"]);
-    assert!(refused_default_port["error"]["message"].as_str().unwrap().contains("--readdress"));
+    // Changing port or host without --readdress must never silently readdress.
     let port = free_port();
+    let (_, refused_port) = home.0.err(&["home", "init", "--port", &port]);
+    assert!(refused_port["error"]["message"].as_str().unwrap().contains("--readdress"));
     let (_, refused_readdress) = home.0.err(&["home", "init", "--host", "localhost", "--port", &port]);
     assert!(refused_readdress["error"]["message"].as_str().unwrap().contains("--readdress"));
-    // No address flags restarts the saved Home unchanged.
-    let restarted = home.0.json(&["home", "init"]);
+    // No flags (or matching --ip alone) restarts the saved Home unchanged.
+    let restarted = home.0.json(&["home", "init", "--ip", "127.0.0.1"]);
     assert_eq!(restarted["listening"], original["addr"]["server"]);
     assert_eq!(home.state()["addr"]["server"], original["addr"]["server"]);
     home.0.json(&["home", "stop"]);
@@ -248,8 +248,9 @@ fn readdress_keeps_saved_relay_mode_and_qad_port_and_refusal_names_what_differs(
     let (_, port) = server.rsplit_once(':').unwrap();
     home.0.json(&["home", "stop"]);
 
-    // Same ip & port without --qad-port must explain that qad-port differs.
-    let (_, err) = home.0.err(&["home", "init", "--ip", "127.0.0.1", "--port", port]);
+    // Passing a different --qad-port without --readdress explains that qad-port differs.
+    let other_qad = if qad_port == 65535 { qad_port - 1 } else { qad_port + 1 }.to_string();
+    let (_, err) = home.0.err(&["home", "init", "--ip", "127.0.0.1", "--port", port, "--qad-port", &other_qad]);
     let msg = err["error"]["message"].as_str().unwrap();
     assert!(msg.contains("qad-port"), "{msg}");
 
@@ -265,7 +266,7 @@ fn readdress_keeps_saved_relay_mode_and_qad_port_and_refusal_names_what_differs(
     assert_eq!(moved_off["relay_off"], true);
     assert_eq!(moved_off["qad_port"], Value::Null);
     home.0.json(&["home", "stop"]);
-    let (_, relay_diff) = home.0.err(&["home", "init", "--host", "localhost", "--port", port]);
+    let (_, relay_diff) = home.0.err(&["home", "init", "--relay-on"]);
     assert!(relay_diff["error"]["message"].as_str().unwrap().contains("relay mode"), "{relay_diff}");
     let still_off = home.0.json(&["home", "init", "--readdress", "--ip", "127.0.0.1"]);
     assert_eq!(still_off["relay_off"], true);
