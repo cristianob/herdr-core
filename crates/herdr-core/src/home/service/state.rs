@@ -1,0 +1,634 @@
+use super::{InviteArgs, Outbound, https};
+use crate::home::book::{
+    self, Book, Control, Enroll, Hints, HomeAddr, Inbound, Invite, Policy, RemovalProbe, Revocation, Server,
+    SignedBook, Snapshot, clock,
+};
+use crate::home::net::{self, error};
+use crate::paths::{Paths, write_secret};
+use crate::platform;
+use iroh::{EndpointId, SecretKey};
+use iroh_relay::server::{Access, AccessControl, ClientRequest};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+pub(super) const HINT_MIN_INTERVAL: Duration = Duration::from_secs(3);
+pub(super) const EXPIRED_TOMBSTONE_GRACE: u64 = 86_400;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct State {
+    pub(super) addr: HomeAddr,
+    pub(super) key: [u8; 32],
+    pub(super) cert: Vec<u8>,
+    pub(super) ca: Vec<u8>,
+    pub(super) leaf_key: Vec<u8>,
+    pub(super) ca_key: Vec<u8>,
+    pub(super) leaf_expires_at: u64,
+    pub(super) book: Book,
+    pub(super) invites: BTreeMap<String, Redemption>,
+    #[serde(default)]
+    pub(super) revoked: BTreeSet<EndpointId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) expired_revoked: BTreeMap<EndpointId, u64>,
+    #[serde(default)]
+    pub(super) designated: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Redemption {
+    pub(super) deadline: u64,
+    pub(super) used_by: Option<EndpointId>,
+    #[serde(default)]
+    pub(super) inbound: Inbound,
+    #[serde(default)]
+    pub(super) ttl: Option<u64>,
+}
+
+pub(super) struct Shared {
+    pub(super) path: PathBuf,
+    pub(super) state: Mutex<State>,
+    pub(super) signed_book: Mutex<Option<(u64, SignedBook)>>,
+    pub(super) hints: Mutex<Hints>,
+    pub(super) hint_times: Mutex<BTreeMap<EndpointId, std::time::Instant>>,
+    pub(super) online: Mutex<BTreeMap<EndpointId, usize>>,
+    pub(super) updates: tokio::sync::watch::Sender<()>,
+    pub(super) join_limit: https::JoinLimit,
+    pub(super) relay_off: bool,
+}
+
+impl Shared {
+    pub(super) fn new(path: PathBuf, state: State) -> Self {
+        let relay_off = state.addr.relay_off;
+        Self {
+            path,
+            state: Mutex::new(state),
+            signed_book: Mutex::new(None),
+            hints: Default::default(),
+            hint_times: Default::default(),
+            online: Default::default(),
+            updates: tokio::sync::watch::channel(()).0,
+            join_limit: Default::default(),
+            relay_off,
+        }
+    }
+}
+
+struct OnlineGuard<'a> {
+    online: &'a Mutex<BTreeMap<EndpointId, usize>>,
+    id: EndpointId,
+}
+
+impl<'a> OnlineGuard<'a> {
+    fn enter(online: &'a Mutex<BTreeMap<EndpointId, usize>>, id: EndpointId) -> Self {
+        *online.lock().unwrap_or_else(|p| p.into_inner()).entry(id).or_insert(0) += 1;
+        Self { online, id }
+    }
+}
+
+impl Drop for OnlineGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self.online.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = map.get_mut(&self.id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.id);
+            }
+        }
+    }
+}
+
+pub(super) fn inbound_names(book: &Book, policy: &Policy) -> Option<Vec<String>> {
+    match &policy.inbound {
+        Inbound::Selected(keys) => Some(
+            keys.iter()
+                .map(|key| book.members.get(key).map_or_else(|| key.to_string(), |member| member.name.clone()))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Home").field("path", &self.path).finish()
+    }
+}
+
+impl AccessControl for Shared {
+    async fn on_connect(&self, request: &ClientRequest) -> Access {
+        let id = request.endpoint_id();
+        let state = self.lock();
+        if id == state.addr.key || state.book.members.get(&id).is_some_and(|m| m.policy.live(clock())) {
+            Access::Allow
+        } else {
+            let reason = state.revoked.contains(&id).then(|| "Home membership removed".into());
+            Access::Deny { reason }
+        }
+    }
+}
+
+fn token_hash(token: &str) -> String {
+    book::hash(token).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+impl Shared {
+    pub(super) fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn signed_book(&self, state: &State) -> io::Result<SignedBook> {
+        let mut cache = self.signed_book.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((revision, book)) = cache.as_ref()
+            && *revision == state.book.revision
+        {
+            return Ok(book.clone());
+        }
+        let signed = SignedBook::new(&state.book, &SecretKey::from_bytes(&state.key))?;
+        *cache = Some((state.book.revision, signed.clone()));
+        Ok(signed)
+    }
+
+    pub(super) fn filtered_hints(&self, book: &Book, recipient: EndpointId, now: u64) -> Hints {
+        self.hints
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|&(&peer, _)| book.allows(recipient, peer, now) || book.allows(peer, recipient, now))
+            .map(|(peer, addrs)| (*peer, addrs.clone()))
+            .collect()
+    }
+
+    fn snapshot(&self, state: &State, recipient: EndpointId) -> io::Result<Snapshot> {
+        Ok(Snapshot { book: self.signed_book(state)?, hints: self.filtered_hints(&state.book, recipient, clock()) })
+    }
+
+    pub(super) fn hint_wait(&self, id: EndpointId, interval: Duration) -> Option<Duration> {
+        let times = self.hint_times.lock().unwrap_or_else(|p| p.into_inner());
+        let last = times.get(&id)?;
+        interval.checked_sub(last.elapsed()).filter(|d| !d.is_zero())
+    }
+
+    pub(super) fn invite(&self, args: InviteArgs) -> io::Result<Value> {
+        if args.temp != args.ttl.is_some() || args.ttl == Some(0) {
+            return Err(error("give --temp and --ttl together"));
+        }
+        let token = format!("{}{}", platform::random_hex(), platform::random_hex());
+        let mut state = self.lock();
+        let now = clock();
+        let mut next = state.clone();
+        next.invites.retain(|_, value| value.deadline > now);
+        next.prune_expired_tombstones(now, EXPIRED_TOMBSTONE_GRACE);
+        let inbound = inbound(&state.book, &args.inbound)?.unwrap_or_default();
+        next.invites
+            .insert(token_hash(&token), Redemption { deadline: now + 600, used_by: None, ttl: args.ttl, inbound });
+        self.persist(&mut state, next)?;
+        let payload = Invite { home: state.addr.clone(), token }.encode()?;
+        Ok(json!({"token": payload, "expires_in_secs": 600}))
+    }
+
+    pub(super) fn enroll(&self, enroll: Enroll) -> io::Result<(Snapshot, Option<EndpointId>)> {
+        let mut state = self.lock();
+        let token = token_hash(&enroll.token);
+        let redemption = state
+            .invites
+            .get(&token)
+            .filter(|invite| invite.deadline > clock())
+            .ok_or_else(|| error("invitation is invalid or expired"))?;
+        enroll.verify(state.addr.key)?;
+        let mut member = enroll.member;
+        if state.revoked.contains(&member.key) {
+            return Err(crate::home::removed_error());
+        }
+        if let Some(key) = redemption.used_by {
+            return if key == member.key && state.book.members.get(&key).is_some_and(|m| m.policy.live(clock())) {
+                Ok((self.snapshot(&state, member.key)?, None))
+            } else {
+                Err(error("invitation has already been used"))
+            };
+        }
+        crate::addr::check_name(&member.name).map_err(|e| error(e.message))?;
+        if member.key == state.addr.key {
+            return Err(error("the Home key cannot join as a member"));
+        }
+        if let Some(existing) = state.book.members.get(&member.key) {
+            if existing.core.as_ref().map(|core| &core.id) != member.core.as_ref().map(|core| &core.id)
+                || !existing.policy.live(clock())
+            {
+                return Err(error("this key already belongs to the Home"));
+            }
+            let mut next = state.clone();
+            next.invites.get_mut(&token).unwrap().used_by = Some(member.key);
+            self.persist(&mut state, next)?;
+            return Ok((self.snapshot(&state, member.key)?, None));
+        }
+        if let Some(core) = &member.core {
+            crate::addr::check_name(&core.name).map_err(|e| error(e.message))?;
+            if core.id.len() != 32 || !core.id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(error("invalid core id"));
+            }
+        }
+        let replaced = member.core.as_ref().and_then(|core| {
+            state
+                .book
+                .members
+                .values()
+                .find(|m| m.core.as_ref().is_some_and(|existing| existing.id == core.id))
+                .map(|m| m.key)
+        });
+        if state.book.members.values().any(|m| Some(m.key) != replaced && m.name == member.name) {
+            return Err(error("a Home member already uses that name"));
+        }
+        if state.book.members.len() - usize::from(replaced.is_some()) >= 128 {
+            return Err(error("Home has reached its member limit"));
+        }
+        if redemption.ttl.is_some() && member.core.is_none() {
+            return Err(error("a sandbox invitation requires a core"));
+        }
+        let now = clock();
+        member.policy = Policy {
+            expires_at: redemption.ttl.map(|ttl| now.saturating_add(ttl)),
+            outbound_off: redemption.ttl.is_some(),
+            inbound: redemption.inbound.clone(),
+        };
+        let member_key = member.key;
+        let mut next = state.clone();
+        if let Some(old_key) = replaced {
+            if let Some(exp) = next.book.members.get(&old_key).and_then(|m| m.policy.expires_at) {
+                next.expired_revoked.insert(old_key, now.max(exp));
+            }
+            next.revoked.insert(old_key);
+            next.book.members.remove(&old_key);
+        }
+        next.prune_expired_tombstones(now, EXPIRED_TOMBSTONE_GRACE);
+        next.invites.get_mut(&token).unwrap().used_by = Some(member_key);
+        next.book.members.insert(member_key, member);
+        next.book.revision += 1;
+        self.persist(&mut state, next)?;
+        if let Some(old_key) = replaced {
+            self.hints.lock().unwrap().remove(&old_key);
+            self.hint_times.lock().unwrap_or_else(|p| p.into_inner()).remove(&old_key);
+        }
+        Ok((self.snapshot(&state, member_key)?, replaced))
+    }
+
+    pub(super) fn remove(&self, member: &str) -> io::Result<EndpointId> {
+        let mut state = self.lock();
+        let key = state.book.key(member).ok_or_else(|| error("no such Home member"))?;
+        self.revoke(&mut state, &[key])?;
+        Ok(key)
+    }
+
+    pub(super) fn removed(&self, probe: RemovalProbe) -> Option<Revocation> {
+        let state = self.lock();
+        if !state.revoked.contains(&probe.key) || !probe.proves_key(state.addr.key) {
+            return None;
+        }
+        Some(state.removal_receipt(probe.key))
+    }
+
+    fn expire(&self) -> io::Result<Vec<EndpointId>> {
+        let mut state = self.lock();
+        let now = clock();
+        let expired: Vec<_> = state.book.members.values().filter(|m| !m.policy.live(now)).map(|m| m.key).collect();
+        if !expired.is_empty() {
+            self.revoke(&mut state, &expired)?;
+        }
+        Ok(expired)
+    }
+
+    pub(super) async fn expire_members(&self, relay: &iroh_relay::server::http_server::RelayService) -> ! {
+        let mut changes = self.updates.subscribe();
+        loop {
+            changes.borrow_and_update();
+            let now = clock();
+            let deadline = {
+                let state = self.lock();
+                state.book.members.values().filter_map(|member| member.policy.expires_at).min()
+            };
+            tokio::select! {
+                _ = changes.changed() => {},
+                _ = book::until_expiry(deadline, now) => match self.expire() {
+                    Ok(keys) => keys.into_iter().for_each(|key| kick_removed(relay, key)),
+                    Err(e) => {
+                        eprintln!("Home: cannot remove expired memberships: {e}");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                },
+            }
+        }
+    }
+
+    pub(super) fn revoke(&self, state: &mut State, keys: &[EndpointId]) -> io::Result<()> {
+        let now = clock();
+        let mut next = state.clone();
+        for key in keys {
+            if let Some(exp) = next.book.members.get(key).and_then(|member| member.policy.expires_at) {
+                next.expired_revoked.insert(*key, now.max(exp));
+            }
+            next.revoked.insert(*key);
+        }
+        next.book.members.retain(|key, _| !keys.contains(key));
+        next.prune_expired_tombstones(now, EXPIRED_TOMBSTONE_GRACE);
+        next.book.revision += 1;
+        self.persist(state, next)?;
+        self.hints.lock().unwrap().retain(|key, _| !keys.contains(key));
+        self.hint_times.lock().unwrap_or_else(|p| p.into_inner()).retain(|key, _| !keys.contains(key));
+        Ok(())
+    }
+
+    pub(super) fn access(&self, member: &str, selectors: &[String], outbound: Option<Outbound>) -> io::Result<Value> {
+        let mut state = self.lock();
+        let key = state.book.key(member).ok_or_else(|| error("no such Home member"))?;
+        let inbound = inbound(&state.book, selectors)?;
+        let mut next = state.clone();
+        let policy = &mut next.book.members.get_mut(&key).unwrap().policy;
+        if let Some(inbound) = inbound {
+            policy.inbound = inbound;
+        }
+        if let Some(outbound) = outbound {
+            if policy.expires_at.is_some() && matches!(outbound, Outbound::On) {
+                return Err(error("sandboxes cannot open terminals on other machines"));
+            }
+            policy.outbound_off = matches!(outbound, Outbound::Off);
+        }
+        if state.book.members[&key].policy != *policy {
+            next.book.revision += 1;
+            self.persist(&mut state, next)?;
+        }
+        let member = &state.book.members[&key];
+        let mut out = json!({"member": member, "policy": member.policy});
+        if let Some(names) = inbound_names(&state.book, &member.policy) {
+            out["inbound_names"] = json!(names);
+        }
+        Ok(out)
+    }
+
+    fn persist(&self, state: &mut State, next: State) -> io::Result<()> {
+        save(&self.path, &next)?;
+        let updated = next.book.revision != state.book.revision;
+        *state = next;
+        if updated {
+            self.updates.send_replace(());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn refresh_leaf(&self, leaf: &https::Leaf) -> io::Result<()> {
+        let (primary, relay_off) = {
+            let state = self.lock();
+            (state.addr.server.clone(), state.addr.relay_off)
+        };
+        let known = net::known_servers(&primary, relay_off).await;
+        let mut state = self.lock();
+        let mut next = state.clone();
+        let pruned = next.prune_expired_tombstones(clock(), EXPIRED_TOMBSTONE_GRACE);
+        let renew = next.set_known(known) || next.renewal_due();
+        if renew {
+            https::issue_leaf(&mut next)?;
+        }
+        if renew || pruned {
+            self.persist(&mut state, next)?;
+            if renew {
+                leaf.reload(&state)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_hints(&self, id: EndpointId, addresses: Vec<SocketAddr>) {
+        let previous = self.hints.lock().unwrap().insert(id, addresses.clone());
+        if previous.as_ref() != Some(&addresses) {
+            self.hint_times.lock().unwrap_or_else(|p| p.into_inner()).insert(id, std::time::Instant::now());
+            self.updates.send_replace(());
+        }
+    }
+
+    pub(super) async fn announce_hints(
+        &self,
+        id: EndpointId,
+        is_core: bool,
+        rx: &mut (impl tokio::io::AsyncRead + Unpin),
+        interval: Duration,
+    ) -> io::Result<()> {
+        let mut pending: Option<Vec<SocketAddr>> = None;
+        let mut flush: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        loop {
+            tokio::select! {
+                read = book::read::<Vec<SocketAddr>>(rx, book::MAX_JOIN) => {
+                    let mut addresses = read?;
+                    addresses.truncate(32);
+                    addresses.sort_unstable();
+                    addresses.dedup();
+                    if !is_core || !self.lock().book.members.contains_key(&id) {
+                        continue;
+                    }
+                    if self.hints.lock().unwrap().get(&id) == Some(&addresses) {
+                        pending = None;
+                        flush = None;
+                        continue;
+                    }
+                    if let Some(wait) = self.hint_wait(id, interval) {
+                        pending = Some(addresses);
+                        if flush.is_none() {
+                            flush = Some(Box::pin(tokio::time::sleep(wait)));
+                        }
+                    } else {
+                        pending = None;
+                        flush = None;
+                        self.publish_hints(id, addresses);
+                    }
+                }
+                _ = async { flush.as_mut().unwrap().await }, if flush.is_some() => {
+                    flush = None;
+                    if let Some(addresses) = pending.take()
+                        && is_core
+                        && self.lock().book.members.contains_key(&id)
+                    {
+                        self.publish_hints(id, addresses);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) async fn control(&self, conn: &iroh::endpoint::Connection) -> io::Result<()> {
+        let id = conn.remote_id();
+        let is_core = {
+            let state = self.lock();
+            if !state.revoked.contains(&id) && !state.book.members.contains_key(&id) {
+                return Err(error("unknown member"));
+            }
+            state.book.members.get(&id).is_some_and(|member| member.core.is_some())
+        };
+        let (mut tx, mut rx) =
+            tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await.map_err(error)?.map_err(error)?;
+        let _online = OnlineGuard::enter(&self.online, id);
+        let announce = self.announce_hints(id, is_core, &mut rx, HINT_MIN_INTERVAL);
+        let push = async {
+            let mut updates = self.updates.subscribe();
+            let mut last_sent: Option<(u64, Hints)> = None;
+            loop {
+                let (message, revision) = {
+                    let state = self.lock();
+                    if state.revoked.contains(&id) {
+                        (Control::Revoked { revoked: state.removal_receipt(id) }, None)
+                    } else {
+                        (Control::Book(self.snapshot(&state, id)?), Some(state.book.revision))
+                    }
+                };
+                match &message {
+                    Control::Book(snapshot)
+                        if revision.is_some()
+                            && last_sent.as_ref() == Some(&(revision.unwrap(), snapshot.hints.clone())) => {}
+                    Control::Book(snapshot) => {
+                        book::write(&mut tx, &message).await?;
+                        last_sent = revision.map(|rev| (rev, snapshot.hints.clone()));
+                    }
+                    Control::Revoked { .. } => {
+                        book::write(&mut tx, &message).await?;
+                        let _ = tx.finish();
+                        let _ = tokio::time::timeout(Duration::from_millis(400), tx.stopped()).await;
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Home membership removed"));
+                    }
+                }
+                updates.changed().await.map_err(error)?;
+            }
+        };
+        tokio::select! { result = announce => result, result = push => result }
+    }
+}
+
+pub(super) fn kick_removed(relay: &iroh_relay::server::http_server::RelayService, key: EndpointId) {
+    let relay = relay.clone();
+    tokio::spawn(async move {
+        // Give the already-authenticated control stream a chance to deliver
+        // the signed receipt. New relay handshakes are denied immediately.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        relay.clients().disconnect(key, None);
+    });
+}
+
+fn inbound(book: &Book, selectors: &[String]) -> io::Result<Option<Inbound>> {
+    Ok(match selectors {
+        [] => None,
+        [one] if one == "everyone" => Some(Inbound::Everyone),
+        [one] if one == "nobody" => Some(Inbound::Nobody),
+        select => Some(Inbound::Selected(
+            select
+                .iter()
+                .map(|name| book.key(name).ok_or_else(|| error(format!("no Home member named {name}"))))
+                .collect::<io::Result<_>>()?,
+        )),
+    })
+}
+
+fn save(path: &Path, state: &State) -> io::Result<()> {
+    write_secret(path, &serde_json::to_vec(state)?)
+}
+
+impl State {
+    pub(super) fn new(server: Server, qad: Option<u16>, relay_off: bool) -> io::Result<Self> {
+        let (ca, ca_key) = https::authority()?;
+        let key = SecretKey::generate();
+        let addr =
+            HomeAddr { server, qad, ca_sha256: book::hash(&ca), key: key.public(), known: Vec::new(), relay_off };
+        let mut state = Self {
+            addr,
+            key: key.to_bytes(),
+            cert: Vec::new(),
+            ca,
+            leaf_key: Vec::new(),
+            ca_key,
+            leaf_expires_at: 0,
+            book: Book::default(),
+            invites: BTreeMap::new(),
+            revoked: BTreeSet::new(),
+            expired_revoked: BTreeMap::new(),
+            designated: None,
+        };
+        https::issue_leaf(&mut state)?;
+        Ok(state)
+    }
+
+    pub(super) fn prune_expired_tombstones(&mut self, now: u64, grace: u64) -> bool {
+        let mut pruned = false;
+        self.expired_revoked.retain(|key, &mut expired_at| {
+            let keep = now.saturating_sub(expired_at) < grace;
+            if !keep {
+                self.revoked.remove(key);
+                pruned = true;
+            }
+            keep
+        });
+        pruned
+    }
+
+    pub(super) fn renewal_due(&self) -> bool {
+        self.leaf_expires_at <= clock() + 7 * 86_400
+    }
+
+    fn removal_receipt(&self, key: EndpointId) -> Revocation {
+        Revocation::new(&SecretKey::from_bytes(&self.key), key, self.book.revision)
+    }
+
+    pub(super) fn set_known(&mut self, known: Vec<Server>) -> bool {
+        self.addr.known = known;
+        if self.book.home.as_ref() == Some(&self.addr) {
+            return false;
+        }
+        self.book.home = Some(self.addr.clone());
+        self.book.revision += 1;
+        true
+    }
+
+    pub(super) fn include_owner(&mut self, path: &Path, paths: &Paths, fresh: bool) -> io::Result<()> {
+        let info = if let Some(id) = &self.designated {
+            match crate::paths::read_state::<Option<crate::api::CoreInfo>>(&paths.state.join("core.json"))? {
+                Some(info) if &info.id == id => info,
+                _ => return save(path, self),
+            }
+        } else if fresh {
+            crate::home::member::core_info(paths)?
+        } else {
+            return save(path, self);
+        };
+        let existing = self
+            .book
+            .members
+            .values()
+            .find(|member| member.core.as_ref().is_some_and(|core| core.id == info.id))
+            .map(|member| member.key);
+        if self.designated.is_some() {
+            let Some(existing_key) = existing else {
+                return save(path, self);
+            };
+            if !crate::home::member::has_key(paths, &self.addr, existing_key)? {
+                self.designated = None;
+                return save(path, self);
+            }
+        }
+        let addr = self.addr.clone();
+        crate::home::member::designate(paths, &addr, info, |member| {
+            if let Some(existing) = existing {
+                if existing != member.key {
+                    return Err(error("the designated core's Home key is missing"));
+                }
+            } else {
+                if self.book.key(&member.name).is_some() {
+                    return Err(error("the designated core's name is already used"));
+                }
+                self.designated = member.core.as_ref().map(|info| info.id.clone());
+                self.book.members.insert(member.key, member);
+                self.book.revision += 1;
+            }
+            save(path, self)?;
+            let book = SignedBook::new(&self.book, &SecretKey::from_bytes(&self.key))?;
+            Ok(Snapshot { book, hints: Hints::default() })
+        })
+    }
+}
