@@ -750,6 +750,26 @@ fn home_output(value: &Value) -> String {
     if let Some(blocked) = value["blocked"].as_bool() {
         return if blocked { "Member blocked." } else { "Member unblocked." }.into();
     }
+    if let Some(joined) = value["joined"].as_bool() {
+        if !joined {
+            return "Not joined to a Home.".into();
+        }
+        let name = value["name"].as_str().unwrap_or("?");
+        let address = value["address"].as_str().unwrap_or("?");
+        let control = value["control"].as_str().unwrap_or("offline");
+        let mut out = format!("Joined Home at {address} as {name} ({control}).");
+        if let Some(blocked) = value["blocked"].as_array().filter(|list| !list.is_empty()) {
+            let names: Vec<&str> = blocked
+                .iter()
+                .filter_map(|m| m["name"].as_str().or_else(|| m["key"].as_str()))
+                .collect();
+            out.push_str(&format!("\nBlocked locally: {}", names.join(", ")));
+        }
+        return out;
+    }
+    if let Some(left) = value["left"].as_bool() {
+        return if left { "Left Home; local terminals are untouched." } else { "Not joined to a Home." }.into();
+    }
     if value["stopped"] == true {
         return "Home stopped.".into();
     }

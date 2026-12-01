@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -97,6 +98,20 @@ pub(super) fn core_info(paths: &Paths) -> io::Result<crate::api::CoreInfo> {
     Ok(serde_json::from_value(hello["core"].clone())?)
 }
 
+fn is_live_local(local: &Local) -> bool {
+    if local.revoked.is_some() {
+        return false;
+    }
+    let Some(snapshot) = &local.snapshot else {
+        return false;
+    };
+    let Ok(book) = snapshot.book.verify(local.home.key) else {
+        return false;
+    };
+    let key = SecretKey::from_bytes(&local.key).public();
+    book.members.get(&key).is_some_and(|member| member.policy.live(clock()))
+}
+
 pub(super) fn designate(
     paths: &Paths,
     addr: &HomeAddr,
@@ -107,8 +122,10 @@ pub(super) fn designate(
     let _lock = join_lock(paths)?.ok_or_else(|| error("another join is running"))?;
     let file = paths.state.join("home-member.json");
     let mut local = match read_state::<Option<Local>>(&file)? {
-        Some(local) if local.home.identity_matches(addr) => local,
-        Some(local) if local.snapshot.is_some() => return Err(error("this session already joined another Home")),
+        Some(local) if local.home.identity_matches(addr) && local.revoked.is_none() => local,
+        Some(local) if is_live_local(&local) => {
+            return Err(error("this session already joined another Home; run `hc home leave` first"));
+        }
         _ => Local {
             key: SecretKey::generate().to_bytes(),
             request_id: book::hash(addr.key.as_bytes()),
@@ -145,14 +162,33 @@ pub(super) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Valu
         Some(local) if local.request_id == request_id && local.home.identity_matches(&invite.home) => local,
         Some(local) if local.snapshot.is_some() && local.revoked.is_none() => {
             let book = local.snapshot.as_ref().unwrap().book.verify(local.home.key)?;
-            if let Some(member) =
-                book.members.get(&SecretKey::from_bytes(&local.key).public()).filter(|m| m.policy.live(clock()))
-            {
-                if !local.home.identity_matches(&invite.home) || local.home.server == invite.home.server {
-                    return Err(error("this session already joined a Home"));
+            let old_key = SecretKey::from_bytes(&local.key);
+            if let Some(member) = book.members.get(&old_key.public()).filter(|m| m.policy.live(clock())) {
+                if local.home.identity_matches(&invite.home) {
+                    let removed_on_home = service::runtime()?
+                        .block_on(service::removed(&invite.home, &old_key))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|receipt| receipt.verify(local.home.key, old_key.public(), book.revision).is_ok());
+                    if removed_on_home {
+                        Local {
+                            home: invite.home.clone(),
+                            key: SecretKey::generate().to_bytes(),
+                            request_id,
+                            snapshot: None,
+                            revoked: None,
+                        }
+                    } else if local.home.server == invite.home.server {
+                        return Err(error(
+                            "this session already joined this Home; run `hc home leave` first to replace it",
+                        ));
+                    } else {
+                        enrolled = Some(member.clone());
+                        local
+                    }
+                } else {
+                    return Err(error("this session already joined another Home; run `hc home leave` first"));
                 }
-                enrolled = Some(member.clone());
-                local
             } else {
                 Local {
                     home: invite.home.clone(),
@@ -232,7 +268,16 @@ pub(crate) struct Home {
     endpoint: Endpoint,
     view: Mutex<View>,
     link_changed: tokio::sync::Notify,
+    control_connected: AtomicBool,
     instance: [u8; 32],
+}
+
+struct ControlGuard<'a>(&'a AtomicBool);
+
+impl Drop for ControlGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 #[derive(Default)]
@@ -416,6 +461,7 @@ impl Home {
                 book::write(&mut tx, &hints).await?;
             }
         };
+        let _connected_guard = ControlGuard(&self.control_connected);
         let follow = async {
             let mut first = true;
             loop {
@@ -431,6 +477,7 @@ impl Home {
                     }
                 }
                 *backoff = Duration::from_secs(1);
+                self.control_connected.store(true, Ordering::Relaxed);
                 if !local.home.same_transport(&self.addr) {
                     return Ok(());
                 }
@@ -603,6 +650,115 @@ where
     }
 }
 
+pub(crate) fn status(core: &Core) -> Result<crate::api::HomeStatusResult, RpcError> {
+    use crate::api::{HomeBlockedMember, HomeStatusResult};
+    if let Some(home) = core.home.lock().unwrap().clone() {
+        let view = home.view.lock().unwrap();
+        let own = home.endpoint.id();
+        let address = view.book.home.as_ref().unwrap_or(&home.addr).server.to_string();
+        let name = view.book.members.get(&own).map(|member| member.name.clone());
+        let control = if home.control_connected.load(Ordering::Relaxed) { "connected" } else { "offline" };
+        let blocked = view
+            .blocked
+            .iter()
+            .map(|key| HomeBlockedMember {
+                key: key.to_string(),
+                name: view.book.members.get(key).map(|member| member.name.clone()),
+            })
+            .collect();
+        return Ok(HomeStatusResult {
+            enabled: true,
+            joined: true,
+            home_id: Some(home.addr.key.to_string()),
+            address: Some(address),
+            name,
+            key: Some(own.to_string()),
+            control: Some(control.into()),
+            removed: false,
+            blocked,
+        });
+    }
+    let blocked_keys: BTreeSet<EndpointId> =
+        read_state(&core.paths.state.join("home-blocked.json")).unwrap_or_default();
+    let local = read_state::<Option<Local>>(&core.paths.state.join("home-member.json"))
+        .map_err(|err| RpcError::internal(err.to_string()))?
+        .filter(|local| local.snapshot.is_some());
+    let Some(local) = local else {
+        let blocked =
+            blocked_keys.into_iter().map(|key| HomeBlockedMember { key: key.to_string(), name: None }).collect();
+        return Ok(HomeStatusResult {
+            enabled: true,
+            joined: false,
+            home_id: None,
+            address: None,
+            name: None,
+            key: None,
+            control: None,
+            removed: false,
+            blocked,
+        });
+    };
+    let own = SecretKey::from_bytes(&local.key).public();
+    let book = local.snapshot.as_ref().unwrap().book.verify(local.home.key).ok();
+    let member = book.as_ref().and_then(|book| book.members.get(&own));
+    let removed = local.revoked.is_some() || member.is_none() || member.is_some_and(|m| !m.policy.live(clock()));
+    let blocked = blocked_keys
+        .into_iter()
+        .map(|key| HomeBlockedMember {
+            key: key.to_string(),
+            name: book.as_ref().and_then(|book| book.members.get(&key)).map(|member| member.name.clone()),
+        })
+        .collect();
+    Ok(HomeStatusResult {
+        enabled: true,
+        joined: true,
+        home_id: Some(local.home.key.to_string()),
+        address: Some(local.home.server.to_string()),
+        name: member.map(|member| member.name.clone()),
+        key: Some(own.to_string()),
+        control: Some(if removed { "removed" } else { "offline" }.into()),
+        removed,
+        blocked,
+    })
+}
+
+pub(super) fn leave_offline(paths: &Paths) -> io::Result<bool> {
+    if !paths.state.exists() {
+        return Ok(false);
+    }
+    let _lock = join_lock(paths)?.ok_or_else(|| error("another join is running"))?;
+    let member_file = paths.state.join("home-member.json");
+    let existed = match std::fs::remove_file(&member_file) {
+        Ok(()) => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
+    for extra in ["home-blocked.json", "home-udp.json"] {
+        match std::fs::remove_file(paths.state.join(extra)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(existed)
+}
+
+pub(crate) async fn leave(core: &Arc<Core>) -> Result<crate::api::HomeLeaveResult, RpcError> {
+    let left = leave_offline(&core.paths).map_err(|err| {
+        if err.to_string() == "another join is running" {
+            RpcError::new("unavailable", err.to_string(), "try again shortly")
+        } else {
+            RpcError::internal(err.to_string())
+        }
+    })?;
+    reload(core).map_err(|err| RpcError::internal(err.to_string()))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while core.home.lock().unwrap().is_some() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    Ok(crate::api::HomeLeaveResult { left })
+}
+
 pub(crate) fn reload(core: &Arc<Core>) -> io::Result<()> {
     let Some(enrollment) = &core.home_enrollment else { return Ok(()) };
     let mut sender = enrollment.0.lock().unwrap();
@@ -697,6 +853,7 @@ async fn run(
         endpoint,
         view: Mutex::new(View { blocked, ..View::default() }),
         link_changed: Default::default(),
+        control_connected: AtomicBool::new(false),
         instance: SecretKey::generate().to_bytes(),
     });
     *core.home.lock().unwrap() = Some(home.clone());

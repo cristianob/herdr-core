@@ -41,6 +41,8 @@ fn home_commands_require_opt_in_without_starting_a_core_or_home() {
         &["home", "ls"],
         &["home", "access", "boat"],
         &["home", "block", "boat"],
+        &["home", "status"],
+        &["home", "leave"],
         &["home", "rm", "boat"],
         &["home", "stop"],
         &["join"],
@@ -72,7 +74,12 @@ fn a_disabled_core_ignores_saved_enrollment_and_does_not_advertise_home() {
     set_home(&member, false);
     member.json(&["server", "start"]);
     assert!(!features().contains(&json!("home")));
-    for (method, params) in [("home.reload", json!({})), ("home.block", json!({"member":"boat"}))] {
+    for (method, params) in [
+        ("home.reload", json!({})),
+        ("home.block", json!({"member":"boat"})),
+        ("home.status", json!({})),
+        ("home.leave", json!({})),
+    ] {
         assert_eq!(rpc(&member, method, params)["error"]["data"]["kind"], "home_disabled");
     }
     assert_eq!(member.json(&["machine", "ls"])["machines"], json!([]));
@@ -486,6 +493,76 @@ async fn a_same_instance_can_replace_its_stream_and_then_its_connection() {
     };
     tokio::time::timeout(Duration::from_secs(3), exercise).await.unwrap();
     endpoint.close().await;
+}
+
+#[test]
+fn home_status_and_leave_track_membership_and_keep_local_terminals() {
+    let home1 = Home::new();
+    let desk = enabled_session();
+    let boat = enabled_session();
+    let initial = desk.json(&["home", "status"]);
+    assert_eq!(initial["enabled"], true);
+    assert_eq!(initial["joined"], false);
+    assert_eq!(initial["removed"], false);
+    assert_eq!(initial["blocked"], json!([]));
+
+    let desk_joined = join(&desk, &home1.invite(), &["--name", "desk"]);
+    let boat_joined = join(&boat, &home1.invite(), &["--name", "boat"]);
+    eventually(Duration::from_secs(10), || {
+        let st = desk.json(&["home", "status"]);
+        st["joined"] == true && st["control"] == "connected" && machine(&desk, "boat")["state"] == "connected"
+    });
+    let connected = desk.json(&["home", "status"]);
+    assert_eq!(connected["home_id"], home1.state()["addr"]["key"]);
+    assert_eq!(connected["address"], home1.state()["addr"]["server"]);
+    assert_eq!(connected["name"], "desk");
+    assert_eq!(connected["key"], desk_joined["key"]);
+    assert_eq!(connected["removed"], false);
+
+    // Local blocks show up with names in home.status.
+    desk.json(&["home", "block", "boat"]);
+    let blocked = desk.json(&["home", "status"]);
+    assert_eq!(blocked["blocked"], json!([{"key": boat_joined["key"], "name": "boat"}]));
+
+    // Start a local terminal, then leave the Home: terminal stays live, Home machines vanish.
+    let term = desk.json(&["run", "--bg", "sleep 60"]);
+    let addr = term["address"].as_str().unwrap();
+    let left = desk.json(&["home", "leave"]);
+    assert_eq!(left["left"], true);
+    let after_leave = desk.json(&["home", "status"]);
+    assert_eq!(after_leave["joined"], false);
+    assert_eq!(desk.json(&["machine", "ls"])["machines"], json!([]));
+    assert_eq!(desk.json(&["get", addr])["state"], "live", "leaving Home must not disturb local terminals");
+    desk.json(&["kill", addr]);
+
+    // Joining a completely new Home works directly after leaving, with no manual file deletion.
+    let home2 = Home::new();
+    let rejoined = join(&desk, &home2.invite(), &["--name", "desk"]);
+    assert_ne!(rejoined["key"], desk_joined["key"]);
+    eventually(Duration::from_secs(10), || {
+        let st = desk.json(&["home", "status"]);
+        st["home_id"] == home2.state()["addr"]["key"] && st["control"] == "connected"
+    });
+}
+
+#[test]
+fn offline_removed_client_and_stopped_core_can_rejoin_without_deleting_files() {
+    let home = Home::new();
+    // Case 1: coreless --client removed on Home, then re-invited.
+    let phone = enabled_session();
+    let first_phone = join(&phone, &home.invite(), &["--client", "--name", "phone"]);
+    home.0.json(&["home", "rm", "phone"]);
+    let second_phone = join(&phone, &home.invite(), &["--client", "--name", "phone"]);
+    assert_ne!(first_phone["key"], second_phone["key"]);
+
+    // Case 2: stopped core removed on Home, then re-invited while still stopped.
+    let box_core = enabled_session();
+    let first_box = join(&box_core, &home.invite(), &["--name", "box"]);
+    box_core.json(&["server", "stop"]);
+    home.0.json(&["home", "rm", "box"]);
+    let second_box = join(&box_core, &home.invite(), &["--name", "box"]);
+    assert_ne!(first_box["key"], second_box["key"]);
+    eventually(Duration::from_secs(10), || box_core.json(&["home", "status"])["control"] == "connected");
 }
 
 #[test]

@@ -414,6 +414,100 @@
         ],
         "type": "object"
       },
+      "HomeBlockedMember": {
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      },
+      "HomeLeaveResult": {
+        "properties": {
+          "left": {
+            "description": "True if a saved Home enrollment was forgotten; false if already not in a Home.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "left"
+        ],
+        "type": "object"
+      },
+      "HomeStatusResult": {
+        "properties": {
+          "address": {
+            "description": "Primary Home server address (`host:port`, when joined).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "blocked": {
+            "description": "Members locally blocked on this core.",
+            "items": {
+              "$ref": "#/components/schemas/HomeBlockedMember"
+            },
+            "type": "array"
+          },
+          "control": {
+            "description": "Control link state: `connected`, `offline`, or `removed`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "description": "Whether Home is enabled in this core's config.",
+            "type": "boolean"
+          },
+          "home_id": {
+            "description": "Home endpoint id (when joined).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "joined": {
+            "description": "Whether this core has a saved Home enrollment.",
+            "type": "boolean"
+          },
+          "key": {
+            "description": "This core's member endpoint id (when joined).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "This core's member name in the Home (when known).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "removed": {
+            "description": "Whether the Home removed this core's membership.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled",
+          "joined",
+          "removed",
+          "blocked"
+        ],
+        "type": "object"
+      },
       "IdleOrWorking": {
         "enum": [
           "idle",
@@ -1729,6 +1823,83 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/StopResult"
+        }
+      }
+    },
+    {
+      "description": "This core's Home enrollment, control connection state, and local blocks.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "home_disabled"
+          },
+          "message": "home_disabled"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "home.status",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HomeStatusResult"
+        }
+      }
+    },
+    {
+      "description": "Forget this core's Home enrollment and disconnect Home machines. Local terminals keep running.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "home_disabled"
+          },
+          "message": "home_disabled"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "home.leave",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HomeLeaveResult"
         }
       }
     },

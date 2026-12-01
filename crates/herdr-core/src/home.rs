@@ -6,7 +6,7 @@ mod member;
 mod net;
 mod service;
 
-pub(crate) use member::{Enrollment, Home, Peer, identity_available, is_target, reload};
+pub(crate) use member::{Enrollment, Home, Peer, identity_available, is_target, leave, reload, status};
 pub(crate) use service::{restart_with, running_version};
 pub use service::{HomeCmd, Join, join, run};
 

@@ -72,6 +72,10 @@ pub enum HomeCmd {
     },
     /// Block a member on this core even when the Home is offline.
     Block(crate::api::HomeBlockParams),
+    /// Show this core's Home enrollment, control connection state, and local blocks.
+    Status,
+    /// Forget this core's Home enrollment (local terminals keep running).
+    Leave,
     /// Stop this Home process.
     Stop,
 }
@@ -691,6 +695,20 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
             let paths = Paths::from_env().map_err(|e| error(e.message))?;
             let stream = crate::client::connect_or_start(&paths).map_err(|e| error(e.message))?;
             crate::client::call(&stream, "home.block", serde_json::to_value(params)?).map_err(|e| error(e.message))
+        }
+        HomeCmd::Status => {
+            let paths = Paths::from_env().map_err(|e| error(e.message))?;
+            let stream = crate::client::connect_or_start(&paths).map_err(|e| error(e.message))?;
+            crate::client::call(&stream, "home.status", json!({})).map_err(|e| error(e.message))
+        }
+        HomeCmd::Leave => {
+            let paths = Paths::from_env().map_err(|e| error(e.message))?;
+            if let Some(stream) = crate::client::connect_existing(&paths) {
+                crate::client::call(&stream, "home.leave", json!({})).map_err(|e| error(e.message))
+            } else {
+                let left = super::member::leave_offline(&paths)?;
+                Ok(json!({"left": left}))
+            }
         }
         HomeCmd::Stop => {
             let _init = lock_file(location.state.join("init.lock"))?;

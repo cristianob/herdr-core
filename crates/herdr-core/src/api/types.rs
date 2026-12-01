@@ -36,6 +36,46 @@ pub struct HomeBlockResult {
     pub blocked: bool,
 }
 
+#[derive(Serialize, JsonSchema)]
+pub struct HomeBlockedMember {
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct HomeStatusResult {
+    /// Whether Home is enabled in this core's config.
+    pub enabled: bool,
+    /// Whether this core has a saved Home enrollment.
+    pub joined: bool,
+    /// Home endpoint id (when joined).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_id: Option<String>,
+    /// Primary Home server address (`host:port`, when joined).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// This core's member name in the Home (when known).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// This core's member endpoint id (when joined).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Control link state: `connected`, `offline`, or `removed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control: Option<String>,
+    /// Whether the Home removed this core's membership.
+    pub removed: bool,
+    /// Members locally blocked on this core.
+    pub blocked: Vec<HomeBlockedMember>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct HomeLeaveResult {
+    /// True if a saved Home enrollment was forgotten; false if already not in a Home.
+    pub left: bool,
+}
+
 // Request types below are both the API's params (serde, schema) and the CLI's
 // arguments (clap): one definition, one doc comment for `--help` and schema.
 // `#[arg(skip)]` fields are filled in by hc itself.

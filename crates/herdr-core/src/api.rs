@@ -83,6 +83,12 @@ methods! { Ctx<'_>;
     "server.restart" => server_restart, RestartParams => StopResult,
         "Planned restart (e.g. after an update): screens are saved, programs keep running, the next core adopts them.",
         errors ["invalid_params"];
+    "home.status" => home_status, Empty => HomeStatusResult,
+        "This core's Home enrollment, control connection state, and local blocks.",
+        errors ["denied", "home_disabled", "internal"];
+    "home.leave" => home_leave, Empty => HomeLeaveResult,
+        "Forget this core's Home enrollment and disconnect Home machines. Local terminals keep running.",
+        errors ["denied", "home_disabled", "unavailable", "internal"];
     "home.block" => home_block, HomeBlockParams => HomeBlockResult,
         "Block or unblock a Home member on this core.",
         errors ["denied", "home_disabled", "invalid_params", "unavailable", "internal"];
@@ -707,6 +713,22 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
     drop(st);
     crate::remote::keep_up(core.core, machine.id.clone());
     Ok(machine)
+}
+
+async fn home_status(core: Ctx<'_>, _: Empty) -> Result<HomeStatusResult, RpcError> {
+    crate::home::require_enabled(core.home_enrollment.is_some())?;
+    if from_afar(core) {
+        return Err(RpcError::new("denied", "inspect Home status from this core's console", ""));
+    }
+    crate::home::status(core.core)
+}
+
+async fn home_leave(core: Ctx<'_>, _: Empty) -> Result<HomeLeaveResult, RpcError> {
+    crate::home::require_enabled(core.home_enrollment.is_some())?;
+    if from_afar(core) {
+        return Err(RpcError::new("denied", "leave a Home from this core's console", ""));
+    }
+    crate::home::leave(core.core).await
 }
 
 async fn home_block(core: Ctx<'_>, p: HomeBlockParams) -> Result<HomeBlockResult, RpcError> {
