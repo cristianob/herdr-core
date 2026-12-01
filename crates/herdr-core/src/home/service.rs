@@ -329,7 +329,7 @@ impl Shared {
         Ok(json!({"token": payload, "expires_in_secs": 600}))
     }
 
-    fn enroll(&self, enroll: Enroll) -> io::Result<Snapshot> {
+    fn enroll(&self, enroll: Enroll) -> io::Result<(Snapshot, Option<EndpointId>)> {
         let mut state = self.lock();
         let token = token_hash(&enroll.token);
         let redemption = state
@@ -344,7 +344,7 @@ impl Shared {
         }
         if let Some(key) = redemption.used_by {
             return if key == member.key && state.book.members.get(&key).is_some_and(|m| m.policy.live(clock())) {
-                self.snapshot(&state, member.key)
+                Ok((self.snapshot(&state, member.key)?, None))
             } else {
                 Err(error("invitation has already been used"))
             };
@@ -362,7 +362,7 @@ impl Shared {
             let mut next = state.clone();
             next.invites.get_mut(&token).unwrap().used_by = Some(member.key);
             self.persist(&mut state, next)?;
-            return self.snapshot(&state, member.key);
+            return Ok((self.snapshot(&state, member.key)?, None));
         }
         if let Some(core) = &member.core {
             crate::addr::check_name(&core.name).map_err(|e| error(e.message))?;
@@ -370,15 +370,18 @@ impl Shared {
                 return Err(error("invalid core id"));
             }
         }
-        if state
-            .book
-            .members
-            .values()
-            .any(|m| m.name == member.name || matches!((&m.core, &member.core), (Some(a), Some(b)) if a.id == b.id))
-        {
-            return Err(error("a Home member already uses that name or core id"));
+        let replaced = member.core.as_ref().and_then(|core| {
+            state
+                .book
+                .members
+                .values()
+                .find(|m| m.core.as_ref().is_some_and(|existing| existing.id == core.id))
+                .map(|m| m.key)
+        });
+        if state.book.members.values().any(|m| Some(m.key) != replaced && m.name == member.name) {
+            return Err(error("a Home member already uses that name"));
         }
-        if state.book.members.len() >= 128 {
+        if state.book.members.len() - usize::from(replaced.is_some()) >= 128 {
             return Err(error("Home has reached its member limit"));
         }
         if redemption.ttl.is_some() && member.core.is_none() {
@@ -392,12 +395,23 @@ impl Shared {
         };
         let member_key = member.key;
         let mut next = state.clone();
+        if let Some(old_key) = replaced {
+            if let Some(exp) = next.book.members.get(&old_key).and_then(|m| m.policy.expires_at) {
+                next.expired_revoked.insert(old_key, now.max(exp));
+            }
+            next.revoked.insert(old_key);
+            next.book.members.remove(&old_key);
+        }
         next.prune_expired_tombstones(now, EXPIRED_TOMBSTONE_GRACE);
         next.invites.get_mut(&token).unwrap().used_by = Some(member_key);
         next.book.members.insert(member_key, member);
         next.book.revision += 1;
         self.persist(&mut state, next)?;
-        self.snapshot(&state, member_key)
+        if let Some(old_key) = replaced {
+            self.hints.lock().unwrap().remove(&old_key);
+            self.hint_times.lock().unwrap_or_else(|p| p.into_inner()).remove(&old_key);
+        }
+        Ok((self.snapshot(&state, member_key)?, replaced))
     }
 
     fn remove(&self, member: &str) -> io::Result<EndpointId> {

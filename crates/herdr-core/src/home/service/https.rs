@@ -389,7 +389,12 @@ async fn dispatch(
                 serde_json::from_slice(&body)
                     .map_err(error)
                     .and_then(|request| shared.enroll(request))
-                    .and_then(|snapshot| serde_json::to_vec(&snapshot).map(Some).map_err(error))
+                    .and_then(|(snapshot, replaced)| {
+                        if let Some(old_key) = replaced {
+                            super::kick_removed(&relay, old_key);
+                        }
+                        serde_json::to_vec(&snapshot).map(Some).map_err(error)
+                    })
             } else {
                 serde_json::from_slice(&body).map_err(error).and_then(|probe| {
                     shared.removed(probe).map(|receipt| serde_json::to_vec(&receipt).map_err(error)).transpose()

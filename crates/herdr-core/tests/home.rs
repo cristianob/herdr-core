@@ -571,6 +571,34 @@ fn home_status_and_leave_track_membership_and_keep_local_terminals() {
 }
 
 #[test]
+fn leaving_and_rejoining_the_same_home_replaces_the_old_key() {
+    let home = Home::new();
+    let desk = enabled_session();
+    let boat = enabled_session();
+    join(&desk, &home.invite(), &["--name", "desk"]);
+    let first = join(&boat, &home.invite(), &["--name", "boat"]);
+    eventually(Duration::from_secs(8), || machine(&desk, "boat")["state"] == "connected");
+    assert_eq!(boat.json(&["home", "leave"])["left"], true);
+    // Colliding with another member's name is still rejected.
+    let collide = boat.hc_input(&["join", "--name", "desk"], home.invite().as_bytes());
+    assert!(!collide.status.success());
+    // Rejoining the same Home with a fresh invite replaces the departed core entry and revokes its old key.
+    let second = join(&boat, &home.invite(), &["--name", "boat"]);
+    assert_ne!(second["key"], first["key"]);
+    let members = home.0.json(&["home", "ls"])["members"].as_array().unwrap().clone();
+    let boats: Vec<_> = members.iter().filter(|m| m["name"] == "boat").collect();
+    assert_eq!(boats.len(), 1, "{members:?}");
+    assert_eq!(boats[0]["key"], second["key"]);
+    assert!(
+        home.state()["revoked"].as_array().unwrap().iter().any(|k| k == &first["key"]),
+        "replaced key must be revoked"
+    );
+    eventually(Duration::from_secs(8), || {
+        boat.json(&["home", "status"])["control"] == "connected" && machine(&desk, "boat")["state"] == "connected"
+    });
+}
+
+#[test]
 fn offline_removed_client_and_stopped_core_can_rejoin_without_deleting_files() {
     let home = Home::new();
     // Case 1: coreless --client removed on Home, then re-invited.
