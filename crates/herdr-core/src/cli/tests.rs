@@ -41,6 +41,9 @@ fn home_output_shows_member_names_access_online_and_linger_warning() {
         "logout_linger_user": "alice",
     }));
     assert!(init.contains("warning:") && init.contains("sudo loginctl enable-linger -- alice"), "{init}");
+    let invite = home_output(&json!({"token": "herdr-home/0:abc", "expires_in_secs": 600}));
+    let host = crate::platform::hostname();
+    assert!(invite.contains("hc join herdr-home/0:abc") && invite.contains(&format!("hc join {host}")), "{invite}");
 }
 
 #[test]

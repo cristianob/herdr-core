@@ -122,6 +122,8 @@ fn ttl(input: &str) -> Result<u64, String> {
 
 #[derive(Args)]
 pub struct Join {
+    /// An invite code (`herdr-home/0:...`) or an SSH host running the Home (e.g. `rohan`).
+    pub(super) target: Option<String>,
     /// Name other members will see.
     #[arg(long)]
     pub(super) name: Option<String>,
@@ -683,12 +685,36 @@ pub(crate) fn restart_with(exe: &Path) -> io::Result<()> {
     }
 }
 
-pub fn join(paths: &Paths, args: Join) -> io::Result<Value> {
-    let mut input = String::new();
-    io::stdin().take((book::MAX_JOIN + 1) as u64).read_to_string(&mut input)?;
-    if input.len() > book::MAX_JOIN {
-        return Err(error("Home invitation is too large"));
-    }
+pub fn join(paths: &Paths, mut args: Join) -> io::Result<Value> {
+    use std::io::{BufRead, IsTerminal};
+    let input = match args.target.take() {
+        Some(arg) => {
+            let trimmed: String = arg.chars().filter(|c| !c.is_whitespace()).collect();
+            if trimmed.starts_with("herdr-home/0:") {
+                if trimmed.len() > book::MAX_JOIN {
+                    return Err(error("Home invitation is too large"));
+                }
+                arg
+            } else {
+                crate::machines::fetch_home_invite(paths, &arg)?
+            }
+        }
+        None => {
+            let mut input = String::new();
+            if io::stdin().is_terminal() {
+                eprint!("Invite code (or run 'hc join <ssh-host>'): ");
+                let _ = io::stderr().flush();
+                let mut reader = io::BufReader::new(io::stdin().take((book::MAX_JOIN + 1) as u64));
+                reader.read_line(&mut input)?;
+            } else {
+                io::stdin().take((book::MAX_JOIN + 1) as u64).read_to_string(&mut input)?;
+            }
+            if input.len() > book::MAX_JOIN {
+                return Err(error("Home invitation is too large"));
+            }
+            input
+        }
+    };
     super::member::join(paths, args, Invite::decode(&input)?)
 }
 

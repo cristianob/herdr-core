@@ -387,3 +387,48 @@ fn withdrawing_one_direction_leaves_the_reverse_viewer_connected() {
     boat_view.shows("still-allowed");
     assert!(!String::from_utf8_lossy(&boat_view.raw).contains("line to desk lost"));
 }
+
+#[test]
+fn join_supports_code_arg_ssh_target_and_tty_enter_prompt() {
+    let home = Home::new();
+    let empty_host = enabled_session();
+
+    // 1. Positional invite code arg with wrapped whitespace/newlines.
+    let raw_token = home.invite();
+    let wrapped = format!("{} \n  {}\t", &raw_token[..24], &raw_token[24..]);
+    let pasted = enabled_session();
+    let joined = pasted.json(&["join", &wrapped, "--name", "pasted"]);
+    assert_eq!(joined["joined"], "pasted");
+
+    // 2. SSH target fetches invite over SSH (even with noisy banner) and passes --name through.
+    let mut ssh_joiner = enabled_session();
+    ssh_joiner.env.push(common::fake_ssh(&ssh_joiner, &[("rohan", &home.0), ("emptybox", &empty_host)]));
+    let (_, bad_flag) = ssh_joiner.err(&["join", "--", "-oProxyCommand=x"]);
+    assert!(bad_flag["error"]["message"].as_str().unwrap().contains("bad ssh target"), "{bad_flag}");
+    let (_, no_hc) = ssh_joiner.err(&["join", "nohc"]);
+    assert_eq!(no_hc["error"]["message"], "nohc: hc: command not found");
+    let (_, no_home) = ssh_joiner.err(&["join", "emptybox"]);
+    assert_eq!(no_home["error"]["message"], "emptybox: no Home runs here; start one with hc home init");
+    let (_, unreachable) = ssh_joiner.err(&["join", "unknown-host"]);
+    let unreachable_msg = unreachable["error"]["message"].as_str().unwrap();
+    assert!(
+        unreachable_msg.contains("could not fetch an invite from unknown-host over ssh")
+            && unreachable_msg.contains("run 'hc home invite' on the Home and paste the code into 'hc join'"),
+        "{unreachable}"
+    );
+    let ssh_joined = ssh_joiner.json(&["join", "noisy-rohan", "--name", "mac"]);
+    assert_eq!(ssh_joined["joined"], "mac");
+    eventually(Duration::from_secs(8), || ssh_joiner.json(&["home", "status"])["control"] == "connected");
+
+    // 3. Bare `hc join` on a TTY prompts and finishes on Enter (no Ctrl+D).
+    let tty_joiner = enabled_session();
+    let tty_token = home.invite();
+    let runner = tty_joiner.json(&["run", "--bg", "--", tty_joiner.bin.to_str().unwrap(), "join", "--name", "ttybox"]);
+    let term = runner["address"].as_str().unwrap();
+    eventually(Duration::from_secs(5), || common::text(&tty_joiner, term).contains("Invite code"));
+    tty_joiner.json(&["send", term, &tty_token]);
+    eventually(Duration::from_secs(5), || {
+        tty_joiner.json(&["get", term])["state"] == "finished"
+            && tty_joiner.json(&["home", "status"])["name"] == "ttybox"
+    });
+}

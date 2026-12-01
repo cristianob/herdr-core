@@ -235,6 +235,95 @@ pub fn logout(paths: &crate::paths::Paths, to: Reach) {
     }
 }
 
+/// Runs `hc home invite --json` on an SSH host with stdin inherited so
+/// passphrases, host-key checks, and Tailscale SSH prompts work normally.
+pub fn fetch_home_invite(paths: &crate::paths::Paths, raw_target: &str) -> std::io::Result<String> {
+    use std::io::{IsTerminal, Read, Write};
+    let target = ssh_target(raw_target.to_owned());
+    check_target(Reach { target: &target, via: false }).map_err(|e| std::io::Error::other(e.message))?;
+    let remote = if is_windows(&target) {
+        "hc home invite --json"
+    } else {
+        "sh -c 'p=$(command -v hc) || p=$(command -v herdr-core) || p=$HOME/.local/bin/hc; [ -x \"$p\" ] || p=$HOME/.local/bin/herdr-core; [ -x \"$p\" ] || { echo \"hc: command not found\" >&2; exit 127; }; exec \"$p\" home invite --json'"
+    };
+    let mut cmd = ssh(paths, &target, &["BatchMode=no", "ConnectTimeout=10"]);
+    cmd.env_remove("SSH_ASKPASS")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .arg(&target)
+        .arg(remote)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| {
+        std::io::Error::other(format!(
+            "could not fetch an invite from {raw_target} over ssh ({e}); run 'hc home invite' on the Home and paste the code into 'hc join'"
+        ))
+    })?;
+    let mut stderr_pipe = child.stderr.take().expect("stderr piped");
+    let echo_stderr = std::io::stderr().is_terminal();
+    let stderr_reader = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut buf = [0u8; 1024];
+        while let Ok(n @ 1..) = stderr_pipe.read(&mut buf) {
+            let chunk = &buf[..n];
+            if echo_stderr && !chunk.trim_ascii_start().starts_with(b"{\"error\":") {
+                let _ = std::io::stderr().write_all(chunk);
+                let _ = std::io::stderr().flush();
+            }
+            if captured.len() < 16_384 {
+                captured.extend_from_slice(&chunk[..n.min(16_384 - captured.len())]);
+            }
+        }
+        String::from_utf8_lossy(&captured).into_owned()
+    });
+    let mut stdout = String::new();
+    let _ = child.stdout.take().expect("stdout piped").take(65_536).read_to_string(&mut stdout);
+    let status = child.wait()?;
+    let stderr = stderr_reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(std::io::Error::other(format_ssh_invite_error(raw_target, status.code(), &stderr)));
+    }
+    parse_ssh_invite_output(raw_target, &stdout)
+}
+
+fn parse_ssh_invite_output(host: &str, stdout: &str) -> std::io::Result<String> {
+    for line in stdout.lines().rev() {
+        if let Ok(value) = serde_json::from_str::<Value>(line.trim())
+            && let Some(token) = value["token"].as_str()
+        {
+            return Ok(token.to_owned());
+        }
+    }
+    Err(std::io::Error::other(format!("{host}: unexpected reply from hc home invite")))
+}
+
+fn format_ssh_invite_error(host: &str, code: Option<i32>, stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    if code == Some(255) {
+        let detail = trimmed.lines().rev().find(|l| !l.trim().is_empty()).map_or("connection failed", str::trim);
+        return format!(
+            "could not fetch an invite from {host} over ssh ({detail}); run 'hc home invite' on the Home and paste the code into 'hc join'"
+        );
+    }
+    let remote_msg = trimmed
+        .lines()
+        .rev()
+        .find_map(|line| {
+            serde_json::from_str::<Value>(line.trim()).ok()?.pointer("/error/message")?.as_str().map(str::to_owned)
+        })
+        .unwrap_or_else(|| {
+            if trimmed.is_empty() {
+                match code {
+                    Some(c) => format!("hc home invite exited with status {c}"),
+                    None => "hc home invite terminated".into(),
+                }
+            } else {
+                trimmed.to_owned()
+            }
+        });
+    format!("{host}: {remote_msg}")
+}
+
 /// Targets found to be Windows, so redials go straight.
 static WINDOWS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -693,5 +782,29 @@ mod tests {
                 "cmd /d /c \"if exist {WINDOWS_HC} ({WINDOWS_HC} connect --session s1) else (echo {NOT_HERE} 1>&2 & exit /b 127)\""
             )
         );
+    }
+
+    #[test]
+    fn ssh_invite_parsing_skips_banner_and_distinguishes_ssh_vs_remote_errors() {
+        let token = parse_ssh_invite_output("rohan", "Welcome to rohan!\n{\"token\":\"herdr-home/0:abc\"}\n").unwrap();
+        assert_eq!(token, "herdr-home/0:abc");
+        assert!(parse_ssh_invite_output("rohan", "not json").is_err());
+
+        let ssh_fail =
+            format_ssh_invite_error("rohan", Some(255), "ssh: connect to host rohan port 22: Connection refused\n");
+        assert!(ssh_fail.contains(
+            "could not fetch an invite from rohan over ssh (ssh: connect to host rohan port 22: Connection refused)"
+        ));
+        assert!(ssh_fail.contains("run 'hc home invite' on the Home and paste the code into 'hc join'"));
+
+        let remote_hc = format_ssh_invite_error(
+            "rohan",
+            Some(1),
+            "{\"error\":{\"kind\":\"home\",\"message\":\"no Home runs here; start one with hc home init\"}}\n",
+        );
+        assert_eq!(remote_hc, "rohan: no Home runs here; start one with hc home init");
+
+        let no_hc = format_ssh_invite_error("rohan", Some(127), "hc: command not found\n");
+        assert_eq!(no_hc, "rohan: hc: command not found");
     }
 }

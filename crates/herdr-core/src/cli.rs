@@ -710,7 +710,8 @@ fn format_inbound(policy: &Value, inbound_names: Option<&Value>) -> String {
 /// A request as the JSON the API takes.
 fn home_output(value: &Value) -> String {
     if let Some(token) = value["token"].as_str() {
-        return token.into();
+        let host = crate::platform::hostname();
+        return format!("Run on the other device:\n  hc join {token}\n\nOr over SSH:\n  hc join {host}");
     }
     if let Some(address) = value["listening"].as_str() {
         let mut human = format!("Home is listening on {address}.");

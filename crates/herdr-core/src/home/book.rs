@@ -153,7 +153,8 @@ impl Invite {
     }
 
     pub fn decode(input: &str) -> io::Result<Self> {
-        let data = input.trim().strip_prefix(PREFIX).ok_or_else(|| error("expected a herdr-home/0 invitation"))?;
+        let clean: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+        let data = clean.strip_prefix(PREFIX).ok_or_else(|| error("expected a herdr-home/0 invitation"))?;
         let invite: Self = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(data).map_err(error)?)?;
         if invite.token.len() != 64 {
             return Err(error("invalid Home invitation"));
@@ -480,5 +481,23 @@ mod tests {
         let probe = RemovalProbe::new(home, &key);
         let as_leave: LeaveRequest = serde_json::from_slice(&serde_json::to_vec(&probe).unwrap()).unwrap();
         assert!(!as_leave.proves_key(home));
+    }
+
+    #[test]
+    fn invite_decode_ignores_whitespace_and_line_breaks() {
+        let home = HomeAddr {
+            server: Server::new("127.0.0.1".into(), 8443).unwrap(),
+            qad: None,
+            ca_sha256: [7; 32],
+            key: SecretKey::generate().public(),
+            known: Vec::new(),
+            relay_off: true,
+        };
+        let invite = Invite { home: home.clone(), token: "a".repeat(64) };
+        let encoded = invite.encode().unwrap();
+        let wrapped = format!("  {}\n\t{}\r\n {}  \n", &encoded[..20], &encoded[20..60], &encoded[60..]);
+        let decoded = Invite::decode(&wrapped).unwrap();
+        assert_eq!(decoded.token, invite.token);
+        assert!(decoded.home.same_transport(&home));
     }
 }
