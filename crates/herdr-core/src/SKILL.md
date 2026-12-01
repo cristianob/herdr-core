@@ -193,34 +193,6 @@ a core sending the whole file to a relay applies its machine timeout to that cal
 
 ## Other machines and files
 
-`hc home init --host <dns-name>` starts a Home on TCP 443 and enrolls the
-current core as its Home machine. Use `--ip <address>` for an IPv4 or IPv6
-literal, or `--port <port>` for a different port. For a Tailscale-only Home,
-use a tailnet address or name and add `--relay-off`.
-`hc home invite` prints an invitation for one device, valid for ten minutes.
-Pipe the token to `hc join --name <device>` over stdin. Joined cores appear as Home
-machines in `hc machine ls` and use the same `--on <machine>` and `machine/t7`
-addresses as SSH machines. The Home forwards encrypted traffic when peers
-cannot connect directly.
-
-Run `hc home ls`, `hc home invite`, and `hc home rm <name>` locally as the
-user running the Home. These commands work with its core stopped. Anyone
-with a shell as that OS user can manage the Home. Run untrusted sandboxes
-under a separate OS account.
-`hc home access <name> --inbound <everyone|nobody|names>` sets who can open
-terminals on that machine. Use comma-separated names to select members.
-`--outbound off` keeps a member from opening terminals on other machines.
-`hc home invite --temp --ttl 4h` creates a sandbox that permanent members can
-reach and that expires even if the Home is offline. Add `--inbound` to narrow
-who can reach it. Sandboxes cannot open terminals on other machines.
-`hc home block <name>` cuts access between this core and that member.
-Use `hc home block <name> --off` to restore access allowed by the Home.
-
-When the Home's address changes, members that still reach a known Home
-address learn the new one. If a core can no longer reach the Home, give it
-a fresh invitation from the new address and run `hc join` again. It keeps
-its existing key.
-
 Your harness's own file tools touch only the machine you run on. Use hc for
 remote files and commands. On Linux with systemd, hc tries to enable lingering.
 If denied and logind has a finite stop delay, machine add warns and machine ls

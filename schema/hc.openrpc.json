@@ -1743,6 +1743,13 @@
           "message": "denied"
         },
         {
+          "code": -32000,
+          "data": {
+            "kind": "home_disabled"
+          },
+          "message": "home_disabled"
+        },
+        {
           "code": -32602,
           "data": {
             "kind": "invalid_params"

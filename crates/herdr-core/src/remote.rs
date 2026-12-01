@@ -30,9 +30,13 @@ struct Stream {
 /// A pending reply, its stream sink and whether resize support is required.
 type Waiting = (oneshot::Sender<Value>, Option<(Sink, bool)>);
 
+mod peers;
 mod put;
 mod run;
 mod viewers;
+pub use peers::Peer;
+use peers::save_peers;
+pub(crate) use peers::{forget_home_peers, load_peers};
 use run::forward_once;
 #[cfg(test)]
 use viewers::automatic_input;
@@ -303,7 +307,8 @@ async fn supervise(core: Arc<Core>, id: String) {
             st.lines.insert(id.clone(), state);
             core.changed.notify_waiters();
         };
-        let hello = json!({"framed": true, "core": core.info, "calls_you": m.name, "features": crate::api::FEATURES});
+        let hello =
+            json!({"framed": true, "core": core.info, "calls_you": m.name, "features": crate::api::features(&core)});
         let dialed = if m.is_home() {
             let home = core.home.lock().unwrap().clone();
             match home {
@@ -703,47 +708,6 @@ async fn from_machine(core: Arc<Core>, m: Machine, line: Arc<Line>, message: Val
     if let Some(id) = message.get("id") {
         line.message(&crate::rpc::response(id.clone(), result));
     }
-}
-
-/// A core that dialed in, as this core remembers it (kept across restarts).
-#[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
-pub struct Peer {
-    /// What it calls itself: its terminals are `name/t3` here.
-    pub name: String,
-    /// What it calls this core: terminals here are `calls_me/t7` there.
-    pub calls_me: String,
-    /// What it must hear and couldn't yet (notes for its terminals), oldest first.
-    #[serde(default)]
-    pub outbox: Vec<Value>,
-    /// Only Home membership can keep this reverse route around.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    home: bool,
-}
-
-fn save_peers(core: &Core, st: &State) {
-    let bytes = serde_json::to_vec(&st.peers).expect("peers serialize");
-    if let Err(e) = crate::paths::write_atomic(&core.paths.state.join("peers.json"), &bytes) {
-        let _ = writeln!(io::stderr(), "core: cannot save peers: {e}");
-    }
-}
-
-pub(crate) fn forget_home_peers(core: &Core, st: &mut State, permitted: &std::collections::BTreeSet<&str>) {
-    let removed: Vec<_> = st
-        .peers
-        .iter()
-        .filter(|(id, peer)| peer.home && !permitted.contains(id.as_str()))
-        .map(|(id, _)| id.clone())
-        .collect();
-    if removed.is_empty() {
-        return;
-    }
-    for id in removed {
-        st.peers.remove(&id);
-        if let Some((_, line)) = st.peer_lines.remove(&id) {
-            line.close();
-        }
-    }
-    save_peers(core, st);
 }
 
 /// A core dialed in on `conn`: calls to it go out on the same connection,

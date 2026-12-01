@@ -83,17 +83,19 @@ enum Cmd {
         #[command(subcommand)]
         action: ServerCmd,
     },
-    /// Other machines, reached over SSH or through your Home.
+    /// Other machines.
     Machine {
         #[command(subcommand)]
         action: MachineCmd,
     },
     /// Run a Home and manage its members.
+    #[command(hide = true)]
     Home {
         #[command(subcommand)]
         action: crate::home::HomeCmd,
     },
     /// Join a Home with an invitation read from stdin.
+    #[command(hide = true)]
     Join(crate::home::Join),
     /// Follow fact changes as they happen (one JSON line each when piped).
     Events(SubscribeParams),
@@ -180,6 +182,16 @@ pub fn main() -> i32 {
     }
     // Before parsing we can only guess (for how to print a parse error).
     let piped = !std::io::stdout().is_terminal();
+    // Check before clap can print help for a dark command.
+    let mut words = args.iter().filter(|arg| *arg != "--json").map(|arg| arg.to_str());
+    if matches!(
+        (words.next().flatten(), words.next().flatten()),
+        (Some("home" | "join"), _) | (Some("help"), Some("home" | "join"))
+    ) && let Err(err) = crate::config::load(&crate::paths::config_path(crate::platform::data_dirs().1))
+        .and_then(|config| crate::home::require_enabled(config.experimental.home))
+    {
+        return fail(&err, piped || args.iter().any(|arg| arg == "--json"));
+    }
     let cli = match Cli::try_parse_from(std::env::args_os().take(1).chain(args.iter().cloned())) {
         Ok(cli) => cli,
         Err(e) if !e.use_stderr() || !(piped || args.iter().any(|a| a == "--json")) => e.exit(),

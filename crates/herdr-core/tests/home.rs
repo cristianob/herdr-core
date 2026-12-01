@@ -9,6 +9,77 @@ use std::net::TcpListener;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncBufReadExt;
 
+fn set_home(session: &Session, enabled: bool) {
+    let config = session.root.join("config/herdr-core/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(config, format!("[experimental]\nhome = {enabled}\n")).unwrap();
+}
+
+fn enabled_session() -> Session {
+    let session = Session::new();
+    set_home(&session, true);
+    session
+}
+
+fn rpc(session: &Session, method: &str, params: Value) -> Value {
+    use std::io::{BufRead, BufReader, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(session.socket()).unwrap();
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    writeln!(stream, "{request}").unwrap();
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).unwrap();
+    serde_json::from_str(&reply).unwrap()
+}
+
+#[test]
+fn home_commands_require_opt_in_without_starting_a_core_or_home() {
+    let session = Session::new();
+    for args in [
+        &["home", "init", "--ip", "127.0.0.1"][..],
+        &["home", "serve"],
+        &["home", "invite"],
+        &["home", "ls"],
+        &["home", "access", "boat"],
+        &["home", "block", "boat"],
+        &["home", "rm", "boat"],
+        &["home", "stop"],
+        &["join"],
+        &["home", "--help"],
+        &["help", "home"],
+        &["--json", "join", "--help"],
+    ] {
+        let (_, reply) = session.err(args);
+        assert_eq!(reply["error"]["kind"], "home_disabled", "{args:?}: {reply}");
+        assert!(reply["error"]["hint"].as_str().unwrap().contains("[experimental]"));
+    }
+    assert!(!session.connect_ok());
+    assert!(!session.root.join("state/herdr-home").exists());
+    assert!(!session.root.join("state/herdr-core/test").exists());
+}
+
+#[test]
+fn a_disabled_core_ignores_saved_enrollment_and_does_not_advertise_home() {
+    let home = Home::new();
+    let member = enabled_session();
+    join(&member, &home.invite(), &["--name", "boat"]);
+    let features = || rpc(&member, "hello", json!({}))["result"]["features"].as_array().unwrap().clone();
+    assert!(features().contains(&json!("home")));
+    assert_eq!(rpc(&member, "home.reload", json!({}))["result"], Value::Null);
+    member.json(&["server", "stop"]);
+    let state = member.root.join("state/herdr-core/test");
+    let saved = std::fs::read(state.join("home-member.json")).unwrap();
+    std::fs::remove_file(state.join("home-udp.json")).ok();
+    set_home(&member, false);
+    member.json(&["server", "start"]);
+    assert!(!features().contains(&json!("home")));
+    for (method, params) in [("home.reload", json!({})), ("home.block", json!({"member":"boat"}))] {
+        assert_eq!(rpc(&member, method, params)["error"]["data"]["kind"], "home_disabled");
+    }
+    assert_eq!(member.json(&["machine", "ls"])["machines"], json!([]));
+    assert!(!state.join("home-udp.json").exists());
+    assert_eq!(std::fs::read(state.join("home-member.json")).unwrap(), saved);
+}
+
 struct Home(Session);
 
 impl Home {
@@ -17,7 +88,7 @@ impl Home {
     }
 
     fn start(host_flag: &str, host: &str, qad: Option<u16>) -> Self {
-        let home = Self(Session::new());
+        let home = Self(enabled_session());
         let port = free_port();
         let mut args = vec!["home", "init", host_flag, host, "--port", &port];
         let qad = qad.map(|port| port.to_string());
@@ -83,7 +154,7 @@ fn eventually(within: Duration, mut check: impl FnMut() -> bool) {
 fn home_outlives_its_launching_terminal_and_recreates_its_socket_directory() {
     use std::process::Stdio;
 
-    let home = Home(Session::new());
+    let home = Home(enabled_session());
     let port = free_port();
     let launched = home.0.json(&[
         "run",
@@ -114,7 +185,7 @@ fn home_outlives_its_launching_terminal_and_recreates_its_socket_directory() {
 
 #[test]
 fn home_init_reports_the_bind_failure_without_waiting_for_startup() {
-    let session = Session::new();
+    let session = enabled_session();
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = occupied.local_addr().unwrap().port().to_string();
     let start = Instant::now();
@@ -130,7 +201,7 @@ fn home_init_reports_the_bind_failure_without_waiting_for_startup() {
 #[test]
 fn an_expired_sandbox_with_only_its_cached_book_can_join_again() {
     let home = Home::new();
-    let sandbox = Session::new();
+    let sandbox = enabled_session();
     let token = home.invite_with(&["--temp", "--ttl", "2s"]);
     let first = join(&sandbox, &token, &["--name", "sandbox"]);
     let path = sandbox.root.join("state/herdr-core/test/home-member.json");
@@ -151,14 +222,14 @@ fn joins_are_key_bound_and_use_the_pinned_ca() {
     let encoded = token.strip_prefix("herdr-home/0:").unwrap();
     let raw = URL_SAFE_NO_PAD.decode(encoded).unwrap();
     let mut forged: Value = serde_json::from_slice(&raw).unwrap();
-    let wrong = Session::new();
+    let wrong = enabled_session();
     forged["home"]["ca_sha256"][0] = (forged["home"]["ca_sha256"][0].as_u64().unwrap() ^ 1).into();
     let forged = format!("herdr-home/0:{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&forged).unwrap()));
     let rejected = wrong.hc_input(&["join", "--client"], forged.as_bytes());
     assert!(!rejected.status.success(), "accepted wrong CA pin");
     assert_eq!(home.0.json(&["home", "ls"])["members"].as_array().unwrap().len(), 1);
 
-    let a = Session::new();
+    let a = enabled_session();
     let first = join(&a, &token, &["--client", "--name", "phone"]);
     let file = a.root.join("state/herdr-core/test/home-member.json");
     let mut local: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
@@ -182,8 +253,8 @@ fn joins_are_key_bound_and_use_the_pinned_ca() {
 #[test]
 fn cores_attach_from_cached_direct_hints_and_lose_access_on_removal() {
     let home = Home::new();
-    let a = Session::new();
-    let b = Session::new();
+    let a = enabled_session();
+    let b = enabled_session();
     join(&a, &home.invite(), &["--name", "desk"]);
     let second = join(&b, &home.invite(), &["--name", "box"]);
     let status = || machine(&a, "box");
@@ -253,10 +324,10 @@ async fn coreless_client_attaches_over_the_relay_with_no_ip_transport() {
     let qad_port = udp.local_addr().unwrap().port();
     drop(udp);
     let home = Home::start("--host", "localhost", Some(qad_port));
-    let server = Session::new();
+    let server = enabled_session();
     let server_key: EndpointId =
         join(&server, &home.invite(), &["--name", "desk"])["key"].as_str().unwrap().parse().unwrap();
-    let client = Session::new();
+    let client = enabled_session();
     let joined = join(&client, &home.invite(), &["--client"]);
     let state = |session: &Session, file: &str| -> Value {
         serde_json::from_slice(&std::fs::read(session.root.join("state/herdr-core/test").join(file)).unwrap()).unwrap()
@@ -340,7 +411,7 @@ async fn a_same_instance_can_replace_its_stream_and_then_its_connection() {
 
     let home = Home::new();
     let receiver = &home.0;
-    let sender = Session::new();
+    let sender = enabled_session();
     let joined = join(&sender, &home.invite(), &["--name", "sender"]);
     eventually(Duration::from_secs(8), || machine(receiver, "sender")["state"] == "connected");
     let identity = sender.json(&["server", "status"])["core"].clone();
@@ -386,7 +457,7 @@ async fn a_same_instance_can_replace_its_stream_and_then_its_connection() {
 #[test]
 fn removal_is_remembered_after_the_device_was_offline() {
     let home = Home::new();
-    let member = Session::new();
+    let member = enabled_session();
     let token = home.invite();
     let joined = join(&member, &token, &["--name", "boat"]);
     let path = "state/herdr-core/test/home-member.json";
@@ -423,8 +494,9 @@ fn removal_is_remembered_after_the_device_was_offline() {
 #[test]
 fn a_burst_of_sandbox_joins_expires_without_leaving_members_in_the_book() {
     let home = Home::new();
-    let rooms: Vec<_> =
-        (0..12).map(|i| (Session::new(), home.invite_with(&["--temp", "--ttl", "4s"]), format!("room-{i}"))).collect();
+    let rooms: Vec<_> = (0..12)
+        .map(|i| (enabled_session(), home.invite_with(&["--temp", "--ttl", "4s"]), format!("room-{i}")))
+        .collect();
     std::thread::scope(|scope| {
         for batch in rooms.chunks(4) {
             let joins: Vec<_> = batch
@@ -447,7 +519,7 @@ fn a_burst_of_sandbox_joins_expires_without_leaving_members_in_the_book() {
 #[test]
 fn a_new_address_preserves_home_and_member_keys() {
     let home = Home::new();
-    let member = Session::new();
+    let member = enabled_session();
     let joined = join(&member, &home.invite(), &["--name", "boat"]);
     let original = home.state();
     home.0.json(&["home", "stop"]);
@@ -479,9 +551,9 @@ fn local_console_manages_the_home_from_another_session_with_its_core_stopped() {
 #[test]
 fn a_sandbox_accepts_only_selected_members_and_expires_with_home_offline() {
     let home = Home::new();
-    let desk = Session::new();
-    let phone = Session::new();
-    let box_core = Session::new();
+    let desk = enabled_session();
+    let phone = enabled_session();
+    let box_core = enabled_session();
     join(&desk, &home.invite(), &["--name", "desk"]);
     join(&phone, &home.invite(), &["--name", "phone"]);
     let token = home.invite_with(&["--temp", "--ttl", "6s", "--inbound", "desk"]);
@@ -503,8 +575,8 @@ fn a_sandbox_accepts_only_selected_members_and_expires_with_home_offline() {
 #[test]
 fn local_block_survives_restart_and_can_be_cleared_offline() {
     let home = Home::new();
-    let desk = Session::new();
-    let boat = Session::new();
+    let desk = enabled_session();
+    let boat = enabled_session();
     let desk_key = join(&desk, &home.invite(), &["--name", "desk"]);
     let boat_key = join(&boat, &home.invite(), &["--name", "boat"]);
     eventually(Duration::from_secs(5), || machine(&desk, "boat")["state"] == "connected");
@@ -527,8 +599,8 @@ fn local_block_survives_restart_and_can_be_cleared_offline() {
 #[test]
 fn withdrawing_one_direction_leaves_the_reverse_viewer_connected() {
     let home = Home::new();
-    let desk = Session::new();
-    let boat = Session::new();
+    let desk = enabled_session();
+    let boat = enabled_session();
     join(&desk, &home.invite(), &["--name", "desk"]);
     join(&boat, &home.invite(), &["--name", "boat"]);
     eventually(Duration::from_secs(5), || {
@@ -552,8 +624,8 @@ fn withdrawing_one_direction_leaves_the_reverse_viewer_connected() {
 #[test]
 fn a_home_core_cannot_claim_an_existing_ssh_machine() {
     let home = Home::new();
-    let mut desk = Session::new();
-    let claimant = Session::new();
+    let mut desk = enabled_session();
+    let claimant = enabled_session();
     desk.env.push(common::fake_ssh(&desk, &[("sshbox", &claimant)]));
     desk.json(&["machine", "add", "sshbox"]);
     let claimant_id = machine(&desk, "sshbox")["id"].clone();
@@ -573,8 +645,8 @@ fn a_home_core_cannot_claim_an_existing_ssh_machine() {
 #[test]
 fn an_ipv6_home_and_a_member_with_an_occupied_saved_port_still_connect() {
     let home = Home::start("--ip", "::1", None);
-    let desk = Session::new();
-    let boat = Session::new();
+    let desk = enabled_session();
+    let boat = enabled_session();
     let udp = std::net::UdpSocket::bind("[::1]:0").unwrap();
     let taken = udp.local_addr().unwrap().port();
     boat.json(&["server", "start"]);
@@ -594,8 +666,8 @@ async fn removing_a_member_closes_lines_even_while_it_is_dialing() {
     use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, endpoint::presets};
 
     let home = Home::new();
-    let desk = Session::new();
-    let client = Session::new();
+    let desk = enabled_session();
+    let client = enabled_session();
     let desk_key: EndpointId =
         join(&desk, &home.invite(), &["--name", "desk"])["key"].as_str().unwrap().parse().unwrap();
     let client_key = join(&client, &home.invite(), &["--client"])["key"].as_str().unwrap().to_owned();

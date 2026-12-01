@@ -39,9 +39,6 @@ More
   update [--version X|--from <file>]   latest release, at least X, or a build
   machine add|ls|login|update|rename|rm   other machines, over ssh or a command
                               (--via 'fly ssh console -a x --pty=false -C')
-  home init|serve|invite|ls|access|block|rm|stop
-                               run a Home and manage its members
-  join                        join a Home with the invitation token on stdin
   connect                     the API over stdin/stdout (ssh box hc connect)
   schema                      the API as JSON Schema, for app builders
 

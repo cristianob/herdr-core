@@ -625,7 +625,9 @@ async fn handle(
     let route = crate::remote::route(core, method, &params);
     let result = match route {
         _ if method == "home.reload" => match plain {
-            Some(_) => crate::home::reload(core).map(|()| Value::Null).map_err(|e| RpcError::internal(e.to_string())),
+            Some(_) => crate::home::require_enabled(core.home_enrollment.is_some()).and_then(|()| {
+                crate::home::reload(core).map(|()| Value::Null).map_err(|e| RpcError::internal(e.to_string()))
+            }),
             None => Err(RpcError::new("denied", "Home reload requires the local control socket", "")),
         },
         Ok(Some(_)) if home => Err(RpcError::new("denied", "a Home line can only reach this core", "")),

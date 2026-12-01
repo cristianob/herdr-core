@@ -91,6 +91,9 @@ fn join_lock(paths: &Paths) -> io::Result<Option<std::fs::File>> {
 pub(super) fn core_info(paths: &Paths) -> io::Result<crate::api::CoreInfo> {
     let stream = crate::client::connect_or_start(paths).map_err(|e| error(e.message))?;
     let hello = crate::client::call(&stream, "hello", json!({})).map_err(|e| error(e.message))?;
+    if !hello["features"].as_array().is_some_and(|features| features.iter().any(|feature| feature == super::FEATURE)) {
+        return Err(error("Home is disabled on this core. Restart the core after enabling Home in its config."));
+    }
     Ok(serde_json::from_value(hello["core"].clone())?)
 }
 
@@ -560,7 +563,8 @@ impl Home {
 }
 
 pub(crate) fn reload(core: &Arc<Core>) -> io::Result<()> {
-    let mut sender = core.home_enrollment.0.lock().unwrap();
+    let Some(enrollment) = &core.home_enrollment else { return Ok(()) };
+    let mut sender = enrollment.0.lock().unwrap();
     if let Some(sender) = sender.as_ref() {
         sender.send_replace(());
         return Ok(());

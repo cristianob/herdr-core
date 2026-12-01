@@ -13,15 +13,20 @@ pub struct Paths {
     pub config: PathBuf,
 }
 
+fn xdg(var: &str, fallback: PathBuf) -> PathBuf {
+    std::env::var_os(var).filter(|v| !v.is_empty()).map_or(fallback, PathBuf::from)
+}
+
+pub(crate) fn config_path(config_home: PathBuf) -> PathBuf {
+    xdg("XDG_CONFIG_HOME", config_home).join("herdr-core").join("config.toml")
+}
+
 impl Paths {
     pub fn from_env() -> Result<Paths, RpcError> {
         let session = session(std::env::var("HC_SESSION").ok())?;
-        let xdg = |var: &str, fallback: PathBuf| {
-            std::env::var_os(var).filter(|v| !v.is_empty()).map_or(fallback, PathBuf::from)
-        };
         let (state_home, config_home) = crate::platform::data_dirs();
         let state = xdg("XDG_STATE_HOME", state_home).join("herdr-core").join(&session);
-        let config = xdg("XDG_CONFIG_HOME", config_home).join("herdr-core").join("config.toml");
+        let config = config_path(config_home);
         // Where sockets go (Windows: the named pipe namespace), and their name prefix.
         let (run, prefix) = crate::platform::endpoints(&state);
         // HC_SOCKET, else `socket` in config, else the runtime dir. The holder sits beside it.

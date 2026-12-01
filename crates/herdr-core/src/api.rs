@@ -25,6 +25,10 @@ pub const FEATURES: &[&str] = &[
     "restart_environment",
     "put_chunks",
 ];
+
+pub(crate) fn features(core: &Core) -> Vec<&'static str> {
+    FEATURES.iter().copied().chain(core.home_enrollment.is_some().then_some(crate::home::FEATURE)).collect()
+}
 pub const FINISHED_LINES: usize = 1000;
 /// Terminal identity variables replaced by the core's defaults unless explicitly overridden.
 pub const IDENTITY_VARS: &[&str] = &["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM"];
@@ -81,7 +85,7 @@ methods! { Ctx<'_>;
         errors ["invalid_params"];
     "home.block" => home_block, HomeBlockParams => HomeBlockResult,
         "Block or unblock a Home member on this core.",
-        errors ["denied", "invalid_params", "unavailable", "internal"];
+        errors ["denied", "home_disabled", "invalid_params", "unavailable", "internal"];
     "terminal.run" => terminal_run, RunParams => RunResult,
         "Start a program in a new terminal; or, when argv[0] names a template, start its command and send its body plus the rest of argv as the first message once the agent is ready. Returns once it runs (and the first message is sent or not).",
         errors ["invalid_params", "name_taken", "spawn_failed", "unavailable", "invalid_template", "not_found", "machine_unknown", "config"];
@@ -209,7 +213,7 @@ async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, RpcError> {
         core: core.info.clone(),
         framed: p.framed,
         methods: METHOD_NAMES.iter().map(|m| m.to_string()).collect(),
-        features: FEATURES.iter().map(|f| f.to_string()).collect(),
+        features: features(core.core).into_iter().map(String::from).collect(),
         login_session: core.login_session,
         keeps_running_after_logout,
         logout_linger_user,
@@ -706,6 +710,7 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
 }
 
 async fn home_block(core: Ctx<'_>, p: HomeBlockParams) -> Result<HomeBlockResult, RpcError> {
+    crate::home::require_enabled(core.home_enrollment.is_some())?;
     if from_afar(core) {
         return Err(RpcError::new("denied", "change blocks from this core's console", ""));
     }
