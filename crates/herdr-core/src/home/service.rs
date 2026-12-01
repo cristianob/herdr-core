@@ -121,18 +121,30 @@ pub struct Join {
 }
 
 struct Location {
+    #[allow(dead_code)]
+    session: String,
     state: PathBuf,
     socket: PathBuf,
 }
 
 impl Location {
-    fn new() -> Self {
+    fn new() -> io::Result<Self> {
+        let session = crate::paths::session_name().map_err(|e| error(e.message))?;
         let root = std::env::var_os("XDG_STATE_HOME")
             .filter(|value| !value.is_empty())
             .map_or_else(|| platform::data_dirs().0, PathBuf::from);
-        let state = root.join("herdr-home");
-        let socket = std::env::var_os(START_SOCKET).map_or_else(|| platform::home_endpoint(&state), PathBuf::from);
-        Self { state, socket }
+        let state = root.join("herdr-home").join(&session);
+        let socket = std::env::var_os(START_SOCKET)
+            .filter(|value| !value.is_empty())
+            .map_or_else(|| platform::home_endpoint(&state, &session), PathBuf::from);
+        if socket.as_os_str().len() > platform::MAX_SOCKET_PATH {
+            return Err(error(format!(
+                "the Home socket path for session {session:?} is too long here ({} bytes; this system allows {})",
+                socket.as_os_str().len(),
+                platform::MAX_SOCKET_PATH,
+            )));
+        }
+        Ok(Self { session, state, socket })
     }
 }
 
@@ -555,7 +567,7 @@ impl State {
 }
 
 pub fn run(cmd: HomeCmd) -> io::Result<Value> {
-    let location = Location::new();
+    let location = Location::new()?;
     let file = location.state.join("home.json");
     match cmd {
         HomeCmd::Serve => {

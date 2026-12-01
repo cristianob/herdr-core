@@ -92,6 +92,10 @@ fn write_with(path: &Path, bytes: &[u8], open: impl FnOnce(&Path) -> io::Result<
 /// Hex digits in a holder's socket name.
 pub const HOLDER_ID: usize = 8;
 
+pub(crate) fn session_name() -> Result<String, RpcError> {
+    session(std::env::var("HC_SESSION").ok())
+}
+
 /// The session name goes into folder and pipe names. Spaces around it are
 /// dropped (cmd's `set X=a & ...` keeps the one before `&`); characters a
 /// path can't hold are refused.

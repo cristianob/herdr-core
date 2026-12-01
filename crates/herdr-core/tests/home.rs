@@ -108,7 +108,7 @@ impl Home {
     }
 
     fn state(&self) -> Value {
-        load(&self.0, "state/herdr-home/home.json")
+        load(&self.0, "state/herdr-home/test/home.json")
     }
 }
 
@@ -536,16 +536,35 @@ fn a_new_address_preserves_home_and_member_keys() {
 }
 
 #[test]
-fn local_console_manages_the_home_from_another_session_with_its_core_stopped() {
+fn local_console_manages_the_home_with_its_core_stopped_and_sessions_stay_isolated() {
     let home = Home::new();
     let owner = home.state()["designated"].clone();
     home.0.json(&["server", "stop"]);
-    let output = home.0.cmd().env("HC_SESSION", "another").args(["--json", "home", "ls"]).output().unwrap();
-    assert!(output.status.success());
-    let list: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let list = home.0.json(&["home", "ls"]);
     assert_eq!(list["members"][0]["core"]["id"], owner);
     assert!(!home.0.connect_ok());
+    // Another HC_SESSION uses its own Home state dir and socket, never touching this Home.
+    let other_ls = home.0.cmd().env("HC_SESSION", "another").args(["--json", "home", "ls"]).output().unwrap();
+    assert!(!other_ls.status.success());
+    let other_stop = home.0.cmd().env("HC_SESSION", "another").args(["--json", "home", "stop"]).output().unwrap();
+    assert!(!other_stop.status.success());
+    assert!(home.0.hc(&["home", "ls"]).status.success(), "the first session's Home is still running");
     assert!(!home.0.root.join("state/herdr-core/another").exists());
+    assert!(!home.0.root.join("state/herdr-home/another").exists());
+    let port = free_port();
+    let other_init = home
+        .0
+        .cmd()
+        .env("HC_SESSION", "another")
+        .args(["--json", "home", "init", "--ip", "127.0.0.1", "--port", &port])
+        .output()
+        .unwrap();
+    assert!(other_init.status.success(), "{}", String::from_utf8_lossy(&other_init.stderr));
+    assert!(home.0.root.join("state/herdr-home/another/home.json").is_file());
+    assert!(home.0.root.join("run/herdr-core/home/another.sock").exists());
+    assert!(home.0.cmd().env("HC_SESSION", "another").args(["--json", "home", "stop"]).status().unwrap().success());
+    assert!(home.0.cmd().env("HC_SESSION", "another").args(["--json", "server", "stop"]).status().unwrap().success());
+    assert!(home.0.hc(&["home", "ls"]).status.success(), "stopping the other session kept the first Home running");
 }
 
 #[test]
