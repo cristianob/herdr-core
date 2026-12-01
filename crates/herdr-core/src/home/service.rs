@@ -18,9 +18,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 mod https;
+#[cfg(test)]
+mod tests;
 
 const START_ERROR: &str = "HC_HOME_START_ERROR";
 const START_SOCKET: &str = "HC_HOME_START_SOCKET";
+const HINT_MIN_INTERVAL: Duration = Duration::from_secs(3);
+const EXPIRED_TOMBSTONE_GRACE: u64 = 86_400;
 
 #[derive(Subcommand)]
 pub enum HomeCmd {
@@ -167,6 +171,8 @@ struct State {
     invites: BTreeMap<String, Redemption>,
     #[serde(default)]
     revoked: BTreeSet<EndpointId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    expired_revoked: BTreeMap<EndpointId, u64>,
     #[serde(default)]
     designated: Option<String>,
 }
@@ -184,10 +190,28 @@ struct Redemption {
 struct Shared {
     path: PathBuf,
     state: Mutex<State>,
+    signed_book: Mutex<Option<(u64, SignedBook)>>,
     hints: Mutex<Hints>,
+    hint_times: Mutex<BTreeMap<EndpointId, std::time::Instant>>,
     updates: tokio::sync::watch::Sender<()>,
     join_limit: https::JoinLimit,
     relay_off: bool,
+}
+
+impl Shared {
+    fn new(path: PathBuf, state: State) -> Self {
+        let relay_off = state.addr.relay_off;
+        Self {
+            path,
+            state: Mutex::new(state),
+            signed_book: Mutex::new(None),
+            hints: Default::default(),
+            hint_times: Default::default(),
+            updates: tokio::sync::watch::channel(()).0,
+            join_limit: Default::default(),
+            relay_off,
+        }
+    }
 }
 
 impl std::fmt::Debug for Shared {
@@ -218,11 +242,39 @@ impl Shared {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn snapshot(&self, state: &State) -> io::Result<Snapshot> {
+    fn signed_book(&self, state: &State) -> io::Result<SignedBook> {
+        let mut cache = self.signed_book.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((revision, book)) = cache.as_ref()
+            && *revision == state.book.revision
+        {
+            return Ok(book.clone());
+        }
+        let signed = SignedBook::new(&state.book, &SecretKey::from_bytes(&state.key))?;
+        *cache = Some((state.book.revision, signed.clone()));
+        Ok(signed)
+    }
+
+    fn filtered_hints(&self, book: &Book, recipient: EndpointId, now: u64) -> Hints {
+        self.hints
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|&(&peer, _)| book.allows(recipient, peer, now) || book.allows(peer, recipient, now))
+            .map(|(peer, addrs)| (*peer, addrs.clone()))
+            .collect()
+    }
+
+    fn snapshot(&self, state: &State, recipient: EndpointId) -> io::Result<Snapshot> {
         Ok(Snapshot {
-            book: SignedBook::new(&state.book, &SecretKey::from_bytes(&state.key))?,
-            hints: self.hints.lock().unwrap().clone(),
+            book: self.signed_book(state)?,
+            hints: self.filtered_hints(&state.book, recipient, clock()),
         })
+    }
+
+    fn hint_wait(&self, id: EndpointId, interval: Duration) -> Option<Duration> {
+        let times = self.hint_times.lock().unwrap_or_else(|p| p.into_inner());
+        let last = times.get(&id)?;
+        interval.checked_sub(last.elapsed()).filter(|d| !d.is_zero())
     }
 
     fn invite(&self, args: InviteArgs) -> io::Result<Value> {
@@ -234,6 +286,7 @@ impl Shared {
         let now = clock();
         let mut next = state.clone();
         next.invites.retain(|_, value| value.deadline > now);
+        next.prune_expired_tombstones(now, EXPIRED_TOMBSTONE_GRACE);
         let inbound = inbound(&state.book, &args.inbound)?.unwrap_or_default();
         next.invites
             .insert(token_hash(&token), Redemption { deadline: now + 600, used_by: None, ttl: args.ttl, inbound });
@@ -257,7 +310,7 @@ impl Shared {
         }
         if let Some(key) = redemption.used_by {
             return if key == member.key && state.book.members.get(&key).is_some_and(|m| m.policy.live(clock())) {
-                self.snapshot(&state)
+                self.snapshot(&state, member.key)
             } else {
                 Err(error("invitation has already been used"))
             };
@@ -275,7 +328,7 @@ impl Shared {
             let mut next = state.clone();
             next.invites.get_mut(&token).unwrap().used_by = Some(member.key);
             self.persist(&mut state, next)?;
-            return self.snapshot(&state);
+            return self.snapshot(&state, member.key);
         }
         if let Some(core) = &member.core {
             crate::addr::check_name(&core.name).map_err(|e| error(e.message))?;
@@ -297,17 +350,20 @@ impl Shared {
         if redemption.ttl.is_some() && member.core.is_none() {
             return Err(error("a sandbox invitation requires a core"));
         }
+        let now = clock();
         member.policy = Policy {
-            expires_at: redemption.ttl.map(|ttl| clock().saturating_add(ttl)),
+            expires_at: redemption.ttl.map(|ttl| now.saturating_add(ttl)),
             outbound_off: redemption.ttl.is_some(),
             inbound: redemption.inbound.clone(),
         };
+        let member_key = member.key;
         let mut next = state.clone();
-        next.invites.get_mut(&token).unwrap().used_by = Some(member.key);
-        next.book.members.insert(member.key, member);
+        next.prune_expired_tombstones(now, EXPIRED_TOMBSTONE_GRACE);
+        next.invites.get_mut(&token).unwrap().used_by = Some(member_key);
+        next.book.members.insert(member_key, member);
         next.book.revision += 1;
         self.persist(&mut state, next)?;
-        self.snapshot(&state)
+        self.snapshot(&state, member_key)
     }
 
     fn remove(&self, member: &str) -> io::Result<EndpointId> {
@@ -358,12 +414,20 @@ impl Shared {
     }
 
     fn revoke(&self, state: &mut State, keys: &[EndpointId]) -> io::Result<()> {
+        let now = clock();
         let mut next = state.clone();
-        next.revoked.extend(keys);
+        for key in keys {
+            if let Some(exp) = next.book.members.get(key).and_then(|member| member.policy.expires_at) {
+                next.expired_revoked.insert(*key, now.max(exp));
+            }
+            next.revoked.insert(*key);
+        }
         next.book.members.retain(|key, _| !keys.contains(key));
+        next.prune_expired_tombstones(now, EXPIRED_TOMBSTONE_GRACE);
         next.book.revision += 1;
         self.persist(state, next)?;
         self.hints.lock().unwrap().retain(|key, _| !keys.contains(key));
+        self.hint_times.lock().unwrap_or_else(|p| p.into_inner()).retain(|key, _| !keys.contains(key));
         Ok(())
     }
 
@@ -407,10 +471,16 @@ impl Shared {
         let known = net::known_servers(&primary, relay_off).await;
         let mut state = self.lock();
         let mut next = state.clone();
-        if next.set_known(known) || next.renewal_due() {
+        let pruned = next.prune_expired_tombstones(clock(), EXPIRED_TOMBSTONE_GRACE);
+        let renew = next.set_known(known) || next.renewal_due();
+        if renew {
             https::issue_leaf(&mut next)?;
+        }
+        if renew || pruned {
             self.persist(&mut state, next)?;
-            leaf.reload(&state)?;
+            if renew {
+                leaf.reload(&state)?;
+            }
         }
         Ok(())
     }
@@ -432,9 +502,19 @@ impl Shared {
                 addresses.truncate(32);
                 addresses.sort_unstable();
                 addresses.dedup();
-                if is_core && self.lock().book.members.contains_key(&id) {
+                if !is_core || !self.lock().book.members.contains_key(&id) {
+                    continue;
+                }
+                if self.hints.lock().unwrap().get(&id) == Some(&addresses) {
+                    continue;
+                }
+                if let Some(wait) = self.hint_wait(id, HINT_MIN_INTERVAL) {
+                    tokio::time::sleep(wait).await;
+                }
+                if self.lock().book.members.contains_key(&id) {
                     let previous = self.hints.lock().unwrap().insert(id, addresses.clone());
                     if previous.as_ref() != Some(&addresses) {
+                        self.hint_times.lock().unwrap_or_else(|p| p.into_inner()).insert(id, std::time::Instant::now());
                         self.updates.send_replace(());
                     }
                 }
@@ -442,20 +522,29 @@ impl Shared {
         };
         let push = async {
             let mut updates = self.updates.subscribe();
+            let mut last_sent: Option<(u64, Hints)> = None;
             loop {
-                let message = {
+                let (message, revision) = {
                     let state = self.lock();
                     if state.revoked.contains(&id) {
-                        Control::Revoked { revoked: state.removal_receipt(id) }
+                        (Control::Revoked { revoked: state.removal_receipt(id) }, None)
                     } else {
-                        Control::Book(self.snapshot(&state)?)
+                        (Control::Book(self.snapshot(&state, id)?), Some(state.book.revision))
                     }
                 };
-                book::write(&mut tx, &message).await?;
-                if matches!(message, Control::Revoked { .. }) {
-                    let _ = tx.finish();
-                    let _ = tokio::time::timeout(Duration::from_millis(400), tx.stopped()).await;
-                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Home membership removed"));
+                match &message {
+                    Control::Book(snapshot)
+                        if revision.is_some() && last_sent.as_ref() == Some(&(revision.unwrap(), snapshot.hints.clone())) => {}
+                    Control::Book(snapshot) => {
+                        book::write(&mut tx, &message).await?;
+                        last_sent = revision.map(|rev| (rev, snapshot.hints.clone()));
+                    }
+                    Control::Revoked { .. } => {
+                        book::write(&mut tx, &message).await?;
+                        let _ = tx.finish();
+                        let _ = tokio::time::timeout(Duration::from_millis(400), tx.stopped()).await;
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Home membership removed"));
+                    }
                 }
                 updates.changed().await.map_err(error)?;
             }
@@ -509,10 +598,24 @@ impl State {
             book: Book::default(),
             invites: BTreeMap::new(),
             revoked: BTreeSet::new(),
+            expired_revoked: BTreeMap::new(),
             designated: None,
         };
         https::issue_leaf(&mut state)?;
         Ok(state)
+    }
+
+    fn prune_expired_tombstones(&mut self, now: u64, grace: u64) -> bool {
+        let mut pruned = false;
+        self.expired_revoked.retain(|key, &mut expired_at| {
+            let keep = now.saturating_sub(expired_at) < grace;
+            if !keep {
+                self.revoked.remove(key);
+                pruned = true;
+            }
+            keep
+        });
+        pruned
     }
 
     fn renewal_due(&self) -> bool {
@@ -776,14 +879,7 @@ async fn serve(location: Location) -> io::Result<()> {
     let addr = state.addr.clone();
     let key = SecretKey::from_bytes(&state.key);
     let (tls, leaf) = https::server_tls(&state)?;
-    let shared = Arc::new(Shared {
-        path,
-        state: Mutex::new(state),
-        hints: Default::default(),
-        updates: tokio::sync::watch::channel(()).0,
-        join_limit: Default::default(),
-        relay_off: addr.relay_off,
-    });
+    let shared = Arc::new(Shared::new(path, state));
     let term = platform::termination();
     tokio::pin!(term);
     let local_relay = addr.relay_loopback();

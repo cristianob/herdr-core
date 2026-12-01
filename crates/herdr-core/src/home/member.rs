@@ -3,7 +3,7 @@ use super::net::{self, CORE_ALPN, HOME_ALPN, SHARED_CORE_ALPN, error};
 use super::removed_error;
 use super::service::{self, Join};
 use crate::machines::{Dialed, Machine};
-use crate::paths::{Paths, read_state, write_atomic, write_secret};
+use crate::paths::{Paths, read_state, write_atomic, write_secret, write_secret_nosync};
 use crate::rpc::RpcError;
 use crate::runtime::Core;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, Watcher};
@@ -57,11 +57,12 @@ fn notify_core(paths: &Paths) -> io::Result<()> {
     Ok(())
 }
 
-fn save_local(path: &Path, data: &Local) -> io::Result<()> {
-    write_secret(path, &serde_json::to_vec(data)?)
+fn save_local(path: &Path, data: &Local, sync: bool) -> io::Result<()> {
+    let bytes = serde_json::to_vec(data)?;
+    if sync { write_secret(path, &bytes) } else { write_secret_nosync(path, &bytes) }
 }
 
-async fn save_current(paths: &Paths, data: &Local) -> io::Result<()> {
+async fn save_current(paths: &Paths, data: &Local, sync: bool) -> io::Result<()> {
     let _lock = loop {
         if let Some(lock) = join_lock(paths)? {
             break lock;
@@ -77,7 +78,7 @@ async fn save_current(paths: &Paths, data: &Local) -> io::Result<()> {
     if let (Some(next), Some(previous)) = (&data.snapshot, &current.snapshot) {
         next.book.verify_update(data.home.key, &previous.book)?;
     }
-    save_local(&path, data)
+    save_local(&path, data, sync)
 }
 
 fn join_lock(paths: &Paths) -> io::Result<Option<std::fs::File>> {
@@ -135,18 +136,18 @@ pub(super) fn designate(
         },
     };
     if local.snapshot.is_none() {
-        save_local(&file, &local)?;
+        save_local(&file, &local, true)?;
     }
     let key = SecretKey::from_bytes(&local.key).public();
     let member = Member { key, name: info.name.clone(), core: Some(info), policy: Default::default() };
     let mut snapshot = record(member)?;
     if let Some(previous) = local.snapshot {
         let book = snapshot.book.verify_update(addr.key, &previous.book)?;
-        merge_hints(&mut snapshot.hints, &previous.hints, &book);
+        merge_hints(&mut snapshot.hints, &previous.hints, &book, key);
     }
     local.home = addr.clone();
     local.snapshot = Some(snapshot);
-    save_local(&file, &local)?;
+    save_local(&file, &local, true)?;
     drop(_lock);
     notify_core(paths)
 }
@@ -224,7 +225,7 @@ pub(super) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Valu
     }
     let addr = invite.home.clone();
     if local.snapshot.is_none() {
-        save_local(&file, &local)?;
+        save_local(&file, &local, true)?;
     }
     if enrolled
         .as_ref()
@@ -237,7 +238,7 @@ pub(super) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Valu
     let mut snapshot = service::runtime()?.block_on(service::enroll(&addr, request))?;
     let book = if let Some(previous) = &local.snapshot {
         let book = snapshot.book.verify_update(addr.key, &previous.book)?;
-        merge_hints(&mut snapshot.hints, &previous.hints, &book);
+        merge_hints(&mut snapshot.hints, &previous.hints, &book, key.public());
         book
     } else {
         snapshot.book.verify(addr.key)?
@@ -246,7 +247,7 @@ pub(super) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Valu
     local.home = book.home.filter(|home| home.identity_matches(&addr)).unwrap_or(addr);
     local.request_id = request_id;
     local.snapshot = Some(snapshot);
-    save_local(&file, &local)?;
+    save_local(&file, &local, true)?;
     drop(_lock);
     if !args.client {
         notify_core(paths)?;
@@ -254,10 +255,12 @@ pub(super) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Valu
     Ok(json!({"joined": member.name, "key": member.key}))
 }
 
-fn merge_hints(hints: &mut Hints, previous: &Hints, book: &Book) {
-    hints.retain(|key, _| book.members.contains_key(key));
+fn merge_hints(hints: &mut Hints, previous: &Hints, book: &Book, me: EndpointId) {
+    let now = clock();
+    let reachable = |key: &EndpointId| book.allows(me, *key, now) || book.allows(*key, me, now);
+    hints.retain(|key, _| reachable(key));
     for (key, addresses) in previous {
-        if book.members.contains_key(key) {
+        if reachable(key) {
             hints.entry(*key).or_insert_with(|| addresses.clone());
         }
     }
@@ -493,16 +496,17 @@ impl Home {
     }
 
     async fn receive(&self, core: &Arc<Core>, local: &mut Local, mut snapshot: Snapshot) -> io::Result<bool> {
-        let (book, changed) = {
+        let (book, book_changed, hints_changed) = {
             let current = self.view.lock().unwrap();
             let previous = &local.snapshot.as_ref().expect("control has its enrollment book").book;
             let book = snapshot.book.verify_update(self.addr.key, previous)?;
-            merge_hints(&mut snapshot.hints, &current.hints, &book);
-            let changed = book.revision != current.book.revision || snapshot.hints != current.hints;
-            (book, changed)
+            merge_hints(&mut snapshot.hints, &current.hints, &book, self.endpoint.id());
+            let book_changed = book.revision != current.book.revision;
+            let hints_changed = snapshot.hints != current.hints;
+            (book, book_changed, hints_changed)
         };
         let removed = !book.members.contains_key(&self.endpoint.id());
-        if changed {
+        if book_changed || hints_changed {
             if let Some(addr) = &book.home {
                 if !local.home.identity_matches(addr) {
                     return Err(error("the signed Home address has a different identity"));
@@ -514,7 +518,7 @@ impl Home {
             }
             self.apply(core, book, snapshot.hints.clone());
             local.snapshot = Some(snapshot);
-            save_current(&core.paths, local).await?;
+            save_current(&core.paths, local, book_changed).await?;
         }
         Ok(removed)
     }
@@ -524,7 +528,7 @@ impl Home {
         receipt.verify(local.home.key, self.endpoint.id(), revision)?;
         self.apply(core, Book::default(), Hints::default());
         local.revoked = Some(receipt);
-        save_current(&core.paths, local).await
+        save_current(&core.paths, local, true).await
     }
 
     async fn expiry(&self, core: &Arc<Core>) -> ! {

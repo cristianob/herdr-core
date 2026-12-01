@@ -711,14 +711,20 @@ fn a_sandbox_accepts_only_selected_members_and_expires_with_home_offline() {
     let desk = enabled_session();
     let phone = enabled_session();
     let box_core = enabled_session();
-    join(&desk, &home.invite(), &["--name", "desk"]);
-    join(&phone, &home.invite(), &["--name", "phone"]);
+    let desk_joined = join(&desk, &home.invite(), &["--name", "desk"]);
+    let phone_joined = join(&phone, &home.invite(), &["--name", "phone"]);
     let token = home.invite_with(&["--temp", "--ttl", "6s", "--inbound", "desk"]);
-    join(&box_core, &token, &["--name", "box"]);
+    let box_joined = join(&box_core, &token, &["--name", "box"]);
     assert!(!home.0.hc(&["home", "access", "box", "--outbound", "on"]).status.success());
     eventually(Duration::from_secs(4), || machine(&desk, "box")["state"] == "connected");
     assert!(machine(&phone, "box").is_null());
     assert_eq!(box_core.json(&["machine", "ls"])["machines"], json!([]));
+    // Hints are scoped to reachable peers: sandbox never learns phone's addresses, and phone never learns sandbox's.
+    let box_hints = load(&box_core, "state/herdr-core/test/home-member.json")["snapshot"]["hints"].clone();
+    assert!(box_hints.get(phone_joined["key"].as_str().unwrap()).is_none(), "sandbox got unreachable peer hint: {box_hints}");
+    assert!(box_hints.get(desk_joined["key"].as_str().unwrap()).is_some(), "sandbox missing allowed peer hint: {box_hints}");
+    let phone_hints = load(&phone, "state/herdr-core/test/home-member.json")["snapshot"]["hints"].clone();
+    assert!(phone_hints.get(box_joined["key"].as_str().unwrap()).is_none(), "phone got unreachable sandbox hint: {phone_hints}");
     let terminal = box_core.json(&["run", "--bg", "stty raw -echo; printf ready; cat"]);
     let address = format!("box/{}", terminal["address"].as_str().unwrap());
     let mut viewer = Viewer::attach(&desk, &address, 80, 24, json!({}));

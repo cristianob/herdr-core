@@ -73,18 +73,29 @@ pub fn read_state<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_with(path, bytes, crate::platform::open_state_temp)
+    write_with(path, bytes, crate::platform::open_state_temp, true)
 }
 
 pub(crate) fn write_secret(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_with(path, bytes, crate::platform::open_secret_temp)
+    write_with(path, bytes, crate::platform::open_secret_temp, true)
 }
 
-fn write_with(path: &Path, bytes: &[u8], open: impl FnOnce(&Path) -> io::Result<std::fs::File>) -> io::Result<()> {
+pub(crate) fn write_secret_nosync(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_with(path, bytes, crate::platform::open_secret_temp, false)
+}
+
+fn write_with(
+    path: &Path,
+    bytes: &[u8],
+    open: impl FnOnce(&Path) -> io::Result<std::fs::File>,
+    sync: bool,
+) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     let mut file = open(&tmp)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    if sync {
+        file.sync_all()?;
+    }
     drop(file);
     std::fs::rename(tmp, path)
 }

@@ -509,14 +509,7 @@ mod tests {
         let state =
             State::new(super::super::Server::try_from("127.0.0.1:443".to_string()).unwrap(), None, false).unwrap();
         let (tls, _) = server_tls(&state).unwrap();
-        let shared = Arc::new(Shared {
-            path: std::path::PathBuf::new(),
-            state: Mutex::new(state),
-            hints: Default::default(),
-            updates: tokio::sync::watch::channel(()).0,
-            join_limit: Default::default(),
-            relay_off: false,
-        });
+        let shared = Arc::new(Shared::new(std::path::PathBuf::new(), state));
         let relay = RelayService::new(
             Handlers::default(),
             Default::default(),
