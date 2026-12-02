@@ -26,7 +26,9 @@ fn joins_are_key_bound_and_use_the_pinned_ca() {
     let raw = URL_SAFE_NO_PAD.decode(encoded).unwrap();
     let mut forged: Value = serde_json::from_slice(&raw).unwrap();
     let wrong = enabled_session();
-    forged["home"]["ca_sha256"][0] = (forged["home"]["ca_sha256"][0].as_u64().unwrap() ^ 1).into();
+    let ca_hex = forged["home"]["ca_sha256"].as_str().unwrap().to_owned();
+    let flipped = format!("{}{}", if ca_hex.starts_with('0') { '1' } else { '0' }, &ca_hex[1..]);
+    forged["home"]["ca_sha256"] = flipped.into();
     let forged = format!("herdr-home/0:{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&forged).unwrap()));
     let rejected = wrong.hc_input(&["join", "--client"], forged.as_bytes());
     assert!(!rejected.status.success(), "accepted wrong CA pin");
@@ -436,7 +438,8 @@ fn join_supports_code_arg_ssh_target_and_tty_enter_prompt() {
             && common::text(&tty_joiner, term).contains("JOIN_OK")
     });
 
-    // 4. `hc home invite` draws a half-block QR code on a TTY, while piped and --json stay unchanged.
+    // 4. `hc home invite` draws a half-block QR code on a large enough TTY, warns on a small one,
+    // while piped and --json stay unchanged.
     let piped = home.0.hc(&["home", "invite"]);
     assert!(piped.status.success(), "{}", String::from_utf8_lossy(&piped.stderr));
     let piped_json: Value = serde_json::from_slice(&piped.stdout).unwrap();
@@ -444,7 +447,19 @@ fn join_supports_code_arg_ssh_target_and_tty_enter_prompt() {
     let piped_text = String::from_utf8_lossy(&piped.stdout);
     assert!(!piped_text.contains('▀') && !piped_text.contains('▄') && !piped_text.contains('█'), "{piped_text}");
 
-    let tty_invite = home.0.json(&["run", "--bg", "--", home.0.bin.to_str().unwrap(), "home", "invite"]);
+    // A small TTY (80x24) is too short for the QR code -> warns and still prints the code.
+    let small_cmd = format!("stty rows 24 cols 80 && exec '{}' home invite", home.0.bin.display());
+    let small_invite = home.0.json(&["run", "--bg", "--", "sh", "-c", &small_cmd]);
+    let small_term = small_invite["address"].as_str().unwrap();
+    eventually(Duration::from_secs(5), || home.0.json(&["get", small_term])["state"] == "finished");
+    let small_screen = common::text(&home.0, small_term);
+    assert!(small_screen.contains("hc join herdr-home/0:"), "{small_screen}");
+    assert!(small_screen.contains("make the window bigger to scan"), "{small_screen}");
+    assert!(!small_screen.contains('▀') && !small_screen.contains('▄') && !small_screen.contains('█'));
+
+    // Larger TTY (100x50) draws the half-block QR code.
+    let big_cmd = format!("stty rows 50 cols 100 && exec '{}' home invite", home.0.bin.display());
+    let tty_invite = home.0.json(&["run", "--bg", "--", "sh", "-c", &big_cmd]);
     let invite_term = tty_invite["address"].as_str().unwrap();
     eventually(Duration::from_secs(5), || home.0.json(&["get", invite_term])["state"] == "finished");
     let screen = common::text(&home.0, invite_term);

@@ -11,9 +11,11 @@ and connect directly to members over tailnet addresses.
 ## Enrollment
 
 An invitation is `herdr-home/0:` followed by unpadded base64url JSON. It has
-`home` (`server` as `host:port`, optional `qad` UDP port, `ca_sha256` as 32
-bytes, `key` as an iroh endpoint ID, optional `known` addresses in the same
-format as `server`, and optional `relay_off`), and `token` as 64 hex
+`home` (`server` as `host:port`, optional `qad` UDP port omitted when absent,
+`ca_sha256` as 64 lowercase hex characters — decoders also accept the legacy
+32-byte JSON array — `key` as an iroh endpoint ID, optional `known` addresses
+in the same format as `server` omitted from new invitations since the snapshot
+carries them after joining, and optional `relay_off`), and `token` as 64 hex
 characters. IPv6 literals in addresses are in brackets.
 Verify the last certificate in the presented chain against `ca_sha256` and
 verify the leaf using that root and an IP or DNS SAN matching the invite.

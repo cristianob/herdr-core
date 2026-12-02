@@ -304,10 +304,16 @@ pub(super) fn exec_out(r: &Value) -> ! {
     std::process::exit(code)
 }
 
+pub(super) struct RenderedQr {
+    pub text: String,
+    pub cols: usize,
+    pub rows: usize,
+}
+
 /// Renders a QR code using Unicode half-block characters so two rows fit per
 /// terminal line. Uses black-on-bright-white ANSI cells when `color` is true so
 /// phone cameras scan reliably on both dark and light terminal themes.
-pub(super) fn render_qr(data: &str, color: bool) -> Option<String> {
+pub(super) fn render_qr(data: &str, color: bool) -> Option<RenderedQr> {
     let code = qrcode::QrCode::with_error_correction_level(data.as_bytes(), qrcode::EcLevel::L).ok()?;
     let width = code.width();
     let margin = 2;
@@ -350,5 +356,6 @@ pub(super) fn render_qr(data: &str, color: bool) -> Option<String> {
         }
         lines.push(line);
     }
-    Some(lines.join("\n"))
+    let rows = lines.len();
+    Some(RenderedQr { text: lines.join("\n"), cols: total, rows })
 }

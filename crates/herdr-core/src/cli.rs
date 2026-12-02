@@ -376,7 +376,8 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             let human = if let Some(member) = removal {
                 format!("Removed {member} from Home.")
             } else {
-                home_output(&value, !restricted_invite, std::io::stdout().is_terminal())
+                let tty_size = std::io::stdout().is_terminal().then(crate::attach::window_size);
+                home_output(&value, !restricted_invite, tty_size)
             };
             Out { json: value, human }
         }));
@@ -712,16 +713,26 @@ fn format_inbound(policy: &Value, inbound_names: Option<&Value>) -> String {
 }
 
 /// A request as the JSON the API takes.
-fn home_output(value: &Value, show_ssh_invite: bool, tty: bool) -> String {
+fn home_output(value: &Value, show_ssh_invite: bool, tty_size: Option<(u16, u16)>) -> String {
     if let Some(token) = value["token"].as_str() {
         let mut out = format!("Run on the other device:\n  hc join {token}");
         if show_ssh_invite {
             let host = crate::platform::hostname();
             out.push_str(&format!("\n\nOr over SSH:\n  hc join {host}"));
         }
-        if tty && let Some(qr) = render_qr(token, std::env::var_os("NO_COLOR").is_none()) {
-            out.push_str("\n\n");
-            out.push_str(&qr);
+        if let Some((cols, rows)) = tty_size
+            && let Some(qr) = render_qr(token, std::env::var_os("NO_COLOR").is_none())
+        {
+            let need_rows = qr.rows + 1;
+            if usize::from(cols) >= qr.cols && usize::from(rows) >= need_rows {
+                out.push_str("\n\n");
+                out.push_str(&qr.text);
+            } else {
+                out.push_str(&format!(
+                    "\n\nTerminal is too small for the QR code (need at least {}x{}; make the window bigger to scan).",
+                    qr.cols, need_rows
+                ));
+            }
         }
         return out;
     }

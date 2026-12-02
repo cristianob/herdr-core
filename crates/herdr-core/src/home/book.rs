@@ -147,19 +147,109 @@ pub(super) struct Invite {
     pub token: String,
 }
 
+mod ca_sha256_wire {
+    use serde::{Deserializer, Serializer, de};
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+        let mut hex = String::with_capacity(64);
+        for byte in bytes {
+            use fmt::Write;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        serializer.serialize_str(&hex)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
+        struct Visitor;
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = [u8; 32];
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a 64-character hex string or 32-byte array")
+            }
+
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                if s.len() != 64 {
+                    return Err(E::invalid_length(s.len(), &"64 hex characters"));
+                }
+                let mut out = [0u8; 32];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = u8::from_str_radix(&s[2 * i..2 * i + 2], 16)
+                        .map_err(|_| E::invalid_value(de::Unexpected::Str(s), &"hex digits"))?;
+                }
+                Ok(out)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = [0u8; 32];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(i, &"32 bytes"))?;
+                }
+                if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::invalid_length(33, &"32 bytes"));
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct InviteHome {
+    server: Server,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qad: Option<u16>,
+    #[serde(with = "ca_sha256_wire")]
+    ca_sha256: [u8; 32],
+    key: EndpointId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    known: Vec<Server>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    relay_off: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct InviteWire {
+    home: InviteHome,
+    token: String,
+}
+
 impl Invite {
     pub fn encode(&self) -> io::Result<String> {
-        Ok(format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(self)?)))
+        let wire = InviteWire {
+            home: InviteHome {
+                server: self.home.server.clone(),
+                qad: self.home.qad,
+                ca_sha256: self.home.ca_sha256,
+                key: self.home.key,
+                known: Vec::new(),
+                relay_off: self.home.relay_off,
+            },
+            token: self.token.clone(),
+        };
+        Ok(format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&wire)?)))
     }
 
     pub fn decode(input: &str) -> io::Result<Self> {
         let clean: String = input.chars().filter(|c| !c.is_whitespace()).collect();
         let data = clean.strip_prefix(PREFIX).ok_or_else(|| error("expected a herdr-home/0 invitation"))?;
-        let invite: Self = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(data).map_err(error)?)?;
-        if invite.token.len() != 64 {
+        let wire: InviteWire = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(data).map_err(error)?)?;
+        if wire.token.len() != 64 {
             return Err(error("invalid Home invitation"));
         }
-        Ok(invite)
+        Ok(Self {
+            home: HomeAddr {
+                server: wire.home.server,
+                qad: wire.home.qad,
+                ca_sha256: wire.home.ca_sha256,
+                key: wire.home.key,
+                known: wire.home.known,
+                relay_off: wire.home.relay_off,
+            },
+            token: wire.token,
+        })
     }
 }
 
@@ -501,6 +591,47 @@ mod tests {
         let decoded = Invite::decode(&wrapped).unwrap();
         assert_eq!(decoded.token, invite.token);
         assert!(decoded.home.same_transport(&home));
+    }
+
+    #[test]
+    fn compact_invite_uses_hex_ca_omits_known_and_null_qad_and_decodes_legacy_array() {
+        let home = HomeAddr {
+            server: Server::new("100.65.168.11".into(), 8443).unwrap(),
+            qad: None,
+            ca_sha256: [0xab; 32],
+            key: SecretKey::generate().public(),
+            known: vec![Server::new("fd7a:115c:a1e0::1".into(), 8443).unwrap()],
+            relay_off: true,
+        };
+        let invite = Invite { home: home.clone(), token: "f".repeat(64) };
+        let compact = invite.encode().unwrap();
+        let payload = URL_SAFE_NO_PAD.decode(compact.strip_prefix(PREFIX).unwrap()).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(json["home"]["ca_sha256"], "ab".repeat(32));
+        assert!(json["home"].get("qad").is_none(), "null qad must be omitted: {json}");
+        assert!(json["home"].get("known").is_none(), "known must be omitted from invite: {json}");
+
+        let decoded = Invite::decode(&compact).unwrap();
+        assert_eq!(decoded.home.ca_sha256, [0xab; 32]);
+        assert!(decoded.home.known.is_empty());
+        assert_eq!(decoded.home.qad, None);
+        assert!(decoded.home.relay_off);
+
+        // Legacy invite with 32-number ca_sha256 array, explicit qad: null, and known addresses still decodes.
+        let legacy_json = serde_json::to_vec(&invite).unwrap();
+        let legacy = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(&legacy_json));
+        assert!(compact.len() + 100 < legacy.len(), "compact={} legacy={}", compact.len(), legacy.len());
+        let decoded_legacy = Invite::decode(&legacy).unwrap();
+        assert!(decoded_legacy.home == home);
+        assert_eq!(decoded_legacy.token, invite.token);
+
+        // Malformed hex ca_sha256 is rejected.
+        let bad_hex = serde_json::json!({
+            "home": {"server": "127.0.0.1:8443", "ca_sha256": "zz".repeat(32), "key": home.key},
+            "token": invite.token,
+        });
+        let bad = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&bad_hex).unwrap()));
+        assert!(Invite::decode(&bad).is_err());
     }
 
     #[test]
