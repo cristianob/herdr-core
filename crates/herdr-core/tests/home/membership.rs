@@ -306,22 +306,19 @@ fn a_sandbox_accepts_only_selected_members_and_expires_with_home_offline() {
     eventually(Duration::from_secs(4), || machine(&desk, "box")["state"] == "connected");
     assert!(machine(&phone, "box").is_null());
     assert_eq!(box_core.json(&["machine", "ls"])["machines"], json!([]));
-    // Hints are scoped to reachable peers and stored separately from home-member.json.
+    // Hints are scoped strictly to peers the recipient may dial and stored separately from home-member.json.
     eventually(Duration::from_secs(5), || {
-        let Ok(bytes) = std::fs::read(box_core.root.join("state/herdr-core/test/home-hints.json")) else {
+        let Ok(bytes) = std::fs::read(desk.root.join("state/herdr-core/test/home-hints.json")) else {
             return false;
         };
         let hints: Value = serde_json::from_slice(&bytes).unwrap_or_default();
-        hints.get(desk_joined["key"].as_str().unwrap()).is_some()
+        hints.get(box_joined["key"].as_str().unwrap()).is_some()
     });
     let box_hints = load(&box_core, "state/herdr-core/test/home-hints.json");
     assert!(
-        box_hints.get(phone_joined["key"].as_str().unwrap()).is_none(),
-        "sandbox got unreachable peer hint: {box_hints}"
-    );
-    assert!(
-        box_hints.get(desk_joined["key"].as_str().unwrap()).is_some(),
-        "sandbox missing allowed peer hint: {box_hints}"
+        box_hints.get(phone_joined["key"].as_str().unwrap()).is_none()
+            && box_hints.get(desk_joined["key"].as_str().unwrap()).is_none(),
+        "outbound-off sandbox must not receive peer hints: {box_hints}"
     );
     let phone_hints = load(&phone, "state/herdr-core/test/home-hints.json");
     assert!(
