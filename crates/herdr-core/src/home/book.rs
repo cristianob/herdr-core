@@ -170,13 +170,22 @@ mod ca_sha256_wire {
             }
 
             fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
-                if s.len() != 64 {
-                    return Err(E::invalid_length(s.len(), &"64 hex characters"));
+                let bytes = s.as_bytes();
+                if bytes.len() != 64 {
+                    return Err(E::invalid_length(bytes.len(), &"64 hex characters"));
                 }
+                let nibble = |b: u8| match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                };
                 let mut out = [0u8; 32];
-                for (i, slot) in out.iter_mut().enumerate() {
-                    *slot = u8::from_str_radix(&s[2 * i..2 * i + 2], 16)
-                        .map_err(|_| E::invalid_value(de::Unexpected::Str(s), &"hex digits"))?;
+                for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+                    let (Some(hi), Some(lo)) = (nibble(pair[0]), nibble(pair[1])) else {
+                        return Err(E::invalid_value(de::Unexpected::Str(s), &"hex digits"));
+                    };
+                    *slot = (hi << 4) | lo;
                 }
                 Ok(out)
             }
@@ -625,13 +634,15 @@ mod tests {
         assert!(decoded_legacy.home == home);
         assert_eq!(decoded_legacy.token, invite.token);
 
-        // Malformed hex ca_sha256 is rejected.
-        let bad_hex = serde_json::json!({
-            "home": {"server": "127.0.0.1:8443", "ca_sha256": "zz".repeat(32), "key": home.key},
-            "token": invite.token,
-        });
-        let bad = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&bad_hex).unwrap()));
-        assert!(Invite::decode(&bad).is_err());
+        // Malformed hex and multi-byte UTF-8 ca_sha256 (straddling even byte boundaries) are rejected without panicking.
+        for bad_ca in ["zz".repeat(32), format!("a{}b", "é".repeat(31))] {
+            let bad_hex = serde_json::json!({
+                "home": {"server": "127.0.0.1:8443", "ca_sha256": bad_ca, "key": home.key},
+                "token": invite.token,
+            });
+            let bad = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&bad_hex).unwrap()));
+            assert!(Invite::decode(&bad).is_err());
+        }
     }
 
     #[test]
