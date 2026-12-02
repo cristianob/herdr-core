@@ -8,9 +8,29 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::watch;
 
+/// Effective permissions for one local/remote member pair at connection admission.
+/// Any narrowing closes the pair's shared connection so all in-flight calls and
+/// queued deliveries cancel immediately and any still-allowed direction reconnects
+/// under the new policy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct PairPolicy {
+    outgoing_allowed: bool,
+    incoming_allowed: bool,
+    remote_outbound_off: bool,
+}
+
+impl PairPolicy {
+    fn narrowed(self, next: Self) -> bool {
+        (self.outgoing_allowed && !next.outgoing_allowed)
+            || (self.incoming_allowed && !next.incoming_allowed)
+            || (!self.remote_outbound_off && next.remote_outbound_off)
+    }
+}
+
 pub(super) struct Line {
     conn: WeakConnectionHandle,
     outgoing: bool,
+    policy: PairPolicy,
     ended: Weak<watch::Sender<bool>>,
 }
 
@@ -18,6 +38,7 @@ pub(super) struct Shared {
     id: u64,
     conn: WeakConnectionHandle,
     instance: [u8; 32],
+    policy: PairPolicy,
 }
 
 #[derive(Clone)]
@@ -25,6 +46,7 @@ pub(crate) struct Peer {
     pub(super) conn: Connection,
     home: Arc<Home>,
     outgoing: bool,
+    remote_outbound_off: bool,
     ended: Arc<watch::Sender<bool>>,
 }
 
@@ -33,27 +55,15 @@ impl Peer {
         *self.ended.borrow() || self.conn.close_reason().is_some()
     }
 
-    /// Evaluates live trust and outbound policy under `home.view` (must be called OUTSIDE `core.state`).
-    /// Returns `Some(outbound_off)` if the peer is currently trusted, or `None` if revoked/untrusted.
-    pub fn live_policy(&self) -> Option<bool> {
-        let view = self.home.lock_view();
-        if self.is_ended() || !view.trusts(self.home.endpoint.id(), self.conn.remote_id(), self.outgoing) {
-            return None;
-        }
-        Some(
-            view.book
-                .members
-                .get(&self.conn.remote_id())
-                .is_none_or(|m| m.policy.outbound_off || m.policy.expires_at.is_some()),
-        )
-    }
-
     pub fn trusted(&self) -> bool {
-        self.live_policy().is_some()
+        let view = self.home.lock_view();
+        !self.is_ended() && view.trusts(self.home.endpoint.id(), self.conn.remote_id(), self.outgoing)
     }
 
+    /// Outbound restriction recorded when this peer line was admitted. Any narrowing
+    /// from `false -> true` closes the connection and marks this `Peer` ended.
     pub fn remote_outbound_off(&self) -> bool {
-        self.live_policy().unwrap_or(true)
+        self.remote_outbound_off
     }
 
     pub fn grant_key(&self) -> String {
@@ -98,32 +108,54 @@ impl View {
         Some((entry.id, entry.conn.upgrade().filter(|conn| conn.close_reason().is_none())?))
     }
 
-    fn insert_shared(&mut self, key: EndpointId, conn: &Connection, instance: [u8; 32]) {
+    fn pair_policy(&self, me: EndpointId, key: EndpointId) -> PairPolicy {
+        PairPolicy {
+            outgoing_allowed: allowed(&self.book, &self.blocked, &self.seen_removed, me, key, true),
+            incoming_allowed: allowed(&self.book, &self.blocked, &self.seen_removed, me, key, false),
+            remote_outbound_off: self
+                .book
+                .members
+                .get(&key)
+                .is_none_or(|m| m.policy.outbound_off || m.policy.expires_at.is_some()),
+        }
+    }
+
+    fn insert_shared(&mut self, me: EndpointId, key: EndpointId, conn: &Connection, instance: [u8; 32]) {
         self.next_shared_id += 1;
-        self.shared.insert(key, Shared { id: self.next_shared_id, conn: conn.weak_handle(), instance });
+        let policy = self.pair_policy(me, key);
+        self.shared.insert(key, Shared { id: self.next_shared_id, conn: conn.weak_handle(), instance, policy });
     }
 
     pub(super) fn cut_lines(&mut self, me: EndpointId) {
         let (book, blocked, seen_removed) = (&self.book, &self.blocked, &self.seen_removed);
-        self.lines.retain(|line| {
+        let pair = |key: EndpointId| PairPolicy {
+            outgoing_allowed: allowed(book, blocked, seen_removed, me, key, true),
+            incoming_allowed: allowed(book, blocked, seen_removed, me, key, false),
+            remote_outbound_off: book
+                .members
+                .get(&key)
+                .is_none_or(|m| m.policy.outbound_off || m.policy.expires_at.is_some()),
+        };
+        self.lines.retain_mut(|line| {
             let (Some(conn), Some(ended)) = (line.conn.upgrade(), line.ended.upgrade()) else { return false };
-            if !allowed(book, blocked, seen_removed, me, conn.remote_id(), line.outgoing) {
+            let now = pair(conn.remote_id());
+            let dir_ok = if line.outgoing { now.outgoing_allowed } else { now.incoming_allowed };
+            if !dir_ok || line.policy.narrowed(now) {
                 ended.send_replace(true);
-                if conn.alpn() == CORE_ALPN {
-                    conn.close(2u32.into(), b"Home access ended");
-                }
+                conn.close(2u32.into(), b"Home access narrowed");
                 return false;
             }
+            line.policy = now;
             conn.close_reason().is_none()
         });
         self.shared.retain(|key, shared| {
             let Some(conn) = shared.conn.upgrade() else { return false };
-            if !allowed(book, blocked, seen_removed, me, *key, true)
-                && !allowed(book, blocked, seen_removed, me, *key, false)
-            {
-                conn.close(2u32.into(), b"Home access ended");
+            let now = pair(*key);
+            if (!now.outgoing_allowed && !now.incoming_allowed) || shared.policy.narrowed(now) {
+                conn.close(2u32.into(), b"Home access narrowed");
                 return false;
             }
+            shared.policy = now;
             conn.close_reason().is_none()
         });
     }
@@ -152,10 +184,11 @@ impl Home {
             }
             return Err(error("Home access denied"));
         }
+        let policy = view.pair_policy(self.endpoint.id(), conn.remote_id());
         let ended = Arc::new(watch::channel(false).0);
         view.lines.retain(|line| line.ended.strong_count() != 0);
-        view.lines.push(Line { conn: conn.weak_handle(), outgoing, ended: Arc::downgrade(&ended) });
-        Ok(Peer { conn, home: self.clone(), outgoing, ended })
+        view.lines.push(Line { conn: conn.weak_handle(), outgoing, policy, ended: Arc::downgrade(&ended) });
+        Ok(Peer { conn, home: self.clone(), outgoing, remote_outbound_off: policy.remote_outbound_off, ended })
     }
 
     pub(super) async fn share(&self, core: &Core, conn: &Connection, outgoing: bool) -> io::Result<bool> {
@@ -210,7 +243,7 @@ impl Home {
             }
             previous.close(0u32.into(), b"Home peer connected on its other line");
         }
-        view.insert_shared(key, conn, instance);
+        view.insert_shared(me, key, conn, instance);
         self.link_changed.notify_waiters();
         net::log_paths(conn.clone(), key);
         Ok(true)
@@ -401,7 +434,7 @@ mod tests {
             },
         );
         let mut view = View { book: Book { revision: 1, members, ..Book::default() }, ..View::default() };
-        view.insert_shared(b.id(), &conn1, [1; 32]);
+        view.insert_shared(a.id(), b.id(), &conn1, [1; 32]);
         let home = Arc::new(Home {
             addr: HomeAddr {
                 key: a.id(),
@@ -430,7 +463,7 @@ mod tests {
 
         // Replacing with a new shared connection wakes wait_for_peer_link immediately.
         let conn2 = a.connect(b_addr, SHARED_CORE_ALPN).await.unwrap();
-        home.view.lock().unwrap().insert_shared(b.id(), &conn2, [2; 32]);
+        home.view.lock().unwrap().insert_shared(a.id(), b.id(), &conn2, [2; 32]);
         home.link_changed.notify_waiters();
         tokio::time::timeout(Duration::from_secs(1), waiter).await.expect("must wake on new shared conn").unwrap();
 
@@ -479,5 +512,19 @@ mod tests {
         let _state_guard = core.lock();
         let _ = std::fs::remove_dir_all(&dir);
         let _view_guard = home.lock_view(); // MUST panic in debug builds!
+    }
+
+    #[test]
+    fn pair_policy_narrowing_detects_outbound_off_inbound_and_direction_loss() {
+        let full = PairPolicy { outgoing_allowed: true, incoming_allowed: true, remote_outbound_off: false };
+        let remote_out_off = PairPolicy { outgoing_allowed: true, incoming_allowed: false, remote_outbound_off: true };
+        let local_out_off = PairPolicy { outgoing_allowed: false, incoming_allowed: true, remote_outbound_off: false };
+        let blocked = PairPolicy { outgoing_allowed: false, incoming_allowed: false, remote_outbound_off: true };
+
+        assert!(full.narrowed(remote_out_off), "remote outbound off narrows the pair");
+        assert!(full.narrowed(local_out_off), "local outbound / remote inbound off narrows the pair");
+        assert!(full.narrowed(blocked), "blocking/expiry narrows the pair");
+        assert!(!remote_out_off.narrowed(full), "widening permissions does not narrow");
+        assert!(!full.narrowed(full), "unchanged permissions do not narrow");
     }
 }

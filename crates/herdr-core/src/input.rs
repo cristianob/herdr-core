@@ -373,43 +373,33 @@ pub enum Interrupted {
     Unknown,
 }
 
-/// Authenticated context carried through remote `terminal.send` callbacks so live
-/// policy narrowing (toggling `--outbound off` while queued) takes effect before writing.
+/// Authenticated context for a Home peer callback `terminal.send`.
+/// Policy narrowing closes the peer's shared connection and marks `peer.is_ended()`,
+/// cancelling any in-flight or queued delivery before it can submit under stale permissions.
 #[derive(Clone)]
 pub(crate) struct RemoteDelivery {
     pub tag: String,
     pub grant: String,
     pub program_gen: u64,
-    pub restricted_at_entry: bool,
+    pub restricted: bool,
     pub peer: Option<crate::home::Peer>,
 }
 
 impl RemoteDelivery {
-    /// Evaluates live trust and whether restricted mode applies.
-    /// Must be called OUTSIDE `core.lock()` to preserve the `home.view` -> `core.state` lock order.
-    pub(crate) fn check_policy(&self) -> Result<bool, RpcError> {
-        if let Some(peer) = &self.peer {
-            let outbound_off = peer.live_policy().ok_or_else(|| {
-                RpcError::new("denied", "outbound-off report grant is no longer valid for this parent", "")
-            })?;
-            Ok(self.restricted_at_entry || outbound_off)
-        } else {
-            Ok(self.restricted_at_entry)
-        }
-    }
-
     pub(crate) fn is_ended(&self) -> bool {
         self.peer.as_ref().is_some_and(crate::home::Peer::is_ended)
     }
 }
 
-/// Bound recipient identity for a verified multi-step write (paste -> pause -> submit).
+/// Bound recipient identity for a verified multi-step restricted write (paste -> pause -> submit).
 pub(crate) struct BoundWrite {
     pub holder: String,
     pub pid: Option<u32>,
     pub program_gen: u64,
+    pub fg_pgid: i32,
+    pub bound_input: bool,
     pub writer: std::sync::mpsc::Sender<Vec<u8>>,
-    /// If non-empty, re-verified (peer trust + foreground + holder/pid/gen + live agent + grants)
+    /// Re-verified (same foreground pgid + holder/pid/gen + live agent + grants + !peer.is_ended)
     /// immediately before writing every step after a `Step::Pause`.
     pub recheck_grants: Vec<(String, Option<crate::home::Peer>)>,
 }
@@ -419,15 +409,57 @@ impl BoundWrite {
         st: &State,
         t: &Terminal,
         id: u32,
+        fg_pgid: i32,
         recheck_grants: Vec<(String, Option<crate::home::Peer>)>,
     ) -> Result<Self, RpcError> {
         let holder = t.holder.clone().ok_or_else(|| RpcError::new("denied", "terminal has no live holder", ""))?;
-        let writer = st
+        let link = st
             .link(id)
             .filter(|l| l.instance == holder)
-            .map(crate::runtime::Link::writer)
             .ok_or_else(|| RpcError::new("denied", "terminal holder link is unavailable", ""))?;
-        Ok(Self { holder, pid: t.pid, program_gen: t.program_gen, writer, recheck_grants })
+        Ok(Self {
+            holder,
+            pid: t.pid,
+            program_gen: t.program_gen,
+            fg_pgid,
+            bound_input: link.bound_input(),
+            writer: link.writer(),
+            recheck_grants,
+        })
+    }
+
+    fn send_bytes(&self, id: u32, bytes: &[u8]) -> Result<(), RpcError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let frame = if self.bound_input {
+            let mut payload = Vec::with_capacity(4 + bytes.len());
+            payload.extend_from_slice(&self.fg_pgid.to_le_bytes());
+            payload.extend_from_slice(bytes);
+            crate::holder_proto::frame(crate::holder_proto::INPUT_BOUND, id, &payload)
+        } else {
+            crate::holder_proto::frame(crate::holder_proto::INPUT, id, bytes)
+        };
+        self.writer
+            .send(frame)
+            .map_err(|_| RpcError::new("unavailable", "terminal holder link closed during write", ""))
+    }
+}
+
+/// Ensures `gate.busy` is always cleared and held viewer bytes are flushed even if
+/// `type_in_checked` is cancelled mid-`Step::Pause` or mid-foreground-check.
+struct BusyGuard<'a> {
+    core: &'a Core,
+    id: u32,
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.core.lock();
+        let held = st.gates.entry(self.id).or_default().set_busy(false);
+        if let Some(link) = st.link(self.id) {
+            link.input(self.id, &held);
+        }
     }
 }
 
@@ -446,6 +478,7 @@ impl Core {
             id,
             quiet,
             submits,
+            None,
             || async { Ok(()) },
             |st, t, ()| {
                 let (out, steps) = prepare(st, t)?;
@@ -456,13 +489,15 @@ impl Core {
     }
 
     /// Like `type_in`, running an async `precheck` OUTSIDE `core.state` while holding the
-    /// terminal's input queue right before `prepare` runs, and binding multi-step restricted
-    /// writes to one verified recipient across `Step::Pause`.
+    /// terminal's input queue right before `prepare` runs, binding multi-step restricted
+    /// writes to one verified foreground process group across `Step::Pause`, and guaranteeing
+    /// `gate.busy` cleanup on cancellation via `BusyGuard`.
     pub(crate) async fn type_in_checked<T, P, PFut>(
         &self,
         id: u32,
         quiet: Duration,
         submits: bool,
+        cancel_peer: Option<&crate::home::Peer>,
         mut precheck: impl FnMut() -> PFut,
         prepare: impl FnOnce(&State, &Terminal, P) -> Result<(T, Vec<Step>, Option<BoundWrite>), RpcError>,
     ) -> Result<T, RpcError>
@@ -474,7 +509,7 @@ impl Core {
         let sends = self.lock().sends.entry(id).or_default().clone();
         let _send_turn = if submits { Some(sends.lock().await) } else { None };
         let mut prepare = Some(prepare);
-        let (out, steps, bound, _turn) = 'waiting: loop {
+        let (out, steps, bound, _busy, _turn) = 'waiting: loop {
             if submits {
                 loop {
                     crate::server::check_cancelled()?;
@@ -527,13 +562,13 @@ impl Core {
                             if ends_draft {
                                 gate.draft_ended = true;
                             }
-                            Ok((out, steps, bound))
+                            Ok((out, steps, bound, BusyGuard { core: self, id }))
                         } else {
                             Err(still_left)
                         }
                     };
                     match ready {
-                        Ok((out, steps, bound)) => break 'waiting (out, steps, bound, turn),
+                        Ok((out, steps, bound, busy)) => break 'waiting (out, steps, bound, busy, turn),
                         Err(still_left) => {
                             if submits {
                                 drop(turn);
@@ -568,13 +603,9 @@ impl Core {
                 }
                 Step::Write(bytes) | Step::EndDraft(bytes) => {
                     if let Some(b) = &bound {
-                        if paused && !b.recheck_grants.is_empty() {
-                            // Re-verify peer trust and foreground OUTSIDE `core.state` before writing submit.
-                            let peers_ok = b
-                                .recheck_grants
-                                .iter()
-                                .all(|(_, peer)| peer.as_ref().is_none_or(|p| p.live_policy().is_some()));
-                            let fg_ok = peers_ok && self.foreground_is_shell(id).await == Some(false);
+                        if paused {
+                            // Re-verify exact foreground process group OUTSIDE `core.state` before writing submit.
+                            let fg_ok = self.foreground_status(id).await == Some((b.fg_pgid, false));
                             let still_bound = fg_ok && {
                                 let st = self.lock();
                                 st.reg.terminals.get(&id).is_some_and(|t| {
@@ -597,11 +628,18 @@ impl Core {
                             }
                             paused = false;
                         }
-                        if !bytes.is_empty() {
-                            let _ = b.writer.send(crate::holder_proto::frame(crate::holder_proto::INPUT, id, &bytes));
+                        if let Err(err) = b.send_bytes(id, &bytes) {
+                            write_err = Some(err);
+                            break;
                         }
-                    } else if let Some(link) = self.lock().link(id) {
-                        link.input(id, &bytes);
+                    } else {
+                        if cancel_peer.is_some_and(crate::home::Peer::is_ended) {
+                            write_err = Some(RpcError::new("denied", "Home peer access ended before submit", ""));
+                            break;
+                        }
+                        if let Some(link) = self.lock().link(id) {
+                            link.input(id, &bytes);
+                        }
                     }
                 }
                 Step::Pause(d) => {
@@ -610,12 +648,7 @@ impl Core {
                 }
             }
         }
-        let mut st = self.lock();
-        let gate = st.gates.entry(id).or_default();
-        let held = gate.set_busy(false);
-        if let Some(link) = st.link(id) {
-            link.input(id, &held);
-        }
+        drop(_busy);
         if let Some(err) = write_err {
             return Err(err);
         }
@@ -632,9 +665,8 @@ impl Core {
         self.send_message(id, text, false, None, true).await
     }
 
-    /// Remote callback `terminal.send` carrying authenticated grant/peer context so live
-    /// policy narrowing takes effect right before writing, bound to one verified recipient.
-    /// Returns `(Sent, was_restricted)`.
+    /// Remote callback `terminal.send` carrying authenticated grant/peer context so ended
+    /// peers abort immediately and restricted reports bind to one verified foreground pgid.
     pub(crate) async fn send_remote(
         &self,
         id: u32,
@@ -642,22 +674,30 @@ impl Core {
         fallback_text: &str,
         only_if: Option<&str>,
         delivery: &RemoteDelivery,
-    ) -> Result<(Sent, bool), RpcError> {
+    ) -> Result<Sent, RpcError> {
         if let Some(t) = self.lock().reg.terminals.get(&id) {
             t.check_program()?;
         }
         self.settle(id).await?;
-        let (status, turn, reported, was_restricted) = self
+        let restricted = delivery.restricted;
+        let (status, turn, reported) = self
             .type_in_checked(
                 id,
                 quiet(),
                 true,
+                delivery.peer.as_ref(),
                 || async {
-                    let restricted = delivery.check_policy()?;
-                    let fg_shell = if restricted { self.foreground_is_shell(id).await } else { None };
-                    Ok((restricted, fg_shell))
+                    if delivery.is_ended() {
+                        return Err(RpcError::new(
+                            "denied",
+                            "remote report grant is no longer valid for this parent",
+                            "",
+                        ));
+                    }
+                    let fg = if restricted { self.foreground_status(id).await } else { None };
+                    Ok(fg)
                 },
-                |st, t, (restricted, fg_shell)| {
+                |st, t, fg| {
                     if delivery.is_ended() || t.program_gen != delivery.program_gen || !t.afar.contains(&delivery.grant)
                     {
                         return Err(RpcError::new(
@@ -666,7 +706,7 @@ impl Core {
                             "",
                         ));
                     }
-                    if restricted {
+                    let fg_pgid = if restricted {
                         if !crate::notes::can_take_note(t) {
                             return Err(RpcError::new(
                                 "denied",
@@ -674,18 +714,26 @@ impl Core {
                                 "",
                             ));
                         }
-                        if fg_shell != Some(false) {
-                            return Err(RpcError::new(
-                                "denied",
-                                if fg_shell == Some(true) {
-                                    "outbound-off machines cannot send into a parent sitting at a shell prompt"
-                                } else {
-                                    "outbound-off machines cannot send when parent foreground cannot be verified"
-                                },
-                                "",
-                            ));
+                        match fg {
+                            Some((pgid, false)) => Some(pgid),
+                            Some((_, true)) => {
+                                return Err(RpcError::new(
+                                    "denied",
+                                    "outbound-off machines cannot send into a parent sitting at a shell prompt",
+                                    "",
+                                ));
+                            }
+                            None => {
+                                return Err(RpcError::new(
+                                    "denied",
+                                    "outbound-off machines cannot send when parent foreground cannot be verified",
+                                    "",
+                                ));
+                            }
                         }
-                    }
+                    } else {
+                        None
+                    };
                     let word = state_word(t);
                     if word.as_deref() == Some("blocked") {
                         return Err(RpcError::new(
@@ -728,12 +776,18 @@ impl Core {
                     };
                     let bytes = paste(bracketed, &final_text);
                     let steps = vec![Step::Write(bytes), Step::Pause(gap), Step::Write(submit)];
-                    let bound = if restricted {
-                        Some(BoundWrite::capture(st, t, id, vec![(delivery.grant.clone(), delivery.peer.clone())])?)
+                    let bound = if let Some(pgid) = fg_pgid {
+                        Some(BoundWrite::capture(
+                            st,
+                            t,
+                            id,
+                            pgid,
+                            vec![(delivery.grant.clone(), delivery.peer.clone())],
+                        )?)
                     } else {
                         None
                     };
-                    Ok(((word, t.turn, t.reported, restricted), steps, bound))
+                    Ok(((word, t.turn, t.reported), steps, bound))
                 },
             )
             .await?;
@@ -746,7 +800,7 @@ impl Core {
         } else {
             None
         };
-        Ok((Sent { status, turn, started }, was_restricted))
+        Ok(Sent { status, turn, started })
     }
 
     async fn send_message(
@@ -925,190 +979,4 @@ impl Core {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn automatic_replies_preserve_the_human_quiet_gate() {
-        let mut gate = Gate::default();
-        assert_eq!(gate.viewer(b"reply", false), b"reply");
-        assert!(gate.last_human.is_none());
-        gate.viewer(b"x", true);
-        let human = gate.last_human;
-        gate.set_busy(true);
-        assert!(gate.viewer(b"automatic", false).is_empty());
-        assert!(!gate.has_held(), "automatic replies are not a person interrupting a scroll");
-        assert_eq!(gate.last_human, human);
-        gate.viewer(b"typed", true);
-        assert!(gate.has_held());
-        assert_eq!(gate.set_busy(false), b"automatictyped");
-        assert!(!gate.has_held());
-    }
-
-    #[test]
-    fn a_draft_lasts_until_sent_or_cleared_in_legacy_and_kitty_modes() {
-        let draft = |chunks: &[&[u8]]| {
-            let mut g = Gate::default();
-            for chunk in chunks {
-                g.viewer(chunk, true);
-            }
-            g.draft
-        };
-        assert_eq!(draft(&[b"hey", "é".as_bytes()]), 4);
-        for clear in [b"\r".as_slice(), b"\x03", b"\x15", b"\x1b[13u", b"\x1b[99;5u", b"\x1b[117;5:1u"] {
-            assert_eq!(draft(&[b"hey", clear]), 0, "{clear:?}");
-        }
-        assert_eq!(draft(&[b"hi\x7f\x08\x7f"]), 0);
-        assert_eq!(draft(&[b"\x1b[97u\x1b[98;;98u\x1b[127u"]), 1);
-        assert_eq!(draft(&[b"\x1b[97;1:1u\x1b[97;1:2u\x1b[97;1:3u"]), 2);
-        assert_eq!(draft(&[b"\x1b[97;129u\x1b[97;129:2u\x7f"]), 1);
-        assert_eq!(draft(&[b"hey\x1b[99;133u"]), 0);
-        assert_eq!(draft(&[b"hey\x1b", b"\r"]), 0);
-        assert_eq!(draft(&[b"hey\x1b\r"]), 3, "legacy shift+enter does not submit");
-        assert_eq!(draft(&[b"\x1b", b"\x1b[200~a\r\x1b[201~"]), 2);
-        assert_eq!(draft(&[b"hey\x1b[13;1:3u\x1b[99;5:3u"]), 3);
-        assert_eq!(draft(&[b"\x1b[A\x1bOB\x1bb\x1b[120;3u\x1b[13;2u\x1b[I\x1b[<0;1;1M"]), 0);
-        assert_eq!(draft(&[b"\x1b[M !!"]), 0, "legacy mouse report");
-        assert_eq!(draft(&[b"\x1b[200~a\rb\x1b[201~"]), 3, "pasted Enter does not submit");
-        assert_eq!(draft(&[b"\x1b[200~a\x1b\x1b[201~\r"]), 0, "pasted Esc before end");
-        assert_eq!(draft(&[b"\x1b[20", b"0~ab\x1b[20", b"1~\x1b[13", b"u"]), 0, "fragmented sequences");
-        let mut g = Gate::default();
-        g.viewer(b"automatic", false);
-        assert_eq!(g.draft, 0);
-        g.viewer(b"x", true);
-        g.viewer(b"\r", false);
-        assert_eq!(g.draft, 1);
-        assert!(!g.wait(Duration::ZERO, true, Duration::from_secs(60)).is_zero());
-        g.viewer(b"\x1b[99;5u", true);
-        assert!(!g.wait(Duration::from_secs(3), true, Duration::from_secs(60)).is_zero());
-        g.last_human = Some(Instant::now() - PASTE_GAP);
-        assert!(g.wait(Duration::from_secs(3), true, Duration::from_secs(60)).is_zero());
-        assert!(
-            !g.wait(Duration::from_secs(3), false, Duration::from_secs(60)).is_zero(),
-            "keys keep their quiet wait"
-        );
-        g.viewer(b"\x1b[A", true);
-        assert!(
-            !g.wait(Duration::from_secs(3), true, Duration::from_secs(60)).is_zero(),
-            "other keys keep the quiet wait"
-        );
-        g.viewer(b"x", true);
-        g.last_human = Some(Instant::now() - Duration::from_secs(61));
-        assert!(
-            g.wait(Duration::from_secs(3), true, Duration::from_secs(60)).is_zero(),
-            "a draft expires after the last key"
-        );
-    }
-
-    #[test]
-    fn terminal_reply_strings_sent_as_typing_leave_no_draft() {
-        let draft = |chunks: &[&[u8]]| {
-            let mut g = Gate::default();
-            for chunk in chunks {
-                g.viewer(chunk, true);
-            }
-            g.draft
-        };
-        let mut g = Gate::default();
-        g.viewer(b"\x1b_Gi=31;OK\x1b\\", true);
-        g.last_human = Some(Instant::now() - Duration::from_secs(3));
-        assert!(g.wait(Duration::from_secs(3), true, Duration::from_secs(60)).is_zero(), "a reply holds no send");
-        for reply in [
-            b"\x1b]11;rgb:1e1e/1e1e/2e2e\x07".as_slice(),
-            b"\x1b]11;rgb:1e1e/1e1e/2e2e\x1b\\",
-            b"\x1bP1+r544e=78\x1b\\",
-        ] {
-            assert_eq!(draft(&[reply]), 0, "{reply:?}");
-        }
-        assert_eq!(draft(&[b"\x1b_Gi=3", b"1;OK\x1b", b"\\hi"]), 2, "a fragmented reply, then typing");
-        assert_eq!(draft(&[&[b"\x1b]52;c;".as_slice(), &[b'A'; 300], b"\x07"].concat()]), 0, "a long reply");
-        assert_eq!(draft(&[b"\x1b]0;x\x1b[97u"]), 4, "another escape leaves ordinary typing counted");
-        assert_eq!(draft(&[b"\x1b]", b"hi"]), 2, "alone it is Alt+]: what follows is typing");
-    }
-
-    #[test]
-    fn incomplete_reply_strings_keep_draft_protection() {
-        let mut g = Gate::default();
-        g.viewer(b"\x1b]hi", true);
-        g.viewer(b"there", true);
-        g.viewer(b"\x07", true);
-        assert_eq!(g.draft, 7);
-        g.viewer(b"\x15", true);
-        assert_eq!(g.draft, 0);
-        assert!(g.draft_ended);
-    }
-
-    #[test]
-    fn a_reply_can_be_split_after_the_opener() {
-        let mut g = Gate::default();
-        g.viewer(b"hi", true);
-        for byte in b"\x1b_Gi=31;OK\x1b\\" {
-            g.viewer(std::slice::from_ref(byte), true);
-        }
-        assert_eq!(g.draft, 2);
-    }
-
-    #[test]
-    fn a_different_viewer_cannot_finish_a_reply_string() {
-        let first = Arc::new(Conn::default());
-        let second = Arc::new(Conn::default());
-        let mut g = Gate::default();
-        g.viewer_from(b"\x1b]11;hi", true, Some((&first, 1)));
-        g.viewer_from(b"there\x1b\\", true, Some((&second, 1)));
-        assert_eq!(g.draft, 10);
-
-        let mut g = Gate::default();
-        g.viewer_from(b"\x1b", true, Some((&first, 1)));
-        g.viewer_from(b"]11;hi\x07", true, Some((&second, 1)));
-        assert_eq!(g.draft, 5);
-    }
-
-    #[test]
-    fn handover_restores_partial_input_and_elapsed_quiet() {
-        let mut g = Gate::default();
-        g.viewer(b"\x1b[200~draft\x1b[20", true);
-        g.last_human = Some(Instant::now() - Duration::from_secs(20));
-        let saved = serde_json::to_vec(&g.snapshot().unwrap()).unwrap();
-        let mut restored = Gate::restore(serde_json::from_slice(&saved).unwrap());
-        let left = restored.wait(Duration::ZERO, true, Duration::from_secs(60));
-        assert!(left > Duration::from_secs(39) && left <= Duration::from_secs(40));
-        restored.viewer(b"1~\r", true);
-        assert_eq!(restored.draft, 0);
-        assert!(!restored.pasting);
-        assert!(restored.draft_ended);
-    }
-
-    #[test]
-    fn win32_key_events_track_text_repeats_and_clear_controls() {
-        let mut g = Gate::default();
-        for chunk in [b"\x1b[65;30;97;1;0;1_\x1b[0;0;".as_slice(), b"233;1;0;3_\x1b[65;30;97;0;0;1_"] {
-            g.viewer(chunk, true);
-        }
-        assert_eq!(g.draft, 4);
-        g.viewer(b"\x1b[0;0;55357;1;0;1_\x1b[0;0;56832;1;0;1_", true);
-        assert_eq!(g.draft, 5, "a UTF-16 surrogate pair types one character");
-        g.viewer(b"\x1b[8;14;8;1;0;3_", true);
-        assert_eq!(g.draft, 2);
-        for clear in [b"\x1b[13;28;13;1;0;1_".as_slice(), b"\x1b[67;46;3;1;8;1_", b"\x1b[85;22;21;1;4;1_"] {
-            g.viewer(b"x", true);
-            g.viewer(clear, true);
-            assert_eq!(g.draft, 0);
-            assert!(g.draft_ended);
-        }
-        g.viewer(b"\x1b[13;28;13;0;0;1_", true);
-        assert!(g.draft_ended, "key-up preserves the submit");
-        g.viewer(b"\x1b[81;16;64;1;9;1_x\x7f", true);
-        assert_eq!(g.draft, 1, "AltGr types its character");
-        g.viewer(b"\x1b[;;100;1_", true);
-        assert_eq!(g.draft, 2, "omitted fields take their defaults");
-        g.viewer(b"\x1b[;;13;1_", true);
-        assert!(g.draft_ended);
-    }
-
-    #[test]
-    fn pastes_are_bracketed_only_when_asked_and_cannot_end_early() {
-        assert_eq!(paste(true, "hi"), b"\x1b[200~hi\x1b[201~");
-        assert_eq!(paste(false, "hi"), b"hi");
-        assert_eq!(paste(true, "a\x1b[201~b"), b"\x1b[200~ab\x1b[201~");
-    }
-}
+mod tests;

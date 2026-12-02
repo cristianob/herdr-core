@@ -781,7 +781,7 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
         let st = core.lock();
         let notes = &st.afar_notes[&parent_id];
         assert_eq!(notes.len(), MAX_AFAR_NOTES_PER_PARENT);
-        assert!(notes[0].restricted_at_entry);
+        assert!(notes[0].restricted);
         assert!(!notes[0].raw_text.contains('\x1b'));
         assert!(notes[0].raw_text.len() <= 4096);
         let rendered = crate::notes::encode_restricted_report(&notes[0].machine, &notes[0].raw_text, false);

@@ -115,8 +115,10 @@ ID when it starts its endpoint. A new instance replaces a stale connection.
 They share one QUIC connection and open one bidirectional stream per
 authorized direction, with a separate hello on each stream. Either
 authorized core may dial. If both dial, the connection initiated by the
-lower endpoint ID wins. Ending access in one direction closes its stream.
-Removing the member or blocking it locally closes the connection.
+lower endpoint ID wins. Narrowing permissions in either direction closes the
+shared connection so in-flight work stops and any still-allowed direction
+reconnects under the new policy. Removing the member or blocking it locally
+closes the connection.
 
 Anyone with a shell as the OS user that runs Home can use its local management
 socket, even with the designated terminal core stopped. Run untrusted sandboxes

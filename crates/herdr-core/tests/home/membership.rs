@@ -363,7 +363,7 @@ fn local_block_survives_restart_and_can_be_cleared_offline() {
 }
 
 #[test]
-fn withdrawing_one_direction_leaves_the_reverse_viewer_connected() {
+fn withdrawing_one_direction_closes_shared_connection_and_reconnects_allowed_direction() {
     let home = Home::new();
     let desk = enabled_session();
     let boat = enabled_session();
@@ -381,10 +381,15 @@ fn withdrawing_one_direction_leaves_the_reverse_viewer_connected() {
     home.0.json(&["home", "access", "desk", "--outbound", "off"]);
     desk_view.until("desk lost outbound access", |viewer| viewer.closed.is_some());
     assert!(machine(&desk, "boat").is_null());
-    assert_eq!(machine(&boat, "desk")["state"], "connected");
+    // Narrowing closes the shared connection (viewer sees reconnect notice) and Boat's still-allowed
+    // direction automatically reconnects under the new policy so the same viewer resumes working.
+    boat_view.until("shared connection closed on policy narrowing", |viewer| {
+        String::from_utf8_lossy(&viewer.raw).contains("line to desk lost")
+    });
+    eventually(Duration::from_secs(8), || machine(&boat, "desk")["state"] == "connected");
+    boat_view.shows("desk-ready");
     boat_view.typed(b"still-allowed");
     boat_view.shows("still-allowed");
-    assert!(!String::from_utf8_lossy(&boat_view.raw).contains("line to desk lost"));
 }
 
 #[test]

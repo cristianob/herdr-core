@@ -405,7 +405,7 @@ fn parent_wait_children_wakes_immediately_on_remote_sandbox_report() {
 }
 
 #[test]
-fn queued_afar_note_rechecks_live_policy_when_toggled_to_outbound_off() {
+fn policy_narrowing_cancels_inflight_wait_and_drops_pre_narrowing_notes() {
     let home = Home::new();
     let a = enabled_session();
     let b = enabled_session();
@@ -413,8 +413,8 @@ fn queued_afar_note_rechecks_live_policy_when_toggled_to_outbound_off() {
     join(&b, &home.invite(), &["--name", "b"]);
     eventually(Duration::from_secs(10), || machine(&a, "b")["state"] == "connected");
 
-    // Parent agent on A stays `blocked` until a gate file appears (so `can_take_note` is false
-    // and remote notes remain queued in `afar_notes`), then switches to `idle` and reads stdin.
+    // Parent agent on A stays `blocked` until a gate file appears (holding remote notes in `afar_notes`),
+    // then switches to `idle` and echoes stdin lines.
     let gate = a.root.join("release-parent");
     let script = format!(
         "printf '\\033]7501;state=blocked\\007'; while [ ! -f '{}' ]; do sleep 0.05; done; printf '\\033]7501;state=idle\\007'; while IFS= read -r line; do printf 'GOT:%s\\n' \"$line\"; done",
@@ -424,31 +424,157 @@ fn queued_afar_note_rechecks_live_policy_when_toggled_to_outbound_off() {
     let parent_addr = parent["address"].as_str().unwrap().to_owned();
     eventually(Duration::from_secs(5), || a.json(&["get", &parent_addr])["status"]["state"] == "blocked");
 
-    // While B has outbound: on, start a short child on B that exits immediately and queues an AfarNote on A.
     let a_id = a.json(&["server", "status"])["core"]["id"].as_str().unwrap().to_owned();
-    let run = a
+    let target = format!("{a_id}/{parent_addr}");
+
+    // 1. Start a live child on B (for in-flight `hc wait`) and a short child on B (to queue a pre-narrowing note).
+    let live_run = a
         .cmd()
         .env("HC_TERMINAL_ID", &parent_addr)
-        .args(["--json", "run", "--bg", "--on", "b", "--", "sh", "-c", "exit 0"])
+        .args(["--json", "run", "--bg", "--on", "b", "--", "sh", "-c", "sleep 30"])
+        .output()
+        .unwrap();
+    assert!(live_run.status.success(), "{}", String::from_utf8_lossy(&live_run.stderr));
+    let live_child_addr =
+        serde_json::from_slice::<Value>(&live_run.stdout).unwrap()["address"].as_str().unwrap().to_owned();
+    let local_live_child = live_child_addr.rsplit('/').next().unwrap().to_owned();
+    eventually(Duration::from_secs(5), || b.json(&["get", &local_live_child])["parent"].is_string());
+
+    let short_run = a
+        .cmd()
+        .env("HC_TERMINAL_ID", &parent_addr)
+        .args(["--json", "run", "--bg", "--on", "b", "--", "sh", "-c", "echo PRE_NARROWING_NOTE; exit 0"])
+        .output()
+        .unwrap();
+    assert!(short_run.status.success(), "{}", String::from_utf8_lossy(&short_run.stderr));
+    let short_addr =
+        serde_json::from_slice::<Value>(&short_run.stdout).unwrap()["address"].as_str().unwrap().to_owned();
+    eventually(Duration::from_secs(5), || a.json(&["get", &short_addr])["state"] == "finished");
+    std::thread::sleep(Duration::from_millis(250));
+
+    // Start an in-flight `hc wait --output NEVER_APPEARS --timeout 10` from B on a plain working
+    // parent on A while B still has outbound: on (Astra P1-2).
+    let watch_parent = a.json(&["run", "--bg", "--", "sh", "-c", "sleep 30"]);
+    let watch_parent_addr = watch_parent["address"].as_str().unwrap().to_owned();
+    let watch_child = a
+        .cmd()
+        .env("HC_TERMINAL_ID", &watch_parent_addr)
+        .args(["--json", "run", "--bg", "--on", "b", "--", "sh", "-c", "sleep 30"])
+        .output()
+        .unwrap();
+    assert!(watch_child.status.success(), "{}", String::from_utf8_lossy(&watch_child.stderr));
+    let watch_child_addr =
+        serde_json::from_slice::<Value>(&watch_child.stdout).unwrap()["address"].as_str().unwrap().to_owned();
+    let local_watch_child = watch_child_addr.rsplit('/').next().unwrap().to_owned();
+    eventually(Duration::from_secs(5), || b.json(&["get", &local_watch_child])["parent"].is_string());
+    let watch_target = format!("{a_id}/{watch_parent_addr}");
+
+    let wait_started = std::time::Instant::now();
+    let mut inflight_wait = b.cmd();
+    inflight_wait
+        .env("HC_TERMINAL_ID", &local_watch_child)
+        .args(["--json", "wait", &watch_target, "--output", "NEVER_APPEARS", "--timeout", "10"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let wait_handle = inflight_wait.spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+
+    // Narrow B to outbound off: closes the shared connection immediately, cancelling the in-flight
+    // wait and invalidating the pre-narrowing queued note.
+    home.0.json(&["home", "access", "b", "--outbound", "off"]);
+    let wait_out = wait_handle.wait_with_output().unwrap();
+    assert!(
+        !wait_out.status.success(),
+        "in-flight wait must be cancelled on policy narrowing: stdout={}",
+        String::from_utf8_lossy(&wait_out.stdout)
+    );
+    assert!(
+        wait_started.elapsed() < Duration::from_secs(6),
+        "in-flight wait must cancel promptly instead of waiting out its 10s timeout ({:?})",
+        wait_started.elapsed()
+    );
+
+    // Wait for A's allowed outgoing direction to reconnect to B under the new restricted policy.
+    eventually(Duration::from_secs(8), || {
+        let out = b.cmd().env("HC_TERMINAL_ID", &local_live_child).args(["--json", "read", &target]).output().unwrap();
+        !out.status.success()
+            && serde_json::from_slice::<Value>(&out.stderr).ok().is_some_and(|e| e["error"]["kind"] == "denied")
+    });
+
+    // Release the parent agent to `idle`: the pre-narrowing unrestricted note must NOT be delivered,
+    // while a fresh report on the reconnected restricted line arrives framed as `<hc from="b/...">`.
+    std::fs::write(&gate, b"go").unwrap();
+    eventually(Duration::from_secs(5), || a.json(&["get", &parent_addr])["status"]["state"] == "idle");
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        !common::text(&a, &parent_addr).contains("PRE_NARROWING_NOTE"),
+        "pre-narrowing unrestricted note must be dropped, got:\n{}",
+        common::text(&a, &parent_addr)
+    );
+    let post_send = b
+        .cmd()
+        .env("HC_TERMINAL_ID", &local_live_child)
+        .args(["--json", "send", &target, "after-narrow"])
+        .output()
+        .unwrap();
+    assert!(post_send.status.success(), "{}", String::from_utf8_lossy(&post_send.stderr));
+    eventually(Duration::from_secs(5), || {
+        common::text(&a, &parent_addr).contains(&format!("GOT:<hc from=\"b/{local_live_child}\">after-narrow</hc>"))
+    });
+}
+
+#[test]
+fn disconnecting_sandbox_mid_paste_gap_does_not_wedge_parent_viewer() {
+    let home = Home::new();
+    let owner = enabled_session();
+    let sandbox = enabled_session();
+    join(&owner, &home.invite(), &["--name", "owner"]);
+    join(&sandbox, &home.invite_with(&["--temp", "--ttl", "5m", "--inbound", "owner"]), &["--name", "sandbox"]);
+    eventually(Duration::from_secs(10), || machine(&owner, "sandbox")["state"] == "connected");
+
+    let parent = owner.json(&[
+        "run",
+        "--bg",
+        "--",
+        "sh",
+        "-c",
+        "printf '\\033]7501;state=idle\\007'; while IFS= read -r line; do printf 'GOT:%s\\n' \"$line\"; done",
+    ]);
+    let parent_addr = parent["address"].as_str().unwrap().to_owned();
+    eventually(Duration::from_secs(5), || owner.json(&["get", &parent_addr])["status"]["state"] == "idle");
+    let owner_id = owner.json(&["server", "status"])["core"]["id"].as_str().unwrap().to_owned();
+
+    let run = owner
+        .cmd()
+        .env("HC_TERMINAL_ID", &parent_addr)
+        .args(["--json", "run", "--bg", "--on", "sandbox", "--", "sh", "-c", "sleep 30"])
         .output()
         .unwrap();
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
     let child_addr = serde_json::from_slice::<Value>(&run.stdout).unwrap()["address"].as_str().unwrap().to_owned();
     let local_child = child_addr.rsplit('/').next().unwrap().to_owned();
-    eventually(Duration::from_secs(5), || a.json(&["get", &child_addr])["state"] == "finished");
-    // Give B's `notes` notification a moment to land in A's `afar_notes` queue while parent is still `working`.
-    std::thread::sleep(Duration::from_millis(300));
+    let target = format!("{owner_id}/{parent_addr}");
+    eventually(Duration::from_secs(5), || sandbox.json(&["get", &local_child])["parent"].is_string());
 
-    // Toggle B to outbound off while the AfarNote is already queued on A.
-    home.0.json(&["home", "access", "b", "--outbound", "off"]);
-    let target = format!("{a_id}/{parent_addr}");
-    eventually(Duration::from_secs(8), || {
-        let out = b.cmd().env("HC_TERMINAL_ID", &local_child).args(["--json", "read", &target]).output().unwrap();
-        !out.status.success()
-            && serde_json::from_slice::<Value>(&out.stderr).ok().is_some_and(|e| e["error"]["kind"] == "denied")
-    });
+    // Attach a live viewer and verify human input works before the aborted sandbox report.
+    let mut viewer = Viewer::attach(&owner, &parent_addr, 80, 24, json!({}));
+    viewer.typed(b"human-before\r");
+    viewer.shows("GOT:human-before");
 
-    // Release the parent agent to `idle`; the queued AfarNote must be narrowed to a framed <hc from="b"> report.
-    std::fs::write(&gate, b"go").unwrap();
-    eventually(Duration::from_secs(6), || common::text(&a, &parent_addr).contains("GOT:<hc from=\"b\">"));
+    // Start a sandbox report and immediately remove the sandbox while the report is inside PASTE_GAP.
+    let mut send_cmd = sandbox.cmd();
+    send_cmd
+        .env("HC_TERMINAL_ID", &local_child)
+        .args(["--json", "send", &target, "from-sb-drop"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let send_handle = send_cmd.spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    home.0.json(&["home", "rm", "sandbox"]);
+    let _ = send_handle.wait_with_output().unwrap();
+    eventually(Duration::from_secs(6), || machine(&owner, "sandbox").is_null());
+
+    // Human viewer input MUST NOT be wedged behind a leaked `gate.busy = true`.
+    viewer.typed(b"\x15human-after\r");
+    viewer.shows("GOT:human-after");
 }

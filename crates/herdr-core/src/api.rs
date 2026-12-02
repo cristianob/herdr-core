@@ -528,12 +528,13 @@ async fn terminal_send_inner(
     let timeout = wait_timeout(core, p.timeout)?; // checked before anything is typed
     let id = resolve(core, &p.terminal)?;
     let (sent, was_restricted) = if let Some(d) = delivery {
-        // Evaluate `home.view` BEFORE taking `core.state` (global lock order: home.view -> core.state).
-        let restricted_now = d.check_policy()?;
-        if restricted_now && p.wait {
+        if d.is_ended() {
+            return Err(RpcError::new("denied", "remote report grant is no longer valid for this parent", ""));
+        }
+        if d.restricted && p.wait {
             return Err(RpcError::new("denied", "outbound-off reports cannot wait on the parent", ""));
         }
-        if restricted_now {
+        if d.restricted {
             let allowed = {
                 let st = core.lock();
                 match st.reg.terminals.get(&id) {
@@ -555,9 +556,9 @@ async fn terminal_send_inner(
                 }
             };
             allowed?;
-            match core.foreground_is_shell(id).await {
-                Some(false) => {}
-                Some(true) => {
+            match core.foreground_status(id).await {
+                Some((_, false)) => {}
+                Some((_, true)) => {
                     return Err(RpcError::new(
                         "denied",
                         "outbound-off machines cannot send into a parent sitting at a shell prompt",
@@ -574,9 +575,9 @@ async fn terminal_send_inner(
             }
         }
         let fallback_text =
-            if restricted_now { String::new() } else { core.tagged(p.caller.as_deref(), id, &p.text, false) };
+            if d.restricted { String::new() } else { core.tagged(p.caller.as_deref(), id, &p.text, false) };
         let only_if = p.only_if.map(|w| word(&w));
-        core.send_remote(id, &p.text, &fallback_text, only_if.as_deref(), d).await?
+        (core.send_remote(id, &p.text, &fallback_text, only_if.as_deref(), d).await?, d.restricted)
     } else {
         let text = core.tagged(p.caller.as_deref(), id, &p.text, false);
         let only_if = p.only_if.map(|w| word(&w));

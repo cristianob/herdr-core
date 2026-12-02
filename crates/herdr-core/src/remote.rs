@@ -835,7 +835,7 @@ async fn from_machine(
                 raw_text,
                 program_gen,
                 grant,
-                restricted_at_entry: restricted,
+                restricted,
                 peer,
             });
             drop(st);
@@ -873,7 +873,7 @@ async fn from_machine(
                     tag,
                     grant,
                     program_gen,
-                    restricted_at_entry: restricted,
+                    restricted,
                     peer,
                 });
                 crate::api::terminal_send_from_machine(&core, params, delivery).await

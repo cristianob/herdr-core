@@ -21,6 +21,9 @@ pub const GOODBYE: u8 = 7;
 pub const FOREGROUND: u8 = 8;
 /// An older build: take no new terminals, exit once the last one is gone.
 pub const DRAIN: u8 = 9;
+/// Input bound to an expected foreground process group (`[pgid i32 LE][bytes]`);
+/// the holder skips writing if the PTY's foreground pgid changed before write.
+pub const INPUT_BOUND: u8 = 10;
 // holder → core
 pub const WELCOME: u8 = 101;
 pub const TAIL: u8 = 102;
@@ -88,6 +91,9 @@ pub struct Welcome {
     pub login_session: Option<crate::platform::LoginSession>,
     #[serde(default)]
     pub draining: bool,
+    /// Supports `INPUT_BOUND` foreground-pgid-checked PTY writes.
+    #[serde(default)]
+    pub bound_input: bool,
     /// How the previous core left: "none", "handover" or "crash".
     pub previous: String,
     pub terminals: Vec<HeldTerminal>,

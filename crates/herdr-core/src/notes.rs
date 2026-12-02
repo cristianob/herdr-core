@@ -68,7 +68,7 @@ pub struct AfarNote {
     pub raw_text: String,
     pub program_gen: u64,
     pub grant: String,
-    pub restricted_at_entry: bool,
+    pub restricted: bool,
     pub(crate) peer: Option<crate::home::Peer>,
 }
 
@@ -342,7 +342,8 @@ impl Core {
 
     /// One batch of notes, built at typing time so stale news is dropped.
     /// Keeps pending remote notes in `State.afar_notes` until delivered so the per-parent
-    /// cap covers in-flight retries, and evaluates `home.view` strictly before `core.state`.
+    /// cap covers in-flight retries. Policy narrowing closes the sender's peer connection,
+    /// so lock-free `peer.is_ended()` drops pre-narrowing notes without touching `home.view`.
     async fn type_note(&self, parent: u32) -> Result<bool, RpcError> {
         let quiet = crate::config::delivery(&self.paths.config).notes_quiet.unwrap_or_else(crate::input::quiet);
         let typed = self
@@ -350,31 +351,13 @@ impl Core {
                 parent,
                 quiet,
                 true,
-                || async {
-                    // Snapshot `(seq, peer)` briefly, drop `core.state`, then evaluate `home.view` + foreground.
-                    let peers: Vec<(u64, Option<crate::home::Peer>)> = {
-                        let st = self.lock();
-                        st.afar_notes
-                            .get(&parent)
-                            .map(|notes| notes.iter().map(|n| (n.seq, n.peer.clone())).collect())
-                            .unwrap_or_default()
-                    };
-                    let mut policies = std::collections::HashMap::with_capacity(peers.len());
-                    for (seq, peer) in peers {
-                        let live = match peer {
-                            Some(p) => p.live_policy(),
-                            None => Some(false),
-                        };
-                        policies.insert(seq, live);
-                    }
-                    let fg_shell = self.foreground_is_shell(parent).await;
-                    Ok((policies, fg_shell))
-                },
-                |st, t, (policies, fg_shell)| {
+                None,
+                || async { Ok(self.foreground_status(parent).await) },
+                |st, t, fg| {
                     if !can_take_note(t) {
                         return Err(RpcError::new("busy", "the parent got busy", ""));
                     }
-                    if fg_shell == Some(true) {
+                    if matches!(fg, Some((_, true))) {
                         return Err(RpcError::new("busy", "the parent is at a shell", ""));
                     }
                     let bracketed = st.screens.get(&parent).is_some_and(|s| s.dec_mode(2004));
@@ -387,14 +370,6 @@ impl Core {
                     let mut recheck_grants = Vec::new();
                     if let Some(notes) = st.afar_notes.get(&parent) {
                         for note in notes {
-                            let policy = match policies.get(&note.seq) {
-                                Some(Some(outbound_off)) => *outbound_off,
-                                Some(None) => {
-                                    stale_seqs.push(note.seq);
-                                    continue;
-                                }
-                                None => continue,
-                            };
                             if note.program_gen != t.program_gen
                                 || !t.afar.contains(&note.grant)
                                 || note.peer.as_ref().is_some_and(crate::home::Peer::is_ended)
@@ -402,12 +377,11 @@ impl Core {
                                 stale_seqs.push(note.seq);
                                 continue;
                             }
-                            let restricted = note.restricted_at_entry || policy;
-                            if restricted && fg_shell != Some(false) {
-                                deferred_restricted = true;
-                                continue;
-                            }
-                            if restricted {
+                            if note.restricted {
+                                if !matches!(fg, Some((_, false))) {
+                                    deferred_restricted = true;
+                                    continue;
+                                }
                                 text.push(encode_restricted_report(&note.machine, &note.raw_text, bracketed));
                                 recheck_grants.push((note.grant.clone(), note.peer.clone()));
                             } else {
@@ -430,7 +404,10 @@ impl Core {
                         Step::Write(b"\r".to_vec()),
                     ];
                     let bound = if !recheck_grants.is_empty() {
-                        Some(crate::input::BoundWrite::capture(st, t, parent, recheck_grants)?)
+                        let Some((pgid, false)) = fg else {
+                            return Err(RpcError::new("busy", "parent foreground is unknown", ""));
+                        };
+                        Some(crate::input::BoundWrite::capture(st, t, parent, pgid, recheck_grants)?)
                     } else {
                         None
                     };
@@ -441,24 +418,15 @@ impl Core {
         let (told, delivered_seqs, stale_seqs) = match typed {
             Ok(out) => out,
             Err(e) => {
-                let peers: Vec<(u64, Option<crate::home::Peer>)> = {
-                    let st = self.lock();
-                    st.afar_notes
-                        .get(&parent)
-                        .map(|notes| notes.iter().map(|n| (n.seq, n.peer.clone())).collect())
-                        .unwrap_or_default()
-                };
-                let dead_peers: std::collections::HashSet<u64> = peers
-                    .into_iter()
-                    .filter_map(|(seq, peer)| peer.is_some_and(|p| p.live_policy().is_none()).then_some(seq))
-                    .collect();
                 {
                     let mut st = self.lock();
                     let meta = st.reg.terminals.get(&parent).map(|t| (t.program_gen, t.afar.clone()));
                     if let Some(queue) = st.afar_notes.get_mut(&parent) {
                         match meta {
                             Some((prog_gen, afar)) => queue.retain(|n| {
-                                n.program_gen == prog_gen && afar.contains(&n.grant) && !dead_peers.contains(&n.seq)
+                                n.program_gen == prog_gen
+                                    && afar.contains(&n.grant)
+                                    && !n.peer.as_ref().is_some_and(crate::home::Peer::is_ended)
                             }),
                             None => queue.clear(),
                         }
@@ -467,7 +435,7 @@ impl Core {
                         }
                     }
                 }
-                if e.kind == "busy" {
+                if matches!(e.kind.as_str(), "busy" | "denied") {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
                 return Err(e);
