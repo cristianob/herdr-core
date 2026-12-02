@@ -12,9 +12,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(super) const MAX_BOOK: usize = 512 * 1024;
 pub(super) const MAX_SIGNED_BOOK: usize = 384 * 1024;
-/// Extra headroom reserved strictly for permission-narrowing updates (e.g. setting outbound off
-/// on a default member) so security withdrawals still fit within `MAX_BOOK`.
-pub(super) const MAX_SIGNED_BOOK_HARD: usize = 408 * 1024;
 pub(super) const MAX_SNAPSHOT_HINTS: usize = 96 * 1024;
 pub(super) const MAX_JOIN: usize = 4096;
 pub(super) const VERSION_MISMATCH: &str = "this needs a newer Herdr, run hc update";

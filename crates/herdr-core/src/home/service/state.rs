@@ -105,7 +105,6 @@ pub(super) struct Shared {
     pub(super) home_key: EndpointId,
     pub(super) state: Mutex<State>,
     pub(super) read: RwLock<Arc<ReadSnapshot>>,
-    pub(super) signed_book: Mutex<Option<(u64, SignedBook)>>,
     pub(super) hints: Mutex<Hints>,
     pub(super) pending_hints: Mutex<Hints>,
     pub(super) hint_published_at: Mutex<BTreeMap<EndpointId, tokio::time::Instant>>,
@@ -125,14 +124,12 @@ impl Shared {
         let relay_off = state.addr.relay_off;
         let home_key = state.addr.key;
         let signed = SignedBook::new(&state.book, &SecretKey::from_bytes(&state.key)).expect("book serializes");
-        let revision = state.book.revision;
-        let read = Arc::new(ReadSnapshot::from_state(&state, signed.clone()));
+        let read = Arc::new(ReadSnapshot::from_state(&state, signed));
         Self {
             path,
             home_key,
             state: Mutex::new(state),
             read: RwLock::new(read),
-            signed_book: Mutex::new(Some((revision, signed))),
             hints: Default::default(),
             pending_hints: Default::default(),
             hint_published_at: Default::default(),
@@ -236,22 +233,25 @@ impl AccessControl for Shared {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<IpAddr>().ok())
                 .map(|ip| ip.to_canonical());
-            let evicted = {
+            // Reserve a slot before allowing and release ONLY in on_disconnect so concurrent
+            // handshakes before Clients::register can never bypass MAX_RELAY_CONNS_PER_MEMBER.
+            let at_limit = {
                 let mut conns = self.relay_conns.lock().unwrap_or_else(|p| p.into_inner());
                 let queue = conns.entry(id).or_default();
-                queue.push_back((request.connection_id(), peer_ip));
-                let mut evicted = Vec::new();
-                while queue.len() > MAX_RELAY_CONNS_PER_MEMBER {
-                    if let Some((old, _)) = queue.pop_front() {
-                        evicted.push(old);
-                    }
+                if queue.len() >= MAX_RELAY_CONNS_PER_MEMBER {
+                    Some(queue.front().map(|(cid, _)| *cid))
+                } else {
+                    queue.push_back((request.connection_id(), peer_ip));
+                    None
                 }
-                evicted
             };
-            if let Some(relay) = self.relay.get() {
-                for old in evicted {
+            if let Some(oldest) = at_limit {
+                if let Some(old) = oldest
+                    && let Some(relay) = self.relay.get()
+                {
                     relay.clients().disconnect(id, Some(old));
                 }
+                return Access::Deny { reason: Some("too many relay connections".into()) };
             }
             Access::Allow
         } else {
@@ -278,18 +278,6 @@ fn token_hash(token: &str) -> String {
 impl Shared {
     pub(super) fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn signed_book(&self, state: &State) -> io::Result<SignedBook> {
-        let mut cache = self.signed_book.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((revision, book)) = cache.as_ref()
-            && *revision == state.book.revision
-        {
-            return Ok(book.clone());
-        }
-        let signed = SignedBook::new(&state.book, &SecretKey::from_bytes(&state.key))?;
-        *cache = Some((state.book.revision, signed.clone()));
-        Ok(signed)
     }
 
     #[cfg(test)]
@@ -331,12 +319,8 @@ impl Shared {
         }
     }
 
-    fn snapshot(&self, state: &State, recipient: EndpointId) -> io::Result<Snapshot> {
-        let signed = self.signed_book(state)?;
-        let book_wire =
-            serde_json::to_vec(&Control::Book(Snapshot { book: signed.clone(), hints: Hints::new() }))?.len();
-        let hint_budget = book::MAX_BOOK.saturating_sub(book_wire.saturating_add(64));
-        Ok(Snapshot { book: signed, hints: self.filtered_hints_capped(&state.book, recipient, clock(), hint_budget) })
+    fn snapshot(&self, recipient: EndpointId) -> Snapshot {
+        self.snapshot_from_read(&self.read_snapshot(), recipient)
     }
 
     pub(super) fn invite(&self, args: InviteArgs) -> io::Result<Value> {
@@ -474,7 +458,7 @@ impl Shared {
         }
         if let Some(key) = redemption.used_by {
             return if key == member.key && state.book.members.get(&key).is_some_and(|m| m.policy.live(clock())) {
-                self.snapshot(&state, member.key)
+                Ok(self.snapshot(member.key))
             } else {
                 Err(error("invitation has already been used"))
             };
@@ -489,10 +473,15 @@ impl Shared {
             {
                 return Err(error("this key already belongs to the Home"));
             }
+            if redemption.ttl.is_some() || redemption.outbound_off || redemption.inbound != Inbound::Everyone {
+                return Err(error(
+                    "this key already belongs to the Home; remove it first (`hc home rm`) or enroll a fresh device for a restricted invitation",
+                ));
+            }
             let mut next = state.clone();
             next.invites.get_mut(&token).unwrap().used_by = Some(member.key);
             self.persist(&mut state, next)?;
-            return self.snapshot(&state, member.key);
+            return Ok(self.snapshot(member.key));
         }
         if let Some(core) = &member.core {
             crate::addr::check_name(&core.name).map_err(|e| error(e.message))?;
@@ -550,7 +539,7 @@ impl Shared {
         self.persist(&mut state, next)?;
         let short_key = member_key.to_string();
         eprintln!("Home: enrolled {member_name} ({kind}, key {})", &short_key[..short_key.len().min(8)]);
-        self.snapshot(&state, member_key)
+        Ok(self.snapshot(member_key))
     }
 
     pub(super) fn remove(&self, member: &str) -> io::Result<EndpointId> {
@@ -680,10 +669,15 @@ impl Shared {
         Ok(out)
     }
 
-    fn persist(&self, state: &mut State, next: State) -> io::Result<()> {
-        let signed = self.signed_book(&next)?;
-        save(&self.path, &next)?;
+    pub(super) fn persist(&self, state: &mut State, next: State) -> io::Result<()> {
         let updated = next.book.revision != state.book.revision;
+        // Sign into a local value and publish to ReadSnapshot ONLY after durable save succeeds.
+        let signed = if updated {
+            SignedBook::new(&next.book, &SecretKey::from_bytes(&next.key))?
+        } else {
+            self.read_snapshot().signed_book.clone()
+        };
+        save(&self.path, &next)?;
         let snapshot = Arc::new(ReadSnapshot::from_state(&next, signed));
         *self.read.write().unwrap_or_else(|p| p.into_inner()) = snapshot;
         *state = next;
@@ -785,8 +779,8 @@ impl Shared {
             if !is_core || !snap.book.members.contains_key(&id) {
                 continue;
             }
-            let public_home = !snap.addr.relay_off && !snap.addr.loopback();
-            let observed = if public_home {
+            let require_observed = !snap.addr.loopback();
+            let observed = if require_observed {
                 let mut direct = Vec::new();
                 if let Some(conn) = conn {
                     for path in conn.paths().iter() {
@@ -802,10 +796,7 @@ impl Shared {
             addresses = addresses
                 .into_iter()
                 .map(|addr| SocketAddr::new(addr.ip().to_canonical(), addr.port()))
-                .filter(|addr| {
-                    snap.addr.valid_hint(*addr)
-                        && (!public_home || net::is_private_or_tailnet(addr.ip()) || observed.contains(&addr.ip()))
-                })
+                .filter(|addr| snap.addr.valid_hint(*addr) && (!require_observed || observed.contains(&addr.ip())))
                 .take(32)
                 .collect();
             addresses.sort_unstable();
@@ -952,8 +943,11 @@ impl State {
         let signed = SignedBook::new(&self.book, &key)?;
         let next_len = serde_json::to_vec(&signed)?.len();
         let frame_len = serde_json::to_vec(&Control::Book(Snapshot { book: signed, hints: Hints::new() }))?.len();
-        let limit = if restriction { book::MAX_SIGNED_BOOK_HARD } else { book::MAX_SIGNED_BOOK };
-        if next_len <= limit && frame_len <= book::MAX_BOOK {
+        // Permission withdrawals/narrowings are permitted all the way up to the 512 KiB wire limit;
+        // growth (enrollments & widening edits) stays under MAX_SIGNED_BOOK to preserve headroom.
+        if (restriction && frame_len <= book::MAX_BOOK)
+            || (next_len <= book::MAX_SIGNED_BOOK && frame_len <= book::MAX_BOOK)
+        {
             return Ok(None);
         }
         if let Some(prev) = previous {
@@ -964,6 +958,11 @@ impl State {
                 });
                 return Ok(warning);
             }
+        }
+        if restriction {
+            return Err(error(
+                "Home member list would exceed the 512 KiB wire limit with this selected list; use `--inbound nobody` or `hc home rm <member>` instead",
+            ));
         }
         Err(error(
             "Home member list has reached its size limit; shorten selected access lists or remove unused members",

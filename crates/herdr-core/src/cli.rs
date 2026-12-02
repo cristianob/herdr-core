@@ -737,11 +737,13 @@ fn home_output(value: &Value, show_ssh_invite: bool, tty_size: Option<(u16, u16)
                 let secs = inv["expires_in_secs"].as_u64().unwrap_or(0);
                 let kind = if inv["temp"] == true {
                     format!("sandbox ({}s)", inv["ttl"].as_u64().unwrap_or(0))
+                } else if inv["outbound_off"] == true {
+                    "member (out: off)".into()
                 } else {
                     "member".into()
                 };
                 let inbound = format_inbound(&json!({"inbound": inv["inbound"]}), inv.get("inbound_names"));
-                format!("{id}  {kind:<16} in: {inbound}  expires in {secs}s")
+                format!("{id}  {kind:<18} in: {inbound}  expires in {secs}s")
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -830,7 +832,11 @@ fn home_output(value: &Value, show_ssh_invite: bool, tty_size: Option<(u16, u16)
     if let Some(name) = value["member"]["name"].as_str() {
         let outbound = if value["policy"]["outbound_off"] == true { "off (parent-agent reports only)" } else { "on" };
         let inbound = format_inbound(&value["policy"], value.get("inbound_names"));
-        return format!("{name} can receive connections from {inbound}. Outbound access is {outbound}.");
+        let mut out = format!("{name} can receive connections from {inbound}. Outbound access is {outbound}.");
+        if let Some(warning) = value["warning"].as_str().filter(|w| !w.is_empty()) {
+            out.push_str(&format!("\nWarning: {warning}"));
+        }
+        return out;
     }
     if let Some(blocked) = value["blocked"].as_bool() {
         return if blocked { "Member blocked." } else { "Member unblocked." }.into();

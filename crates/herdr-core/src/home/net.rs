@@ -186,10 +186,31 @@ fn parse_tailscale_status(bytes: &[u8]) -> Option<Vec<IpAddr>> {
 }
 
 async fn tailscale_ips() -> Option<Vec<IpAddr>> {
-    let mut cmd = tokio::process::Command::new("tailscale");
-    cmd.args(["status", "--json"]).stdin(std::process::Stdio::null()).kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await.ok()?.ok()?;
-    out.status.success().then(|| parse_tailscale_status(&out.stdout)).flatten()
+    #[cfg(target_os = "macos")]
+    const CANDIDATES: &[&str] = &[
+        "tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+    ];
+    #[cfg(not(target_os = "macos"))]
+    const CANDIDATES: &[&str] = &["tailscale"];
+
+    for program in CANDIDATES {
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(["status", "--json"]).stdin(std::process::Stdio::null()).kill_on_drop(true);
+        match tokio::time::timeout(Duration::from_secs(2), cmd.output()).await {
+            Ok(Ok(out)) => {
+                if let Some(ips) = out.status.success().then(|| parse_tailscale_status(&out.stdout)).flatten() {
+                    return Some(ips);
+                }
+                return None;
+            }
+            Ok(Err(err)) if err.kind() == io::ErrorKind::NotFound => continue,
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn pick_v4_v6(ips: impl IntoIterator<Item = IpAddr>) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {

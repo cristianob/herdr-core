@@ -365,24 +365,29 @@ async fn public_home_hints_require_observed_ip_for_public_candidates_and_cap_rel
     state.book.members.insert(desk_key, desk);
     let shared = Arc::new(Shared::new(PathBuf::new(), state));
 
-    // Simulate authenticated /relay connections from 198.51.100.10 and test duplicate cap + cleanup.
+    // P2-5 / Neon P2-3: concurrent burst admits strictly MAX_RELAY_CONNS_PER_MEMBER and denies excess
+    // until on_disconnect actually releases a slot.
     let mut cids = Vec::new();
-    for _ in 0..(state::MAX_RELAY_CONNS_PER_MEMBER + 2) {
+    for i in 0..(state::MAX_RELAY_CONNS_PER_MEMBER + 2) {
         let req =
             hyper::Request::builder().uri("/relay").header(https::PEER_IP_HEADER, "198.51.100.10").body(()).unwrap();
         let (parts, ()) = req.into_parts();
         let cr = ClientRequest::new(desk_key, iroh_relay::http::ProtocolVersion::V1, parts);
-        cids.push(cr.connection_id());
-        assert!(matches!(shared.on_connect(&cr).await, Access::Allow));
+        let access = shared.on_connect(&cr).await;
+        if i < state::MAX_RELAY_CONNS_PER_MEMBER {
+            assert!(matches!(access, Access::Allow), "slot {i} should be admitted");
+            cids.push(cr.connection_id());
+        } else {
+            assert!(matches!(access, Access::Deny { .. }), "excess burst {i} must be denied while full");
+        }
     }
     assert_eq!(
         shared.relay_conns.lock().unwrap().get(&desk_key).map(std::collections::VecDeque::len),
         Some(state::MAX_RELAY_CONNS_PER_MEMBER),
-        "duplicate authenticated relay connections must be bounded per member"
     );
 
-    // Member announces: its own observed public IP (allowed), a private LAN IP (allowed),
-    // and an unrelated third-party public IP + IPv4-mapped loopback (both rejected).
+    // P2-6: Member announces its observed public IP (allowed), plus unobserved private LAN IP,
+    // unrelated public IP, and IPv4-mapped loopback (ALL rejected).
     let (mut client, mut server) = tokio::io::duplex(4096);
     let runner = {
         let shared = shared.clone();
@@ -403,13 +408,95 @@ async fn public_home_hints_require_observed_ip_for_public_candidates_and_cap_rel
     let stored = shared.hints.lock().unwrap().get(&desk_key).cloned().unwrap_or_default();
     assert_eq!(
         stored,
-        vec!["192.168.1.20:5555".parse().unwrap(), "198.51.100.10:5555".parse().unwrap()],
-        "public Home must reject unowned public IPs and IPv4-mapped loopback"
+        vec!["198.51.100.10:5555".parse().unwrap()],
+        "non-loopback Home must only redistribute IPs observed for that member"
     );
 
-    // on_disconnect cleans up tracked relay connections.
+    // Releasing one slot via on_disconnect allows the next connection.
+    shared.on_disconnect(desk_key, cids.remove(0));
+    let req = hyper::Request::builder().uri("/relay").header(https::PEER_IP_HEADER, "198.51.100.10").body(()).unwrap();
+    let (parts, ()) = req.into_parts();
+    let cr = ClientRequest::new(desk_key, iroh_relay::http::ProtocolVersion::V1, parts);
+    assert!(matches!(shared.on_connect(&cr).await, Access::Allow));
+    cids.push(cr.connection_id());
+
     for cid in cids {
         shared.on_disconnect(desk_key, cid);
     }
     assert!(!shared.relay_conns.lock().unwrap().contains_key(&desk_key));
+}
+
+#[test]
+fn failed_persist_does_not_poison_signed_book_for_subsequent_edit_at_same_revision() {
+    let dir = crate::test_tmp().join(format!("hc-persist-poison-{}", platform::random_hex()));
+    platform::private_dir(&dir).unwrap();
+    let bad_path = dir.join("missing/subdir/home.json");
+    let good_path = dir.join("home.json");
+
+    let mut state = State::new(Server::new("127.0.0.1".into(), 8443).unwrap(), None, false).unwrap();
+    let desk = make_member("desk", Policy::default());
+    let desk_key = desk.key;
+    state.book.members.insert(desk_key, desk);
+    state::save(&good_path, &state).unwrap();
+
+    // First attempt: persist fails (unwritable path) while attempting to set inbound=Nobody at revision 1.
+    let mut shared = Shared::new(bad_path, state);
+    {
+        let mut st = shared.lock();
+        let mut failed_edit = st.clone();
+        failed_edit.book.members.get_mut(&desk_key).unwrap().policy.inbound = Inbound::Nobody;
+        failed_edit.book.revision = 1;
+        assert!(shared.persist(&mut st, failed_edit).is_err());
+        assert_eq!(st.book.revision, 0);
+    }
+    // Second attempt on writable path: different edit at the SAME revision 1 (outbound_off=true, inbound=Everyone).
+    shared.path = good_path;
+    {
+        let mut st = shared.lock();
+        let mut real_edit = st.clone();
+        real_edit.book.members.get_mut(&desk_key).unwrap().policy.outbound_off = true;
+        real_edit.book.revision = 1;
+        shared.persist(&mut st, real_edit).unwrap();
+    }
+    let committed = shared.read_snapshot();
+    let verified = committed.signed_book.verify(shared.home_key).unwrap();
+    assert_eq!(verified.revision, 1);
+    assert!(verified.members[&desk_key].policy.outbound_off);
+    assert_eq!(verified.members[&desk_key].policy.inbound, Inbound::Everyone);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn narrowing_selected_restriction_succeeds_up_to_wire_limit_even_above_soft_ceiling() {
+    let mut state = State::new(Server::new("127.0.0.1".into(), 8443).unwrap(), None, false).unwrap();
+    let mut keys = Vec::new();
+    for i in 0..90 {
+        let m = make_member(&format!("m{i}"), Policy::default());
+        keys.push(m.key);
+        state.book.members.insert(m.key, m);
+    }
+    let all_keys: BTreeSet<_> = keys.iter().copied().collect();
+    // Fill to just below MAX_SIGNED_BOOK (~384 KiB), leaving plenty of default (Everyone) members.
+    let mut last_filled = 0;
+    for (idx, &k) in keys.iter().enumerate() {
+        let mut cand = state.clone();
+        cand.book.members.get_mut(&k).unwrap().policy.inbound = Inbound::Selected(all_keys.clone());
+        cand.book.revision += 1;
+        if cand.check_book_size().is_err() {
+            break;
+        }
+        state = cand;
+        last_filled = idx + 1;
+    }
+    // Narrow 6 more Everyone members to Selected(all_keys) (exceeding 408 KiB while still <= 512 KiB).
+    for &k in &keys[last_filled..last_filled + 6] {
+        let mut narrowed = state.clone();
+        narrowed.book.members.get_mut(&k).unwrap().policy.inbound = Inbound::Selected(all_keys.clone());
+        narrowed.book.revision += 1;
+        assert!(
+            narrowed.check_book_growth(Some(&state), true).is_ok(),
+            "narrowing restriction within 512 KiB wire limit must succeed"
+        );
+        state = narrowed;
+    }
 }

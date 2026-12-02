@@ -358,6 +358,9 @@ pub(in crate::home) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Re
 pub(super) fn merge_hints(hints: &mut Hints, previous: &Hints, book: &Book, home: &HomeAddr, me: EndpointId) {
     let now = clock();
     let can_dial = |key: &EndpointId| book.allows(me, *key, now);
+    let home_is_public = !home.relay_off
+        && !home.loopback()
+        && !home.server.host.parse::<std::net::IpAddr>().is_ok_and(crate::home::net::is_private_or_tailnet);
     hints.retain(|key, addrs| {
         if !can_dial(key) {
             return false;
@@ -367,7 +370,13 @@ pub(super) fn merge_hints(hints: &mut Hints, previous: &Hints, book: &Book, home
     });
     for (key, addresses) in previous {
         if can_dial(key) {
-            let valid: Vec<SocketAddr> = addresses.iter().copied().filter(|addr| home.valid_hint(*addr)).collect();
+            let valid: Vec<SocketAddr> = addresses
+                .iter()
+                .copied()
+                .filter(|addr| {
+                    home.valid_hint(*addr) && (!home_is_public || !crate::home::net::is_private_or_tailnet(addr.ip()))
+                })
+                .collect();
             if !valid.is_empty() {
                 hints.entry(*key).or_insert(valid);
             }
