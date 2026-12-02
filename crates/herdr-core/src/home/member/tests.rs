@@ -1,4 +1,6 @@
+use super::store::save_local;
 use super::*;
+use crate::home::book::Member;
 
 #[test]
 fn tailscale_unreachable_explains_tailnet_direction_and_prefers_v4_hint() {

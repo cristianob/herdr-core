@@ -98,6 +98,8 @@ impl ReadSnapshot {
     }
 }
 
+type RelayConns = BTreeMap<EndpointId, VecDeque<(ConnectionId, Option<IpAddr>)>>;
+
 pub(super) struct Shared {
     pub(super) path: PathBuf,
     pub(super) home_key: EndpointId,
@@ -109,7 +111,7 @@ pub(super) struct Shared {
     pub(super) hint_published_at: Mutex<BTreeMap<EndpointId, tokio::time::Instant>>,
     pub(super) online: Mutex<BTreeMap<EndpointId, usize>>,
     pub(super) control_conns: Mutex<BTreeMap<EndpointId, (u64, iroh::endpoint::Connection)>>,
-    pub(super) relay_conns: Mutex<BTreeMap<EndpointId, VecDeque<(ConnectionId, Option<IpAddr>)>>>,
+    pub(super) relay_conns: Mutex<RelayConns>,
     pub(super) next_control_id: AtomicU64,
     pub(super) waiting: Mutex<Option<String>>,
     pub(super) relay: OnceLock<iroh_relay::server::http_server::RelayService>,
