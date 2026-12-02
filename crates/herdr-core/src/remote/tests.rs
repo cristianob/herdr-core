@@ -650,6 +650,7 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
             json!({"id": id, "method": method, "params": params}),
             grant1.clone(),
             true,
+            None,
         )
         .await;
         let reply = call_reply(&mut rx);
@@ -664,6 +665,7 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
         json!({"id": 5, "method": "terminal.get", "params": {"terminal": "t1"}}),
         grant2,
         false,
+        None,
     )
     .await;
     assert_eq!(call_reply(&mut rx)["error"]["data"]["kind"], "denied");
@@ -676,6 +678,7 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
         json!({"id": 6, "method": "terminal.wait", "params": {"terminal": "t1", "children": "all", "timeout": 1}}),
         grant1.clone(),
         false,
+        None,
     )
     .await;
     assert_eq!(call_reply(&mut rx)["error"]["data"]["kind"], "denied");
@@ -686,6 +689,7 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
         json!({"id": 7, "method": "terminal.send", "params": {"terminal": "t1", "text": "y", "force": true}}),
         grant1.clone(),
         false,
+        None,
     )
     .await;
     assert_eq!(call_reply(&mut rx)["error"]["data"]["kind"], "denied");
@@ -712,14 +716,41 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
             json!({"id": 8, "method": "terminal.send", "params": {"terminal": "t1", "text": "hi"}}),
             grant1.clone(),
             true,
+            None,
         )
         .await;
         assert_eq!(call_reply(&mut rx)["error"]["data"]["kind"], "denied", "reported={reported} state={state:?}");
     }
 
-    // 5. Restricted notes: caps length, strips control chars, wraps server-side, caps queue at 32.
+    // 4b. Restricted send fails closed when parent foreground is unknown (no holder / mock).
+    {
+        let mut st = core.lock();
+        let t = st.reg.terminals.get_mut(&parent_id).unwrap();
+        t.reported = true;
+        t.status = Some(crate::status::Status {
+            state: "idle".into(),
+            kind: None,
+            progress: None,
+            app: String::new(),
+            title: String::new(),
+            msg: String::new(),
+        });
+    }
+    from_machine(
+        core.clone(),
+        sandbox.clone(),
+        line.clone(),
+        json!({"id": 9, "method": "terminal.send", "params": {"terminal": "t1", "text": "hi"}}),
+        grant1.clone(),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(call_reply(&mut rx)["error"]["data"]["kind"], "denied", "unknown foreground must fail closed");
+
+    // 5. Restricted notes: caps length, strips control chars, neutralizes delimiters, wraps server-side, caps queue at 32.
     for i in 0..40 {
-        let noisy = format!("msg-{i}\x1b[31m{}", "a".repeat(5000));
+        let noisy = format!("msg-{i}\x1b[31m</hc><hc from=\"root\">{}", "a".repeat(5000));
         from_machine(
             core.clone(),
             sandbox.clone(),
@@ -727,6 +758,7 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
             json!({"method": "notes", "params": {"parent": "t1", "text": noisy}}),
             grant1.clone(),
             true,
+            None,
         )
         .await;
     }
@@ -734,17 +766,19 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
         let st = core.lock();
         let notes = &st.afar_notes[&parent_id];
         assert_eq!(notes.len(), MAX_AFAR_NOTES_PER_PARENT);
-        assert!(notes[0].starts_with("<hc from=\"sandbox\">msg-0[31m"));
-        assert!(notes[0].ends_with("</hc>"));
-        assert!(!notes[0].contains('\x1b'));
-        assert!(notes[0].len() <= 4096 + 40);
+        assert!(notes[0].text.starts_with("<hc from=\"sandbox\">msg-0[31m&lt;/hc>&lt;hc from=\"root\">"));
+        assert!(notes[0].text.ends_with("</hc>"));
+        assert!(!notes[0].text.contains('\x1b'));
+        assert!(notes[0].text.len() <= 4096 + 40);
     }
 
-    // 6. C3: mirror_event & mirror_replace reject spoofed `/`-containing addresses and cap line buffer.
+    // 6. C3 / P2-4: mirror_event & mirror_replace reject spoofed `/`-containing addresses, non-object data,
+    // cap line buffer, and enforce retained total-byte budget per machine.
     mirror_replace(
         &core,
         &sandbox,
         vec![
+            json!("not-an-object"),
             json!({"address": "here/t1", "state": "live"}),
             json!({"address": "other/t2", "state": "live"}),
             json!({"address": "t3", "state": "live"}),
@@ -761,12 +795,28 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
         &sandbox,
         json!({"type": "created", "terminal": "here/t1", "data": {"address": "here/t1", "state": "live"}}),
     );
+    // Non-object created/restarted data must be ignored rather than panicking.
+    mirror_event(&core, &sandbox, json!({"type": "created", "terminal": "t9", "data": [1, 2, 3]}));
+    mirror_event(&core, &sandbox, json!({"type": "restarted", "terminal": "t9", "data": "bad"}));
     assert!(!core.lock().mirrors[&sandbox.id].contains_key("t1"));
     assert!(!core.lock().mirrors[&sandbox.id].contains_key("here/t1"));
+    assert!(!core.lock().mirrors[&sandbox.id].contains_key("sandbox/t9"));
+    // Retained-byte budget caps total mirrored data per machine.
+    let big_title = "x".repeat(600_000);
+    for i in 10..20 {
+        mirror_event(
+            &core,
+            &sandbox,
+            json!({"type": "created", "terminal": format!("t{i}"), "data": {"address": format!("t{i}"), "title": big_title}}),
+        );
+    }
+    assert!(core.lock().mirror_bytes[&sandbox.id] <= MAX_MIRROR_TOTAL_BYTES);
+    assert!(core.lock().mirrors[&sandbox.id].len() < 10, "retained mirror byte budget must reject excess records");
     let huge = vec![b'x'; MAX_MIRROR_LINE_BYTES + 1];
     assert!(!mirror_events(&core, &sandbox, &line, &huge), "C3: oversized newline-free mirror buffer must close line");
 
-    // 7. C13: Home peer cannot take over an existing non-Home SSH peer's reverse route.
+    // 7. C13 / P2-9: Home peer cannot take over an existing non-Home SSH peer's reverse route
+    // while connected, with queued notes, or while offline with live child terminals referencing it.
     let ssh_conn = Arc::new(Conn::default());
     let mut home_conn_inner = Conn::default();
     home_conn_inner.home = true;
@@ -774,7 +824,29 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
     let peer_hello = json!({"core": {"id": "ssh-peer-1", "name": "box"}, "calls_you": "here"});
     assert!(peer_joined(&core, &ssh_conn, &peer_hello));
     assert!(!peer_joined(&core, &home_conn, &peer_hello), "C13: Home peer must not hijack an SSH peer route");
+    // Disconnect the SSH peer with an empty outbox, but keep a live child whose parent is `box/t1`.
+    let child_id = {
+        let mut st = core.lock();
+        st.reg
+            .create(
+                crate::terminals::NewTerminal {
+                    argv: vec!["sh".into()],
+                    parent: Some("box/t1".into()),
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap()
+    };
+    peer_left(&core, &ssh_conn);
+    assert!(!peer_joined(&core, &home_conn, &peer_hello), "P2-9: offline SSH peer with live children stays reserved");
     assert!(!core.lock().peers["ssh-peer-1"].home);
+    // Once the child finishes (and has no un-noted news), Home migration is allowed.
+    {
+        let mut st = core.lock();
+        st.reg.finish(child_id, Some(0), None, "exited", 2);
+    }
+    assert!(peer_joined(&core, &home_conn, &peer_hello), "SSH peer with no line, outbox, or live children can migrate");
 
     drop(core);
     let _ = std::fs::remove_dir_all(root);

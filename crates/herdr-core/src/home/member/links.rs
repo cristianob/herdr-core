@@ -20,6 +20,7 @@ pub(super) struct Shared {
     instance: [u8; 32],
 }
 
+#[derive(Clone)]
 pub(crate) struct Peer {
     pub(super) conn: Connection,
     home: Arc<Home>,
@@ -184,11 +185,7 @@ impl Home {
             return Err(denied("Home core identity matches this core".into()));
         }
         let st = core.lock();
-        if st
-            .peers
-            .get(&identity.id)
-            .is_some_and(|p| !p.home && (st.peer_lines.contains_key(&identity.id) || !p.outbox.is_empty()))
-        {
+        if crate::remote::ssh_peer_claims(&st, &identity.id) {
             conn.close(2u32.into(), b"Home core identity collides with an SSH peer");
             return Err(denied("Home core identity collides with an SSH peer".into()));
         }

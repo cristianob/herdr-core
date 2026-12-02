@@ -116,6 +116,11 @@ pub struct Terminal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     pub(crate) resume: Option<crate::resume::Resume>,
+    /// Incremented whenever a kept terminal recovers into a fresh (non-resumed) shell
+    /// so queued or in-flight reports/notes from an earlier program cannot reach the replacement.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) program_gen: u64,
     #[serde(default)]
     pub seen_ms: Option<u64>,
     /// The template that started it.
@@ -278,6 +283,7 @@ impl Registry {
                 restart_after_ms: 0,
                 restart_delay_ms: 0,
                 program_started_ms: None,
+                program_gen: 0,
                 state: "live".into(),
                 pid: None,
                 exit_code: None,

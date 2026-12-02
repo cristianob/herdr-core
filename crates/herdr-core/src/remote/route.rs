@@ -10,6 +10,26 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+/// Whether a non-Home SSH peer currently owns core identity `id`:
+/// active reverse line, queued outbox messages, or any terminal here that may
+/// still report or notify back to that SSH peer.
+pub(crate) fn ssh_peer_claims(st: &State, id: &str) -> bool {
+    let Some(peer) = st.peers.get(id) else { return false };
+    if peer.home {
+        return false;
+    }
+    if st.peer_lines.contains_key(id) || !peer.outbox.is_empty() {
+        return true;
+    }
+    st.reg.terminals.values().any(|t| {
+        (t.is_live() || (t.notify && t.news > t.seen.max(t.noted)))
+            && t.parent
+                .as_deref()
+                .and_then(|p| p.split_once('/'))
+                .is_some_and(|(prefix, _)| prefix == id || (!peer.name.is_empty() && prefix == peer.name))
+    })
+}
+
 /// A core dialed in on `conn`: calls to it go out on the same connection,
 /// and whatever waited in its outbox goes now.
 pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) -> bool {
@@ -18,10 +38,7 @@ pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) -> bool {
     if conn.home
         && (id == core.info.id
             || st.machines.iter().any(|machine| machine.id == id && !machine.is_home())
-            || st
-                .peers
-                .get(id)
-                .is_some_and(|peer| !peer.home && (st.peer_lines.contains_key(id) || !peer.outbox.is_empty())))
+            || ssh_peer_claims(&st, id))
     {
         return false;
     }
@@ -110,7 +127,7 @@ pub fn tell_peer(core: &Core, st: &mut State, parent: &str, notes: &[String]) {
 /// asked to die with it (once the line is back, if it is down).
 pub fn orphaned_afar(core: &Core, st: &mut State, parent: u32) {
     let afar = st.reg.terminals.get(&parent).map(|t| t.afar.clone()).unwrap_or_default();
-    let home_id = core.home.lock().unwrap().as_ref().map(|h| h.id());
+    let home_id = st.home_id;
     let message = json!({"jsonrpc": "2.0", "method": "$/orphaned", "params": {"parent": format!("{}/{}", core.info.id, crate::terminals::address(parent))}});
     let targets: Vec<String> = st
         .machines

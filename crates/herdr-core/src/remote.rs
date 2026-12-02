@@ -274,6 +274,7 @@ pub fn keep_up(core: &Arc<Core>, id: String) {
 }
 
 pub fn forget(core: &Core, st: &mut State, id: &str) {
+    st.mirror_bytes.remove(id);
     for (address, record) in st.mirrors.remove(id).unwrap_or_default() {
         core.deliver(st, "removed", &address, json!({}), &record, Some(&record));
     }
@@ -317,8 +318,7 @@ async fn supervise(core: Arc<Core>, id: String) {
         let hello =
             json!({"framed": true, "core": core.info, "calls_you": m.name, "features": crate::api::features(&core)});
         let dialed = if m.is_home() {
-            let home = core.home.lock().unwrap().clone();
-            match home {
+            match core.home() {
                 Some(home) => home.dial(&core, &m, hello).await,
                 None => Err(RpcError::new("unavailable", "Home is unavailable", "see core.log")),
             }
@@ -364,7 +364,7 @@ async fn supervise(core: Arc<Core>, id: String) {
             Err(e) if e.kind == "incompatible" => down(&mut core.lock(), "needs_update".into()),
             Err(e) => down(&mut core.lock(), e.message),
         }
-        let home = m.is_home().then(|| core.home.lock().unwrap().clone()).flatten();
+        let home = m.is_home().then(|| core.home()).flatten();
         tokio::select! {
             _ = tokio::time::sleep(backoff) => {
                 backoff = (backoff * 2).min(reconnect_max());
@@ -483,11 +483,12 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
                         };
                         let restricted = d.home.as_ref().is_some_and(crate::home::Peer::remote_outbound_off);
                         let grant = d.home.as_ref().map_or_else(|| m.id.clone(), crate::home::Peer::grant_key);
+                        let peer = d.home.clone();
                         let home = d.home.as_ref().map(crate::home::Peer::closed);
                         let (core, m, line) = (core.clone(), m.clone(), line.clone());
                         inflight.spawn(message, |message| async move {
                             let _permit = permit;
-                            let work = from_machine(core, m, line, message, grant, restricted);
+                            let work = from_machine(core, m, line, message, grant, restricted, peer);
                             if let Some(home) = home {
                                 tokio::select! { biased; () = home => {}, () = work => {} }
                             } else {
@@ -579,8 +580,26 @@ fn lost_notice(machine: &str, cols: u64) -> String {
 
 const MAX_MIRROR_TERMINALS: usize = 1024;
 const MAX_MIRROR_LINE_BYTES: usize = 1024 * 1024;
+const MAX_MIRROR_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CALLBACK_TASKS: usize = 16;
 const MAX_AFAR_NOTES_PER_PARENT: usize = 32;
+
+fn json_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null => 4,
+        Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        Value::Number(_) => 16,
+        Value::String(s) => s.len() + 2,
+        Value::Array(a) => 2 + a.iter().map(json_bytes).sum::<usize>(),
+        Value::Object(m) => 2 + m.iter().map(|(k, v)| k.len() + 4 + json_bytes(v)).sum::<usize>(),
+    }
+}
 
 /// A machine's terminals now (after a connect, or after it says we missed
 /// some): subscribers here hear what appeared, changed or went.
@@ -588,9 +607,13 @@ fn mirror_replace(core: &Core, m: &Machine, terminals: Vec<Value>) {
     let mut st = core.lock();
     let Some(name) = st.machines.iter().find(|current| current.id == m.id).map(|m| m.name.clone()) else { return };
     let mut fresh = std::collections::BTreeMap::new();
+    let mut total_bytes = 0usize;
     for t in terminals {
         if fresh.len() >= MAX_MIRROR_TERMINALS {
             break;
+        }
+        if !t.is_object() {
+            continue;
         }
         // Only bare local terminal IDs from this peer; never accept a `/`-qualified
         // address that could localize to this core or a third machine.
@@ -600,6 +623,11 @@ fn mirror_replace(core: &Core, m: &Machine, terminals: Vec<Value>) {
         let address = format!("{name}/{raw}");
         let mut t = localize_in(core, &st, &name, &[], t);
         t["address"] = address.clone().into();
+        let entry_bytes = json_bytes(&t);
+        if total_bytes.saturating_add(entry_bytes) > MAX_MIRROR_TOTAL_BYTES {
+            break;
+        }
+        total_bytes += entry_bytes;
         fresh.insert(address, t);
     }
     let old = st.mirrors.remove(&m.id).unwrap_or_default();
@@ -609,12 +637,14 @@ fn mirror_replace(core: &Core, m: &Machine, terminals: Vec<Value>) {
     for (address, record) in fresh.iter().filter(|(a, r)| old.get(*a) != Some(*r)) {
         core.deliver(&mut st, "created", address, record.clone(), record, None);
     }
+    st.mirror_bytes.insert(m.id.clone(), total_bytes);
     st.mirrors.insert(m.id.clone(), fresh);
 }
 
 pub fn rename_mirror(core: &Core, st: &mut State, id: &str, old: &str, new: &str) {
     let Some(records) = st.mirrors.remove(id) else { return };
     let mut renamed = std::collections::BTreeMap::new();
+    let mut total_bytes = 0usize;
     for record in records.values() {
         let mut record = record.clone();
         map_addresses(&mut record, &|s| match s.split_once('/') {
@@ -622,8 +652,10 @@ pub fn rename_mirror(core: &Core, st: &mut State, id: &str, old: &str, new: &str
             _ => s.to_owned(),
         });
         let address = record["address"].as_str().unwrap_or_default().to_owned();
+        total_bytes = total_bytes.saturating_add(json_bytes(&record));
         renamed.insert(address, record);
     }
+    st.mirror_bytes.insert(id.to_owned(), total_bytes);
     st.mirrors.insert(id.to_owned(), renamed.clone());
     for (address, record) in records {
         core.deliver(st, "removed", &address, json!({}), &record, Some(&record));
@@ -682,27 +714,53 @@ fn mirror_event(core: &Core, m: &Machine, p: Value) {
     let address = format!("{name}/{raw}");
     let p = localize_in(core, &st, &name, &[], p);
     let mut data = p["data"].clone();
-    let mirror = st.mirrors.entry(m.id.clone()).or_default();
-    let (record, was) = match kind.as_str() {
-        "created" | "restarted" => {
-            if !mirror.contains_key(&address) && mirror.len() >= MAX_MIRROR_TERMINALS {
-                return;
+    let used_bytes = st.mirror_bytes.get(&m.id).copied().unwrap_or(0);
+    let (record, was, next_bytes) = {
+        let mirror = st.mirrors.entry(m.id.clone()).or_default();
+        match kind.as_str() {
+            "created" | "restarted" => {
+                if !data.is_object() {
+                    return;
+                }
+                if !mirror.contains_key(&address) && mirror.len() >= MAX_MIRROR_TERMINALS {
+                    return;
+                }
+                data["address"] = address.clone().into();
+                let prev_bytes = mirror.get(&address).map_or(0, json_bytes);
+                let add_bytes = json_bytes(&data);
+                let next = used_bytes.saturating_sub(prev_bytes).saturating_add(add_bytes);
+                if next > MAX_MIRROR_TOTAL_BYTES {
+                    return;
+                }
+                mirror.insert(address.clone(), data.clone());
+                (data.clone(), None, next)
             }
-            data["address"] = address.clone().into();
-            mirror.insert(address.clone(), data.clone());
-            (data.clone(), None)
-        }
-        "removed" => match mirror.remove(&address) {
-            Some(record) => (record.clone(), Some(record)),
-            None => return,
-        },
-        _ => {
-            let Some(record) = mirror.get_mut(&address) else { return };
-            let was = record.clone();
-            apply(record, &kind, &data);
-            (record.clone(), Some(was))
+            "removed" => match mirror.remove(&address) {
+                Some(record) => {
+                    let next = used_bytes.saturating_sub(json_bytes(&record));
+                    (record.clone(), Some(record), next)
+                }
+                None => return,
+            },
+            _ => {
+                if !data.is_object() && kind != "foreground" {
+                    return;
+                }
+                let Some(record) = mirror.get_mut(&address) else { return };
+                let was = record.clone();
+                let prev_bytes = json_bytes(&was);
+                let mut updated = was.clone();
+                apply(&mut updated, &kind, &data);
+                let next = used_bytes.saturating_sub(prev_bytes).saturating_add(json_bytes(&updated));
+                if next > MAX_MIRROR_TOTAL_BYTES {
+                    return;
+                }
+                *record = updated.clone();
+                (updated, Some(was), next)
+            }
         }
     };
+    st.mirror_bytes.insert(m.id.clone(), next_bytes);
     core.deliver(&mut st, &kind, &address, data, &record, was.as_ref());
 }
 
@@ -742,22 +800,38 @@ const CALLS_BACK: &[&str] = &["terminal.send", "terminal.get", "terminal.read", 
 /// that started work there: adding a machine gives it no say over the rest.
 /// When `restricted` (outbound off on a Home member), only tagged `terminal.send`
 /// to a live unblocked parent agent and bounded framed `notes` are allowed.
-async fn from_machine(core: Arc<Core>, m: Machine, line: Arc<Line>, message: Value, grant: String, restricted: bool) {
+async fn from_machine(
+    core: Arc<Core>,
+    m: Machine,
+    line: Arc<Line>,
+    message: Value,
+    grant: String,
+    restricted: bool,
+    peer: Option<crate::home::Peer>,
+) {
     let method = message["method"].as_str().unwrap_or_default();
     let mut params = message["params"].clone();
     let key = if method == "notes" { "parent" } else { "terminal" };
     let parent = params[key].as_str().and_then(|t| {
         let st = core.lock();
         let id = st.reg.resolve(crate::addr::local(t, &core.info.id, &core.info.name).ok()?).ok()?;
-        st.reg.terminals.get(&id).filter(|t| t.afar.contains(&grant)).map(|_| id)
+        st.reg.terminals.get(&id).filter(|t| t.afar.contains(&grant)).map(|t| (id, t.program_gen))
     });
     if method == "notes" {
-        if let (Some(id), Some(text)) = (parent, params["text"].as_str()) {
+        if let (Some((id, program_gen)), Some(text)) = (parent, params["text"].as_str()) {
             let clean = crate::notes::sanitize_afar_note(&m.name, text, restricted);
             let mut st = core.lock();
+            if st.reg.terminals.get(&id).is_none_or(|t| t.program_gen != program_gen || !t.afar.contains(&grant)) {
+                return;
+            }
             let queue = st.afar_notes.entry(id).or_default();
             if queue.len() < MAX_AFAR_NOTES_PER_PARENT {
-                queue.push(clean);
+                queue.push(crate::notes::AfarNote {
+                    text: clean,
+                    program_gen,
+                    grant: restricted.then_some(grant),
+                    peer,
+                });
                 drop(st);
                 let _ = core.jobs.send(crate::notes::Job::Notes(id));
             }
@@ -775,7 +849,7 @@ async fn from_machine(core: Arc<Core>, m: Machine, line: Arc<Line>, message: Val
             },
             "",
         )),
-        Some(id) => {
+        Some((id, program_gen)) => {
             params["terminal"] = crate::terminals::address(id).into();
             if method == "terminal.wait" && !params["children"].is_null() {
                 Err(RpcError::new("denied", "remote callbacks cannot wait on children", ""))
@@ -786,8 +860,8 @@ async fn from_machine(core: Arc<Core>, m: Machine, line: Arc<Line>, message: Val
                     None => m.name.clone(),
                 };
                 if restricted {
-                    params["caller"] = tag.clone().into();
-                    crate::api::terminal_send_from_machine(&core, params, Some(&tag)).await
+                    let delivery = crate::input::RestrictedDelivery { tag, grant, program_gen, peer };
+                    crate::api::terminal_send_from_machine(&core, params, Some(delivery)).await
                 } else {
                     if let Some(caller) = raw_caller {
                         params["caller"] = format!("{}/{caller}", m.name).into();

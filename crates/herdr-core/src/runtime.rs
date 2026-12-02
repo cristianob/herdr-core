@@ -96,7 +96,9 @@ pub struct State {
     pub peers: std::collections::BTreeMap<String, crate::remote::Peer>,
     pub peer_lines: HashMap<String, (usize, Arc<crate::remote::Line>)>,
     /// Notes from other machines for parents here, until typed.
-    pub afar_notes: HashMap<u32, Vec<String>>,
+    pub afar_notes: HashMap<u32, Vec<crate::notes::AfarNote>>,
+    /// Active Home key id, mirrored here so state-locked paths never acquire `core.home`.
+    pub home_id: Option<iroh::EndpointId>,
     /// Provisional callback grants: (parent, machine) -> (runs pending, keep after failure).
     pub afar_runs: HashMap<(u32, String), (usize, bool)>,
     /// What a machine must hear once its line is back (a parent here finished).
@@ -108,6 +110,8 @@ pub struct State {
     /// Each connected machine's terminals as seen from here, kept current by
     /// its events: machine id -> address (`rohan/t7`) -> record.
     pub mirrors: HashMap<String, std::collections::BTreeMap<String, serde_json::Value>>,
+    /// Approximate retained JSON bytes per machine mirror (capped per machine).
+    pub mirror_bytes: HashMap<String, usize>,
     /// Puts arriving in pieces from other cores, by transfer handle.
     pub puts: HashMap<String, crate::put::Transfer>,
 }
@@ -297,6 +301,11 @@ impl Core {
                 self.save(&st);
             }
         }
+    }
+
+    /// Snapshot the active Home handle without retaining the mutex across calls.
+    pub(crate) fn home(&self) -> Option<Arc<crate::home::Home>> {
+        self.home.lock().unwrap().clone()
     }
 
     /// A holder of our build for new terminals, started if there is none.

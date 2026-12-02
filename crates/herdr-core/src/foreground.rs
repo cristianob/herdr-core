@@ -176,10 +176,12 @@ fn shell_root(root: &Foreground) -> bool {
 impl Core {
     /// Live synchronous check of whether terminal `id` is currently sitting at an
     /// interactive shell prompt (eliminates the foreground poll window before typing).
-    pub(crate) async fn at_shell(&self, id: u32) -> bool {
+    /// Returns `Some(true)` if at a shell, `Some(false)` if a non-shell foreground
+    /// process is verified, or `None` if the foreground process cannot be determined.
+    pub(crate) async fn foreground_is_shell(&self, id: u32) -> Option<bool> {
         let pgid = self.foreground(id).await;
-        let Some(now) = (pgid > 0).then(|| about(pgid)).flatten() else { return false };
-        shell_root(&now)
+        let now = (pgid > 0).then(|| about(pgid)).flatten()?;
+        Some(shell_root(&now))
     }
 
     /// Keeps every live terminal's `foreground` current, with an event on each change.

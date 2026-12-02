@@ -501,33 +501,46 @@ async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcEr
     terminal_send_inner(core, p, None).await
 }
 
-/// Callback `terminal.send` from a remote machine. When `force_tag` is `Some`
+/// Callback `terminal.send` from a remote machine. When `restricted` is `Some`
 /// (outbound-off member), delivery requires the parent to be a live, unblocked
-/// agent not currently at a shell prompt, refuses `force`, and always wraps the
-/// text in `<hc from="...">` server-side regardless of the parent's `notes` setting.
+/// agent not currently at a shell prompt (failing closed if foreground is unknown),
+/// refuses `force`, rechecks grant/agent/foreground immediately before writing, and
+/// always wraps the sanitized body in `<hc from="...">` server-side regardless of
+/// the parent's `notes` setting.
 pub(crate) async fn terminal_send_from_machine(
     core: &Arc<Core>,
     params: serde_json::Value,
-    force_tag: Option<&str>,
+    restricted: Option<crate::input::RestrictedDelivery>,
 ) -> Result<serde_json::Value, RpcError> {
     let p: SendParams = serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     if p.force {
         return Err(RpcError::new("denied", "remote callbacks cannot use --force", ""));
     }
     let call = Call { core, conn: None, plain: None };
-    let res = terminal_send_inner(&call, p, force_tag).await?;
+    let res = terminal_send_inner(&call, p, restricted.as_ref()).await?;
     serde_json::to_value(res).map_err(|e| RpcError::internal(e.to_string()))
 }
 
-async fn terminal_send_inner(core: Ctx<'_>, p: SendParams, force_tag: Option<&str>) -> Result<SendResult, RpcError> {
+async fn terminal_send_inner(
+    core: Ctx<'_>,
+    p: SendParams,
+    restricted: Option<&crate::input::RestrictedDelivery>,
+) -> Result<SendResult, RpcError> {
     let timeout = wait_timeout(core, p.timeout)?; // checked before anything is typed
     let id = resolve(core, &p.terminal)?;
-    if force_tag.is_some() {
+    if let Some(r) = restricted {
         let allowed = {
             let st = core.lock();
             match st.reg.terminals.get(&id) {
                 Some(t) if !t.is_live() => Err(RpcError::new("finished", "terminal has already finished", "")),
-                Some(t) if crate::notes::can_take_note(t) => Ok(()),
+                Some(t)
+                    if r.peer.as_ref().is_none_or(crate::home::Peer::trusted)
+                        && t.program_gen == r.program_gen
+                        && t.afar.contains(&r.grant)
+                        && crate::notes::can_take_note(t) =>
+                {
+                    Ok(())
+                }
                 Some(_) => Err(RpcError::new(
                     "denied",
                     "outbound-off machines can only send reports to a live, unblocked parent agent",
@@ -537,19 +550,33 @@ async fn terminal_send_inner(core: Ctx<'_>, p: SendParams, force_tag: Option<&st
             }
         };
         allowed?;
-        if core.at_shell(id).await {
-            return Err(RpcError::new(
-                "denied",
-                "outbound-off machines cannot send into a parent sitting at a shell prompt",
-                "",
-            ));
+        match core.foreground_is_shell(id).await {
+            Some(false) => {}
+            Some(true) => {
+                return Err(RpcError::new(
+                    "denied",
+                    "outbound-off machines cannot send into a parent sitting at a shell prompt",
+                    "",
+                ));
+            }
+            None => {
+                return Err(RpcError::new(
+                    "denied",
+                    "outbound-off machines cannot send when parent foreground cannot be verified",
+                    "",
+                ));
+            }
         }
     }
-    let text = match force_tag {
-        Some(tag) => format!("<hc from=\"{tag}\">{}</hc>", p.text),
+    let text = match restricted {
+        Some(r) => crate::notes::encode_restricted_report(&r.tag, &p.text),
         None => core.tagged(p.caller.as_deref(), id, &p.text, false),
     };
-    let sent = core.send(id, &text, p.force, p.only_if.map(|w| word(&w)).as_deref()).await?;
+    let only_if = p.only_if.map(|w| word(&w));
+    let sent = match restricted {
+        Some(r) => core.send_restricted(id, &text, only_if.as_deref(), r).await?,
+        None => core.send(id, &text, p.force, only_if.as_deref()).await?,
+    };
     if let Some(child) = p.caller.as_deref().and_then(crate::terminals::parse_id) {
         let mut st = core.lock();
         if let Some(c) = st
@@ -563,13 +590,14 @@ async fn terminal_send_inner(core: Ctx<'_>, p: SendParams, force_tag: Option<&st
     }
     if sent.status.as_deref() == Some("working") {
         let mut st = core.lock();
-        let from = p
-            .caller
-            .as_deref()
-            .and_then(crate::terminals::parse_id)
-            .and_then(|c| st.reg.terminals.get(&c))
-            .map(|t| t.address.clone());
-        let from = from.or_else(|| p.caller.clone().filter(|c| c.contains('/'))); // a child on another machine
+        let from = restricted.map(|r| r.tag.clone()).or_else(|| {
+            p.caller
+                .as_deref()
+                .and_then(crate::terminals::parse_id)
+                .and_then(|c| st.reg.terminals.get(&c))
+                .map(|t| t.address.clone())
+                .or_else(|| p.caller.clone().filter(|c| c.contains('/')))
+        });
         st.messages.insert(id, from);
         drop(st);
         core.changed.notify_waiters();
@@ -720,7 +748,7 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
     let hello = crate::machines::hello(&core.paths, to, p.session.as_deref()).await?;
     let text = |k: &str| hello["core"][k].as_str().unwrap_or_default().to_string();
     let id = text("id");
-    if core.home.lock().unwrap().as_ref().is_some_and(|home| home.has_core(&id)) {
+    if core.home().is_some_and(|home| home.has_core(&id)) {
         return Err(RpcError::new("already_added", "that core already belongs to this Home", "hc machine ls"));
     }
     let mut st = core.lock();
@@ -760,7 +788,7 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
     crate::machines::save(&core.paths.state, &st.machines);
     drop(st);
     crate::remote::keep_up(core.core, machine.id.clone());
-    if let Some(home) = core.home.lock().unwrap().clone() {
+    if let Some(home) = core.home() {
         home.sync_machines(core.core);
     }
     Ok(machine)
@@ -787,12 +815,8 @@ async fn home_block(core: Ctx<'_>, p: HomeBlockParams) -> Result<HomeBlockResult
     if from_afar(core) {
         return Err(RpcError::new("denied", "change blocks from this core's console", ""));
     }
-    let home = core
-        .home
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or_else(|| RpcError::new("unavailable", "this core is not connected to a Home", "hc join"))?;
+    let home =
+        core.home().ok_or_else(|| RpcError::new("unavailable", "this core is not connected to a Home", "hc join"))?;
     home.block(core.core, &p.member, p.off)
 }
 
@@ -801,7 +825,7 @@ async fn machine_list(core: Ctx<'_>, _: Empty) -> Result<MachineListResult, RpcE
         let st = core.lock();
         st.machines.iter().map(|m| crate::remote::view(&st, m)).collect()
     };
-    if let Some(home) = core.home.lock().unwrap().clone() {
+    if let Some(home) = core.home() {
         for view in &mut machines {
             if !view.home {
                 view.shadows_home = home.shadowed_name(&view.machine.id);
@@ -868,7 +892,7 @@ async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, Rpc
     if last_on_target {
         crate::machines::logout(&core.paths, gone.reach());
     }
-    if let Some(home) = core.home.lock().unwrap().clone() {
+    if let Some(home) = core.home() {
         home.sync_machines(core.core);
     }
     Ok(RemoveResult { removed: gone.name })

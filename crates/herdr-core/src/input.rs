@@ -373,6 +373,15 @@ pub enum Interrupted {
     Unknown,
 }
 
+/// Conditions rechecked immediately before writing a restricted (outbound-off) report.
+#[derive(Clone)]
+pub(crate) struct RestrictedDelivery {
+    pub tag: String,
+    pub grant: String,
+    pub program_gen: u64,
+    pub peer: Option<crate::home::Peer>,
+}
+
 impl Core {
     /// Types `steps` (built by `prepare` from the live state) into terminal `id`.
     /// `quiet`: how long a person must have stopped typing first.
@@ -384,10 +393,24 @@ impl Core {
         submits: bool,
         prepare: impl FnOnce(&State, &Terminal) -> Result<(T, Vec<Step>), RpcError>,
     ) -> Result<T, RpcError> {
+        self.type_in_checked(id, quiet, submits, false, |st, t, _| prepare(st, t)).await
+    }
+
+    /// Like `type_in`, optionally probing `foreground_is_shell(id)` while holding the
+    /// terminal's input queue right before `prepare` runs and bytes are written.
+    pub(crate) async fn type_in_checked<T>(
+        &self,
+        id: u32,
+        quiet: Duration,
+        submits: bool,
+        probe_foreground: bool,
+        prepare: impl FnOnce(&State, &Terminal, Option<bool>) -> Result<(T, Vec<Step>), RpcError>,
+    ) -> Result<T, RpcError> {
         let draft = draft_timeout(&self.paths.config);
         let queue = self.lock().queues.entry(id).or_default().clone();
         let sends = self.lock().sends.entry(id).or_default().clone();
         let _send_turn = if submits { Some(sends.lock().await) } else { None };
+        let mut prepare = Some(prepare);
         let (out, steps, _turn) = 'waiting: loop {
             if submits {
                 loop {
@@ -405,7 +428,7 @@ impl Core {
                     crate::server::check_cancelled()?;
                 }
                 let left = {
-                    let mut st = self.lock();
+                    let st = self.lock();
                     let t = st.reg.terminals.get(&id).filter(|t| t.is_live()).ok_or_else(|| {
                         RpcError::new(
                             "finished",
@@ -414,23 +437,50 @@ impl Core {
                         )
                     })?;
                     t.check_program()?;
-                    let left = st.gates.get(&id).map_or(Duration::ZERO, |g| g.wait(quiet, submits, draft));
-                    if left.is_zero() {
-                        let prepared = prepare(&st, t)?;
-                        let gate = st.gates.entry(id).or_default();
-                        gate.busy = true;
-                        let ends_draft = prepared.1.iter().any(|step| matches!(step, Step::EndDraft(_)));
-                        if submits || ends_draft {
-                            gate.draft = 0;
-                            gate.reply = None;
-                        }
-                        if ends_draft {
-                            gate.draft_ended = true;
-                        }
-                        break 'waiting (prepared.0, prepared.1, turn);
-                    }
-                    left
+                    st.gates.get(&id).map_or(Duration::ZERO, |g| g.wait(quiet, submits, draft))
                 };
+                if left.is_zero() {
+                    let fg_shell = if probe_foreground { self.foreground_is_shell(id).await } else { None };
+                    let ready = {
+                        let mut st = self.lock();
+                        let t = st.reg.terminals.get(&id).filter(|t| t.is_live()).ok_or_else(|| {
+                            RpcError::new(
+                                "finished",
+                                format!("{} has finished", crate::terminals::address(id)),
+                                format!("hc read {}", crate::terminals::address(id)),
+                            )
+                        })?;
+                        t.check_program()?;
+                        let still_left = st.gates.get(&id).map_or(Duration::ZERO, |g| g.wait(quiet, submits, draft));
+                        if still_left.is_zero() {
+                            let prepared = prepare.take().expect("prepare runs once")(&st, t, fg_shell)?;
+                            let gate = st.gates.entry(id).or_default();
+                            gate.busy = true;
+                            let ends_draft = prepared.1.iter().any(|step| matches!(step, Step::EndDraft(_)));
+                            if submits || ends_draft {
+                                gate.draft = 0;
+                                gate.reply = None;
+                            }
+                            if ends_draft {
+                                gate.draft_ended = true;
+                            }
+                            Ok(prepared)
+                        } else {
+                            Err(still_left)
+                        }
+                    };
+                    match ready {
+                        Ok((out, steps)) => break 'waiting (out, steps, turn),
+                        Err(still_left) => {
+                            if submits {
+                                drop(turn);
+                                continue 'waiting;
+                            }
+                            tokio::time::sleep(still_left.min(Duration::from_millis(25))).await;
+                            continue;
+                        }
+                    }
+                }
                 if submits {
                     drop(turn);
                     continue 'waiting;
@@ -471,11 +521,21 @@ impl Core {
     /// Paste + Enter, after a person has paused typing. Refuses a blocked
     /// program (typing would answer its dialog) unless `force`.
     pub async fn send(&self, id: u32, text: &str, force: bool, only_if: Option<&str>) -> Result<Sent, RpcError> {
-        self.send_message(id, text, force, only_if, false).await
+        self.send_message(id, text, force, only_if, false, None).await
+    }
+
+    pub(crate) async fn send_restricted(
+        &self,
+        id: u32,
+        text: &str,
+        only_if: Option<&str>,
+        restricted: &RestrictedDelivery,
+    ) -> Result<Sent, RpcError> {
+        self.send_message(id, text, false, only_if, false, Some(restricted)).await
     }
 
     pub(crate) async fn send_first_task(&self, id: u32, text: &str) -> Result<Sent, RpcError> {
-        self.send_message(id, text, false, None, true).await
+        self.send_message(id, text, false, None, true, None).await
     }
 
     async fn send_message(
@@ -485,13 +545,44 @@ impl Core {
         force: bool,
         only_if: Option<&str>,
         first_task: bool,
+        restricted: Option<&RestrictedDelivery>,
     ) -> Result<Sent, RpcError> {
         if let Some(t) = self.lock().reg.terminals.get(&id) {
             t.check_program()?;
         }
         self.settle(id).await?;
         let (status, turn, reported) = self
-            .type_in(id, quiet(), true, |st, t| {
+            .type_in_checked(id, quiet(), true, restricted.is_some(), |st, t, fg_shell| {
+                if let Some(r) = restricted {
+                    if r.peer.as_ref().is_some_and(|p| !p.trusted())
+                        || t.program_gen != r.program_gen
+                        || !t.afar.contains(&r.grant)
+                    {
+                        return Err(RpcError::new(
+                            "denied",
+                            "outbound-off report grant is no longer valid for this parent",
+                            "",
+                        ));
+                    }
+                    if !crate::notes::can_take_note(t) {
+                        return Err(RpcError::new(
+                            "denied",
+                            "outbound-off machines can only send reports to a live, unblocked parent agent",
+                            "",
+                        ));
+                    }
+                    if fg_shell != Some(false) {
+                        return Err(RpcError::new(
+                            "denied",
+                            if fg_shell == Some(true) {
+                                "outbound-off machines cannot send into a parent sitting at a shell prompt"
+                            } else {
+                                "outbound-off machines cannot send when parent foreground cannot be verified"
+                            },
+                            "",
+                        ));
+                    }
+                }
                 let word = state_word(t);
                 if word.as_deref() == Some("blocked") && !force {
                     return Err(RpcError::new(

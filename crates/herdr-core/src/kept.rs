@@ -125,6 +125,7 @@ impl Core {
             t.reported = false;
             if !resuming {
                 t.afar.clear();
+                t.program_gen = t.program_gen.wrapping_add(1);
             }
             t.title.clear();
             t.full_screen = false;
@@ -155,6 +156,9 @@ impl Core {
             });
             screen.set_xtversion(&identity);
             st.screens.insert(id, screen);
+            if !resuming {
+                st.afar_notes.remove(&id);
+            }
             // Claim and queue the snapshot before sending: a slow holder never gets a second spawn.
             // If a crash leaves the spawn unrecorded, the next start kills it.
             self.save(&st);

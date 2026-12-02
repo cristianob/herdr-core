@@ -16,7 +16,7 @@ pub struct Peer {
     pub outbox: Vec<Value>,
     /// Only Home membership can keep this reverse route around.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) home: bool,
+    pub(super) home: bool,
 }
 
 pub(super) fn save_peers(core: &Core, st: &State) {

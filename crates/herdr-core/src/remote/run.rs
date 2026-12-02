@@ -32,7 +32,7 @@ impl<'a> RunGrant<'a> {
         }
         let caller = crate::addr::local(params["caller"].as_str()?, &core.info.id, &core.info.name).ok()?;
         let parent = crate::terminals::parse_id(caller)?;
-        let home_id = core.home.lock().unwrap().as_ref().map(|h| h.id());
+        let home_id = core.home().map(|h| h.id());
         let grant = grant_key(home_id, m)?;
         let key = (parent, grant.clone());
         let mut st = core.lock();

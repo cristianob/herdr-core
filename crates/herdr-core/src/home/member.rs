@@ -37,10 +37,7 @@ pub(crate) fn identity_available(core: &Core, identity: &crate::api::CoreInfo) -
     let st = core.lock();
     identity.id != core.info.id
         && !st.machines.iter().any(|m| !m.is_home() && m.id == identity.id)
-        && st
-            .peers
-            .get(&identity.id)
-            .is_none_or(|p| p.home || (!st.peer_lines.contains_key(&identity.id) && p.outbox.is_empty()))
+        && !crate::remote::ssh_peer_claims(&st, &identity.id)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -908,7 +905,7 @@ pub(crate) fn status(core: &Core) -> Result<crate::api::HomeStatusResult, RpcErr
             shadowed: shadowed_views(book, blocked_keys, seen_removed, own),
         }
     };
-    if let Some(home) = core.home.lock().unwrap().clone() {
+    if let Some(home) = core.home() {
         let view = home.view.lock().unwrap();
         let address = view.book.home.as_ref().unwrap_or(&home.addr).server.to_string();
         let control = if home.control_connected.load(Ordering::Relaxed) { "connected" } else { "offline" };
@@ -1114,6 +1111,7 @@ async fn run(
     let active_addr = book.home.as_ref().unwrap_or(&local.home);
     merge_hints(&mut initial_hints, &Hints::default(), &book, active_addr, key.public());
     *core.home.lock().unwrap() = Some(home.clone());
+    core.lock().home_id = Some(home.id());
     *retry_backoff = Duration::from_secs(1);
     home.apply(core, book, initial_hints, &local.seen_removed);
     let follow = async {
@@ -1147,6 +1145,7 @@ async fn run(
         _ = home.clone().accept(core.clone()) => Err(RunError::Transient(error("Home endpoint stopped accepting"))),
     };
     *core.home.lock().unwrap() = None;
+    core.lock().home_id = None;
     home.apply(core, Book::default(), Hints::default(), &local.seen_removed);
     home.endpoint.close().await;
     result
