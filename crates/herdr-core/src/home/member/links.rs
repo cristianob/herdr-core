@@ -29,16 +29,31 @@ pub(crate) struct Peer {
 }
 
 impl Peer {
+    pub fn is_ended(&self) -> bool {
+        *self.ended.borrow() || self.conn.close_reason().is_some()
+    }
+
+    /// Evaluates live trust and outbound policy under `home.view` (must be called OUTSIDE `core.state`).
+    /// Returns `Some(outbound_off)` if the peer is currently trusted, or `None` if revoked/untrusted.
+    pub fn live_policy(&self) -> Option<bool> {
+        let view = self.home.lock_view();
+        if self.is_ended() || !view.trusts(self.home.endpoint.id(), self.conn.remote_id(), self.outgoing) {
+            return None;
+        }
+        Some(
+            view.book
+                .members
+                .get(&self.conn.remote_id())
+                .is_none_or(|m| m.policy.outbound_off || m.policy.expires_at.is_some()),
+        )
+    }
+
     pub fn trusted(&self) -> bool {
-        self.while_trusted(|| ()).is_some()
+        self.live_policy().is_some()
     }
 
     pub fn remote_outbound_off(&self) -> bool {
-        let view = self.home.view.lock().unwrap();
-        view.book
-            .members
-            .get(&self.conn.remote_id())
-            .is_none_or(|m| m.policy.outbound_off || m.policy.expires_at.is_some())
+        self.live_policy().unwrap_or(true)
     }
 
     pub fn grant_key(&self) -> String {
@@ -46,11 +61,8 @@ impl Peer {
     }
 
     pub fn while_trusted<T>(&self, work: impl FnOnce() -> T) -> Option<T> {
-        let view = self.home.view.lock().unwrap();
-        (!*self.ended.borrow()
-            && self.conn.close_reason().is_none()
-            && view.trusts(self.home.endpoint.id(), self.conn.remote_id(), self.outgoing))
-        .then(work)
+        let view = self.home.lock_view();
+        (!self.is_ended() && view.trusts(self.home.endpoint.id(), self.conn.remote_id(), self.outgoing)).then(work)
     }
 
     pub fn closed(&self) -> impl Future<Output = ()> + use<> {
@@ -129,7 +141,7 @@ pub(super) fn close_reason_text(conn: &Connection) -> Option<String> {
 
 impl Home {
     pub(super) fn keep(self: &Arc<Self>, conn: Connection, outgoing: bool) -> io::Result<Peer> {
-        let mut view = self.view.lock().unwrap();
+        let mut view = self.lock_view();
         if conn.alpn() == CORE_ALPN && view.shared_peer(self.endpoint.id(), conn.remote_id()) {
             conn.close(1u32.into(), b"Home cores use the shared protocol");
             return Err(error("Home cores use the shared protocol"));
@@ -150,7 +162,7 @@ impl Home {
         let denied = |msg: String| io::Error::new(io::ErrorKind::PermissionDenied, msg);
         let (me, key) = (self.endpoint.id(), conn.remote_id());
         let allowed = |view: &View| view.shared_peer(me, key) && view.trusts(me, key, outgoing);
-        if !allowed(&self.view.lock().unwrap()) {
+        if !allowed(&self.lock_view()) {
             conn.close(2u32.into(), b"Home access ended");
             return Err(denied("Home access denied".into()));
         }
@@ -165,7 +177,7 @@ impl Home {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "Home shared connection handshake failed"));
             }
         };
-        let mut view = self.view.lock().unwrap();
+        let mut view = self.lock_view();
         if !allowed(&view) {
             conn.close(2u32.into(), b"Home access ended");
             return Err(denied("Home access denied".into()));
@@ -220,7 +232,7 @@ impl Home {
             tokio::pin!(changed);
             changed.as_mut().enable();
             {
-                let view = self.view.lock().unwrap();
+                let view = self.lock_view();
                 if !view.trusts(me, key, true) {
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Home access denied"));
                 }
@@ -239,7 +251,7 @@ impl Home {
             std::future::pending::<()>().await;
             return;
         };
-        let current = self.view.lock().unwrap().shared_entry(key).map(|(id, _)| id);
+        let current = self.lock_view().shared_entry(key).map(|(id, _)| id);
         if self.wait_for_shared_conn(key, current).await.is_err() {
             std::future::pending::<()>().await;
         }
@@ -258,7 +270,7 @@ impl Home {
             tokio::pin!(changed);
             changed.as_mut().enable();
             let wait = {
-                let view = self.view.lock().unwrap();
+                let view = self.lock_view();
                 if !view.trusts(me, key, true) {
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Home access denied"));
                 }
@@ -319,7 +331,7 @@ impl Home {
         rx: iroh::endpoint::RecvStream,
         tx: iroh::endpoint::SendStream,
     ) {
-        let member = self.view.lock().unwrap().book.members.get(&peer.conn.remote_id()).cloned();
+        let member = self.lock_view().book.members.get(&peer.conn.remote_id()).cloned();
         if let Some(member) = member {
             let _ = crate::server::serve_home_peer(core.clone(), peer, member.core.as_ref(), rx, tx).await;
         }
@@ -427,5 +439,45 @@ mod tests {
         let _ = acceptor.await;
         a.close().await;
         b.close().await;
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    #[should_panic(expected = "lock-order inversion")]
+    async fn debug_assertion_catches_acquiring_home_view_while_holding_core_state() {
+        let dir = crate::test_tmp().join(format!("hc-lock-order-{}", crate::platform::random_hex()));
+        let paths = crate::paths::Paths {
+            socket: dir.join("core.sock"),
+            holder_socket: dir.join("holder.sock"),
+            state: dir.join("state"),
+            config: dir.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        let core = crate::runtime::Core::start(paths, crate::api::CoreInfo { id: "0".repeat(32), name: "test".into() })
+            .unwrap();
+        let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .secret_key(iroh::SecretKey::generate())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let home = Home {
+            addr: crate::home::book::HomeAddr {
+                key: ep.id(),
+                server: crate::home::book::Server { host: "127.0.0.1".into(), port: 1 },
+                known: Vec::new(),
+                qad: None,
+                ca_sha256: [0; 32],
+                relay_off: true,
+            },
+            endpoint: ep,
+            view: std::sync::Mutex::new(View::default()),
+            link_changed: tokio::sync::Notify::new(),
+            control_connected: std::sync::atomic::AtomicBool::new(false),
+            instance: [0; 32],
+        };
+        let _state_guard = core.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _view_guard = home.lock_view(); // MUST panic in debug builds!
     }
 }

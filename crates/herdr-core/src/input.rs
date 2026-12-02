@@ -373,13 +373,62 @@ pub enum Interrupted {
     Unknown,
 }
 
-/// Conditions rechecked immediately before writing a restricted (outbound-off) report.
+/// Authenticated context carried through remote `terminal.send` callbacks so live
+/// policy narrowing (toggling `--outbound off` while queued) takes effect before writing.
 #[derive(Clone)]
-pub(crate) struct RestrictedDelivery {
+pub(crate) struct RemoteDelivery {
     pub tag: String,
     pub grant: String,
     pub program_gen: u64,
+    pub restricted_at_entry: bool,
     pub peer: Option<crate::home::Peer>,
+}
+
+impl RemoteDelivery {
+    /// Evaluates live trust and whether restricted mode applies.
+    /// Must be called OUTSIDE `core.lock()` to preserve the `home.view` -> `core.state` lock order.
+    pub(crate) fn check_policy(&self) -> Result<bool, RpcError> {
+        if let Some(peer) = &self.peer {
+            let outbound_off = peer.live_policy().ok_or_else(|| {
+                RpcError::new("denied", "outbound-off report grant is no longer valid for this parent", "")
+            })?;
+            Ok(self.restricted_at_entry || outbound_off)
+        } else {
+            Ok(self.restricted_at_entry)
+        }
+    }
+
+    pub(crate) fn is_ended(&self) -> bool {
+        self.peer.as_ref().is_some_and(crate::home::Peer::is_ended)
+    }
+}
+
+/// Bound recipient identity for a verified multi-step write (paste -> pause -> submit).
+pub(crate) struct BoundWrite {
+    pub holder: String,
+    pub pid: Option<u32>,
+    pub program_gen: u64,
+    pub writer: std::sync::mpsc::Sender<Vec<u8>>,
+    /// If non-empty, re-verified (peer trust + foreground + holder/pid/gen + live agent + grants)
+    /// immediately before writing every step after a `Step::Pause`.
+    pub recheck_grants: Vec<(String, Option<crate::home::Peer>)>,
+}
+
+impl BoundWrite {
+    pub(crate) fn capture(
+        st: &State,
+        t: &Terminal,
+        id: u32,
+        recheck_grants: Vec<(String, Option<crate::home::Peer>)>,
+    ) -> Result<Self, RpcError> {
+        let holder = t.holder.clone().ok_or_else(|| RpcError::new("denied", "terminal has no live holder", ""))?;
+        let writer = st
+            .link(id)
+            .filter(|l| l.instance == holder)
+            .map(crate::runtime::Link::writer)
+            .ok_or_else(|| RpcError::new("denied", "terminal holder link is unavailable", ""))?;
+        Ok(Self { holder, pid: t.pid, program_gen: t.program_gen, writer, recheck_grants })
+    }
 }
 
 impl Core {
@@ -393,25 +442,39 @@ impl Core {
         submits: bool,
         prepare: impl FnOnce(&State, &Terminal) -> Result<(T, Vec<Step>), RpcError>,
     ) -> Result<T, RpcError> {
-        self.type_in_checked(id, quiet, submits, false, |st, t, _| prepare(st, t)).await
+        self.type_in_checked(
+            id,
+            quiet,
+            submits,
+            || async { Ok(()) },
+            |st, t, ()| {
+                let (out, steps) = prepare(st, t)?;
+                Ok((out, steps, None))
+            },
+        )
+        .await
     }
 
-    /// Like `type_in`, optionally probing `foreground_is_shell(id)` while holding the
-    /// terminal's input queue right before `prepare` runs and bytes are written.
-    pub(crate) async fn type_in_checked<T>(
+    /// Like `type_in`, running an async `precheck` OUTSIDE `core.state` while holding the
+    /// terminal's input queue right before `prepare` runs, and binding multi-step restricted
+    /// writes to one verified recipient across `Step::Pause`.
+    pub(crate) async fn type_in_checked<T, P, PFut>(
         &self,
         id: u32,
         quiet: Duration,
         submits: bool,
-        probe_foreground: bool,
-        prepare: impl FnOnce(&State, &Terminal, Option<bool>) -> Result<(T, Vec<Step>), RpcError>,
-    ) -> Result<T, RpcError> {
+        mut precheck: impl FnMut() -> PFut,
+        prepare: impl FnOnce(&State, &Terminal, P) -> Result<(T, Vec<Step>, Option<BoundWrite>), RpcError>,
+    ) -> Result<T, RpcError>
+    where
+        PFut: Future<Output = Result<P, RpcError>>,
+    {
         let draft = draft_timeout(&self.paths.config);
         let queue = self.lock().queues.entry(id).or_default().clone();
         let sends = self.lock().sends.entry(id).or_default().clone();
         let _send_turn = if submits { Some(sends.lock().await) } else { None };
         let mut prepare = Some(prepare);
-        let (out, steps, _turn) = 'waiting: loop {
+        let (out, steps, bound, _turn) = 'waiting: loop {
             if submits {
                 loop {
                     crate::server::check_cancelled()?;
@@ -440,7 +503,7 @@ impl Core {
                     st.gates.get(&id).map_or(Duration::ZERO, |g| g.wait(quiet, submits, draft))
                 };
                 if left.is_zero() {
-                    let fg_shell = if probe_foreground { self.foreground_is_shell(id).await } else { None };
+                    let pre = precheck().await?;
                     let ready = {
                         let mut st = self.lock();
                         let t = st.reg.terminals.get(&id).filter(|t| t.is_live()).ok_or_else(|| {
@@ -453,10 +516,10 @@ impl Core {
                         t.check_program()?;
                         let still_left = st.gates.get(&id).map_or(Duration::ZERO, |g| g.wait(quiet, submits, draft));
                         if still_left.is_zero() {
-                            let prepared = prepare.take().expect("prepare runs once")(&st, t, fg_shell)?;
+                            let (out, steps, bound) = prepare.take().expect("prepare runs once")(&st, t, pre)?;
                             let gate = st.gates.entry(id).or_default();
                             gate.busy = true;
-                            let ends_draft = prepared.1.iter().any(|step| matches!(step, Step::EndDraft(_)));
+                            let ends_draft = steps.iter().any(|step| matches!(step, Step::EndDraft(_)));
                             if submits || ends_draft {
                                 gate.draft = 0;
                                 gate.reply = None;
@@ -464,13 +527,13 @@ impl Core {
                             if ends_draft {
                                 gate.draft_ended = true;
                             }
-                            Ok(prepared)
+                            Ok((out, steps, bound))
                         } else {
                             Err(still_left)
                         }
                     };
                     match ready {
-                        Ok((out, steps)) => break 'waiting (out, steps, turn),
+                        Ok((out, steps, bound)) => break 'waiting (out, steps, bound, turn),
                         Err(still_left) => {
                             if submits {
                                 drop(turn);
@@ -488,6 +551,8 @@ impl Core {
                 tokio::time::sleep(left.min(Duration::from_millis(25))).await;
             }
         };
+        let mut paused = false;
+        let mut write_err: Option<RpcError> = None;
         for step in steps {
             match step {
                 Step::FirstTask(bytes) => {
@@ -502,11 +567,47 @@ impl Core {
                     }
                 }
                 Step::Write(bytes) | Step::EndDraft(bytes) => {
-                    if let Some(link) = self.lock().link(id) {
+                    if let Some(b) = &bound {
+                        if paused && !b.recheck_grants.is_empty() {
+                            // Re-verify peer trust and foreground OUTSIDE `core.state` before writing submit.
+                            let peers_ok = b
+                                .recheck_grants
+                                .iter()
+                                .all(|(_, peer)| peer.as_ref().is_none_or(|p| p.live_policy().is_some()));
+                            let fg_ok = peers_ok && self.foreground_is_shell(id).await == Some(false);
+                            let still_bound = fg_ok && {
+                                let st = self.lock();
+                                st.reg.terminals.get(&id).is_some_and(|t| {
+                                    t.holder.as_deref() == Some(b.holder.as_str())
+                                        && t.pid == b.pid
+                                        && t.program_gen == b.program_gen
+                                        && crate::notes::can_take_note(t)
+                                        && b.recheck_grants.iter().all(|(g, p)| {
+                                            t.afar.contains(g) && p.as_ref().is_none_or(|peer| !peer.is_ended())
+                                        })
+                                })
+                            };
+                            if !still_bound {
+                                write_err = Some(RpcError::new(
+                                    "denied",
+                                    "parent recipient changed or stopped taking reports before submit",
+                                    "",
+                                ));
+                                break;
+                            }
+                            paused = false;
+                        }
+                        if !bytes.is_empty() {
+                            let _ = b.writer.send(crate::holder_proto::frame(crate::holder_proto::INPUT, id, &bytes));
+                        }
+                    } else if let Some(link) = self.lock().link(id) {
                         link.input(id, &bytes);
                     }
                 }
-                Step::Pause(d) => tokio::time::sleep(d).await,
+                Step::Pause(d) => {
+                    tokio::time::sleep(d).await;
+                    paused = true;
+                }
             }
         }
         let mut st = self.lock();
@@ -515,27 +616,137 @@ impl Core {
         if let Some(link) = st.link(id) {
             link.input(id, &held);
         }
+        if let Some(err) = write_err {
+            return Err(err);
+        }
         Ok(out)
     }
 
     /// Paste + Enter, after a person has paused typing. Refuses a blocked
     /// program (typing would answer its dialog) unless `force`.
     pub async fn send(&self, id: u32, text: &str, force: bool, only_if: Option<&str>) -> Result<Sent, RpcError> {
-        self.send_message(id, text, force, only_if, false, None).await
-    }
-
-    pub(crate) async fn send_restricted(
-        &self,
-        id: u32,
-        text: &str,
-        only_if: Option<&str>,
-        restricted: &RestrictedDelivery,
-    ) -> Result<Sent, RpcError> {
-        self.send_message(id, text, false, only_if, false, Some(restricted)).await
+        self.send_message(id, text, force, only_if, false).await
     }
 
     pub(crate) async fn send_first_task(&self, id: u32, text: &str) -> Result<Sent, RpcError> {
-        self.send_message(id, text, false, None, true, None).await
+        self.send_message(id, text, false, None, true).await
+    }
+
+    /// Remote callback `terminal.send` carrying authenticated grant/peer context so live
+    /// policy narrowing takes effect right before writing, bound to one verified recipient.
+    /// Returns `(Sent, was_restricted)`.
+    pub(crate) async fn send_remote(
+        &self,
+        id: u32,
+        raw_text: &str,
+        fallback_text: &str,
+        only_if: Option<&str>,
+        delivery: &RemoteDelivery,
+    ) -> Result<(Sent, bool), RpcError> {
+        if let Some(t) = self.lock().reg.terminals.get(&id) {
+            t.check_program()?;
+        }
+        self.settle(id).await?;
+        let (status, turn, reported, was_restricted) = self
+            .type_in_checked(
+                id,
+                quiet(),
+                true,
+                || async {
+                    let restricted = delivery.check_policy()?;
+                    let fg_shell = if restricted { self.foreground_is_shell(id).await } else { None };
+                    Ok((restricted, fg_shell))
+                },
+                |st, t, (restricted, fg_shell)| {
+                    if delivery.is_ended() || t.program_gen != delivery.program_gen || !t.afar.contains(&delivery.grant)
+                    {
+                        return Err(RpcError::new(
+                            "denied",
+                            "remote report grant is no longer valid for this parent",
+                            "",
+                        ));
+                    }
+                    if restricted {
+                        if !crate::notes::can_take_note(t) {
+                            return Err(RpcError::new(
+                                "denied",
+                                "outbound-off machines can only send reports to a live, unblocked parent agent",
+                                "",
+                            ));
+                        }
+                        if fg_shell != Some(false) {
+                            return Err(RpcError::new(
+                                "denied",
+                                if fg_shell == Some(true) {
+                                    "outbound-off machines cannot send into a parent sitting at a shell prompt"
+                                } else {
+                                    "outbound-off machines cannot send when parent foreground cannot be verified"
+                                },
+                                "",
+                            ));
+                        }
+                    }
+                    let word = state_word(t);
+                    if word.as_deref() == Some("blocked") {
+                        return Err(RpcError::new(
+                            "blocked",
+                            format!(
+                                "{} is blocked ({})",
+                                crate::terminals::address(id),
+                                t.status.as_ref().and_then(|s| s.kind.as_deref()).unwrap_or("waiting")
+                            ),
+                            format!(
+                                "typing would answer its dialog; read its screen first (hc read {}), or --force",
+                                crate::terminals::address(id)
+                            ),
+                        ));
+                    }
+                    if let Some(want) = only_if
+                        && word.as_deref() != Some(want)
+                    {
+                        return Err(RpcError::new(
+                            "status_mismatch",
+                            format!(
+                                "{} is {}, not {want}",
+                                crate::terminals::address(id),
+                                word.as_deref().unwrap_or("silent")
+                            ),
+                            "nothing was typed",
+                        ));
+                    }
+                    let screen = st.screens.get(&id).expect("live terminal has a screen");
+                    let bracketed = screen.dec_mode(2004);
+                    let submit = match &t.submit {
+                        Some(key) => crate::keys::encode(screen, key)?,
+                        None => b"\r".to_vec(),
+                    };
+                    let gap = t.paste_gap_ms.map_or(PASTE_GAP, Duration::from_millis);
+                    let final_text = if restricted {
+                        crate::notes::encode_restricted_report(&delivery.tag, raw_text, bracketed)
+                    } else {
+                        fallback_text.to_owned()
+                    };
+                    let bytes = paste(bracketed, &final_text);
+                    let steps = vec![Step::Write(bytes), Step::Pause(gap), Step::Write(submit)];
+                    let bound = if restricted {
+                        Some(BoundWrite::capture(st, t, id, vec![(delivery.grant.clone(), delivery.peer.clone())])?)
+                    } else {
+                        None
+                    };
+                    Ok(((word, t.turn, t.reported, restricted), steps, bound))
+                },
+            )
+            .await?;
+        let started = if reported {
+            let went =
+                |st: &State| st.reg.terminals.get(&id).is_none_or(|t| t.turn > turn || working(t) || !t.is_live());
+            self.wait_for(started_window(), went).await;
+            let st = self.lock();
+            Some(st.reg.terminals.get(&id).is_some_and(|t| t.turn > turn || working(t)))
+        } else {
+            None
+        };
+        Ok((Sent { status, turn, started }, was_restricted))
     }
 
     async fn send_message(
@@ -545,44 +756,13 @@ impl Core {
         force: bool,
         only_if: Option<&str>,
         first_task: bool,
-        restricted: Option<&RestrictedDelivery>,
     ) -> Result<Sent, RpcError> {
         if let Some(t) = self.lock().reg.terminals.get(&id) {
             t.check_program()?;
         }
         self.settle(id).await?;
         let (status, turn, reported) = self
-            .type_in_checked(id, quiet(), true, restricted.is_some(), |st, t, fg_shell| {
-                if let Some(r) = restricted {
-                    if r.peer.as_ref().is_some_and(|p| !p.trusted())
-                        || t.program_gen != r.program_gen
-                        || !t.afar.contains(&r.grant)
-                    {
-                        return Err(RpcError::new(
-                            "denied",
-                            "outbound-off report grant is no longer valid for this parent",
-                            "",
-                        ));
-                    }
-                    if !crate::notes::can_take_note(t) {
-                        return Err(RpcError::new(
-                            "denied",
-                            "outbound-off machines can only send reports to a live, unblocked parent agent",
-                            "",
-                        ));
-                    }
-                    if fg_shell != Some(false) {
-                        return Err(RpcError::new(
-                            "denied",
-                            if fg_shell == Some(true) {
-                                "outbound-off machines cannot send into a parent sitting at a shell prompt"
-                            } else {
-                                "outbound-off machines cannot send when parent foreground cannot be verified"
-                            },
-                            "",
-                        ));
-                    }
-                }
+            .type_in(id, quiet(), true, |st, t| {
                 let word = state_word(t);
                 if word.as_deref() == Some("blocked") && !force {
                     return Err(RpcError::new(

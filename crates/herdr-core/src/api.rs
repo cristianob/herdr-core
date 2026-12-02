@@ -501,82 +501,98 @@ async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcEr
     terminal_send_inner(core, p, None).await
 }
 
-/// Callback `terminal.send` from a remote machine. When `restricted` is `Some`
-/// (outbound-off member), delivery requires the parent to be a live, unblocked
-/// agent not currently at a shell prompt (failing closed if foreground is unknown),
-/// refuses `force`, rechecks grant/agent/foreground immediately before writing, and
-/// always wraps the sanitized body in `<hc from="...">` server-side regardless of
-/// the parent's `notes` setting.
+/// Callback `terminal.send` from a remote machine. Carries `delivery` for all Home
+/// members (and any restricted sender) so live policy narrowing takes effect before
+/// writing, enforces `home.view` -> `core.state` lock order, refuses `--force`, skips
+/// local wait/notify bookkeeping on restricted reports, and wraps restricted text in
+/// an unambiguous server-side `<hc from="...">` frame.
 pub(crate) async fn terminal_send_from_machine(
     core: &Arc<Core>,
     params: serde_json::Value,
-    restricted: Option<crate::input::RestrictedDelivery>,
+    delivery: Option<crate::input::RemoteDelivery>,
 ) -> Result<serde_json::Value, RpcError> {
     let p: SendParams = serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     if p.force {
         return Err(RpcError::new("denied", "remote callbacks cannot use --force", ""));
     }
     let call = Call { core, conn: None, plain: None };
-    let res = terminal_send_inner(&call, p, restricted.as_ref()).await?;
+    let res = terminal_send_inner(&call, p, delivery.as_ref()).await?;
     serde_json::to_value(res).map_err(|e| RpcError::internal(e.to_string()))
 }
 
 async fn terminal_send_inner(
     core: Ctx<'_>,
     p: SendParams,
-    restricted: Option<&crate::input::RestrictedDelivery>,
+    delivery: Option<&crate::input::RemoteDelivery>,
 ) -> Result<SendResult, RpcError> {
     let timeout = wait_timeout(core, p.timeout)?; // checked before anything is typed
     let id = resolve(core, &p.terminal)?;
-    if let Some(r) = restricted {
-        let allowed = {
-            let st = core.lock();
-            match st.reg.terminals.get(&id) {
-                Some(t) if !t.is_live() => Err(RpcError::new("finished", "terminal has already finished", "")),
-                Some(t)
-                    if r.peer.as_ref().is_none_or(crate::home::Peer::trusted)
-                        && t.program_gen == r.program_gen
-                        && t.afar.contains(&r.grant)
-                        && crate::notes::can_take_note(t) =>
-                {
-                    Ok(())
+    let (sent, was_restricted) = if let Some(d) = delivery {
+        // Evaluate `home.view` BEFORE taking `core.state` (global lock order: home.view -> core.state).
+        let restricted_now = d.check_policy()?;
+        if restricted_now && p.wait {
+            return Err(RpcError::new("denied", "outbound-off reports cannot wait on the parent", ""));
+        }
+        if restricted_now {
+            let allowed = {
+                let st = core.lock();
+                match st.reg.terminals.get(&id) {
+                    Some(t) if !t.is_live() => Err(RpcError::new("finished", "terminal has already finished", "")),
+                    Some(t)
+                        if !d.is_ended()
+                            && t.program_gen == d.program_gen
+                            && t.afar.contains(&d.grant)
+                            && crate::notes::can_take_note(t) =>
+                    {
+                        Ok(())
+                    }
+                    Some(_) => Err(RpcError::new(
+                        "denied",
+                        "outbound-off machines can only send reports to a live, unblocked parent agent",
+                        "",
+                    )),
+                    None => Err(RpcError::new("not_found", format!("no terminal {}", p.terminal), "")),
                 }
-                Some(_) => Err(RpcError::new(
-                    "denied",
-                    "outbound-off machines can only send reports to a live, unblocked parent agent",
-                    "",
-                )),
-                None => Err(RpcError::new("not_found", format!("no terminal {}", p.terminal), "")),
-            }
-        };
-        allowed?;
-        match core.foreground_is_shell(id).await {
-            Some(false) => {}
-            Some(true) => {
-                return Err(RpcError::new(
-                    "denied",
-                    "outbound-off machines cannot send into a parent sitting at a shell prompt",
-                    "",
-                ));
-            }
-            None => {
-                return Err(RpcError::new(
-                    "denied",
-                    "outbound-off machines cannot send when parent foreground cannot be verified",
-                    "",
-                ));
+            };
+            allowed?;
+            match core.foreground_is_shell(id).await {
+                Some(false) => {}
+                Some(true) => {
+                    return Err(RpcError::new(
+                        "denied",
+                        "outbound-off machines cannot send into a parent sitting at a shell prompt",
+                        "",
+                    ));
+                }
+                None => {
+                    return Err(RpcError::new(
+                        "denied",
+                        "outbound-off machines cannot send when parent foreground cannot be verified",
+                        "",
+                    ));
+                }
             }
         }
+        let fallback_text =
+            if restricted_now { String::new() } else { core.tagged(p.caller.as_deref(), id, &p.text, false) };
+        let only_if = p.only_if.map(|w| word(&w));
+        core.send_remote(id, &p.text, &fallback_text, only_if.as_deref(), d).await?
+    } else {
+        let text = core.tagged(p.caller.as_deref(), id, &p.text, false);
+        let only_if = p.only_if.map(|w| word(&w));
+        (core.send(id, &text, p.force, only_if.as_deref()).await?, false)
+    };
+    if was_restricted {
+        // Restricted reports skip all local caller bookkeeping (`told_parent`, `saw`, `last_send`,
+        // and follow-up `wait`); only wake a working parent with the server-qualified sender tag.
+        if sent.status.as_deref() == Some("working") {
+            let from = delivery.map(|d| d.tag.clone());
+            core.lock().messages.insert(id, from);
+            core.changed.notify_waiters();
+        }
+        core.flush_observed().await?;
+        return Ok(SendResult { status: sent.status, turn: sent.turn, started: sent.started, wait: None });
     }
-    let text = match restricted {
-        Some(r) => crate::notes::encode_restricted_report(&r.tag, &p.text),
-        None => core.tagged(p.caller.as_deref(), id, &p.text, false),
-    };
-    let only_if = p.only_if.map(|w| word(&w));
-    let sent = match restricted {
-        Some(r) => core.send_restricted(id, &text, only_if.as_deref(), r).await?,
-        None => core.send(id, &text, p.force, only_if.as_deref()).await?,
-    };
     if let Some(child) = p.caller.as_deref().and_then(crate::terminals::parse_id) {
         let mut st = core.lock();
         if let Some(c) = st
@@ -590,14 +606,13 @@ async fn terminal_send_inner(
     }
     if sent.status.as_deref() == Some("working") {
         let mut st = core.lock();
-        let from = restricted.map(|r| r.tag.clone()).or_else(|| {
-            p.caller
-                .as_deref()
-                .and_then(crate::terminals::parse_id)
-                .and_then(|c| st.reg.terminals.get(&c))
-                .map(|t| t.address.clone())
-                .or_else(|| p.caller.clone().filter(|c| c.contains('/')))
-        });
+        let from = p
+            .caller
+            .as_deref()
+            .and_then(crate::terminals::parse_id)
+            .and_then(|c| st.reg.terminals.get(&c))
+            .map(|t| t.address.clone())
+            .or_else(|| p.caller.clone().filter(|c| c.contains('/')));
         st.messages.insert(id, from);
         drop(st);
         core.changed.notify_waiters();

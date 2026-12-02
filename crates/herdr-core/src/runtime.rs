@@ -97,6 +97,8 @@ pub struct State {
     pub peer_lines: HashMap<String, (usize, Arc<crate::remote::Line>)>,
     /// Notes from other machines for parents here, until typed.
     pub afar_notes: HashMap<u32, Vec<crate::notes::AfarNote>>,
+    /// Monotonic sequence number for queued `afar_notes`.
+    pub next_note_seq: u64,
     /// Active Home key id, mirrored here so state-locked paths never acquire `core.home`.
     pub home_id: Option<iroh::EndpointId>,
     /// Provisional callback grants: (parent, machine) -> (runs pending, keep after failure).
@@ -151,6 +153,51 @@ impl Link {
         if !bytes.is_empty() {
             self.send(&proto::frame(proto::INPUT, id, bytes));
         }
+    }
+
+    pub(crate) fn writer(&self) -> mpsc::Sender<Vec<u8>> {
+        self.writer.clone()
+    }
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static STATE_LOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns `true` if the current thread currently holds `Core`'s state lock.
+/// Used by debug assertions to enforce the global `home.view` -> `core.state` lock order.
+pub(crate) fn holding_state_lock() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        STATE_LOCK_DEPTH.with(|depth| depth.get() > 0)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+/// Guard for `Core.state` that tracks lock nesting in debug builds to catch lock-order inversions.
+pub struct StateGuard<'a>(MutexGuard<'a, State>);
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.0
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        STATE_LOCK_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
     }
 }
 
@@ -234,8 +281,12 @@ impl Core {
         self.settings().history_bytes()
     }
 
-    pub fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    /// Global lock order: `home.view` MUST always be acquired before `core.state`.
+    pub fn lock(&self) -> StateGuard<'_> {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(debug_assertions)]
+        STATE_LOCK_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        StateGuard(guard)
     }
 
     pub(crate) fn snapshot_path(&self, id: u32) -> PathBuf {

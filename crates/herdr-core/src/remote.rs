@@ -819,22 +819,27 @@ async fn from_machine(
     });
     if method == "notes" {
         if let (Some((id, program_gen)), Some(text)) = (parent, params["text"].as_str()) {
-            let clean = crate::notes::sanitize_afar_note(&m.name, text, restricted);
+            let raw_text = crate::notes::sanitize_afar_note_body(text);
             let mut st = core.lock();
             if st.reg.terminals.get(&id).is_none_or(|t| t.program_gen != program_gen || !t.afar.contains(&grant)) {
                 return;
             }
-            let queue = st.afar_notes.entry(id).or_default();
-            if queue.len() < MAX_AFAR_NOTES_PER_PARENT {
-                queue.push(crate::notes::AfarNote {
-                    text: clean,
-                    program_gen,
-                    grant: restricted.then_some(grant),
-                    peer,
-                });
-                drop(st);
-                let _ = core.jobs.send(crate::notes::Job::Notes(id));
+            if st.afar_notes.get(&id).is_some_and(|q| q.len() >= MAX_AFAR_NOTES_PER_PARENT) {
+                return;
             }
+            st.next_note_seq = st.next_note_seq.wrapping_add(1);
+            let seq = st.next_note_seq;
+            st.afar_notes.entry(id).or_default().push(crate::notes::AfarNote {
+                seq,
+                machine: m.name.clone(),
+                raw_text,
+                program_gen,
+                grant,
+                restricted_at_entry: restricted,
+                peer,
+            });
+            drop(st);
+            let _ = core.jobs.send(crate::notes::Job::Notes(id));
         }
         return;
     }
@@ -860,14 +865,18 @@ async fn from_machine(
                     None => m.name.clone(),
                 };
                 if restricted {
-                    let delivery = crate::input::RestrictedDelivery { tag, grant, program_gen, peer };
-                    crate::api::terminal_send_from_machine(&core, params, Some(delivery)).await
-                } else {
-                    if let Some(caller) = raw_caller {
-                        params["caller"] = format!("{}/{caller}", m.name).into();
-                    }
-                    crate::api::terminal_send_from_machine(&core, params, None).await
+                    params["caller"] = Value::Null;
+                } else if let Some(caller) = raw_caller {
+                    params["caller"] = format!("{}/{caller}", m.name).into();
                 }
+                let delivery = (restricted || peer.is_some()).then_some(crate::input::RemoteDelivery {
+                    tag,
+                    grant,
+                    program_gen,
+                    restricted_at_entry: restricted,
+                    peer,
+                });
+                crate::api::terminal_send_from_machine(&core, params, delivery).await
             } else {
                 if let Some(caller) = params["caller"].as_str() {
                     params["caller"] = format!("{}/{caller}", m.name).into();

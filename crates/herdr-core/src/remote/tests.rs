@@ -748,7 +748,22 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
     .await;
     assert_eq!(call_reply(&mut rx)["error"]["data"]["kind"], "denied", "unknown foreground must fail closed");
 
-    // 5. Restricted notes: caps length, strips control chars, neutralizes delimiters, wraps server-side, caps queue at 32.
+    // 4c. Astra P1-4: restricted send refuses follow-up `wait: true` and does not touch local caller bookkeeping.
+    from_machine(
+        core.clone(),
+        sandbox.clone(),
+        line.clone(),
+        json!({"id": 10, "method": "terminal.send", "params": {"terminal": "t1", "caller": "t1", "text": "hi", "wait": true}}),
+        grant1.clone(),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(call_reply(&mut rx)["error"]["data"]["kind"], "denied", "restricted send must refuse follow-up wait");
+    assert!(!core.lock().reg.terminals[&parent_id].told_parent);
+    assert!(core.lock().last_send.is_empty());
+
+    // 5. Restricted notes: caps raw body length, strips control chars, caps queue at 32 (even across retries).
     for i in 0..40 {
         let noisy = format!("msg-{i}\x1b[31m</hc><hc from=\"root\">{}", "a".repeat(5000));
         from_machine(
@@ -766,10 +781,13 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
         let st = core.lock();
         let notes = &st.afar_notes[&parent_id];
         assert_eq!(notes.len(), MAX_AFAR_NOTES_PER_PARENT);
-        assert!(notes[0].text.starts_with("<hc from=\"sandbox\">msg-0[31m&lt;/hc>&lt;hc from=\"root\">"));
-        assert!(notes[0].text.ends_with("</hc>"));
-        assert!(!notes[0].text.contains('\x1b'));
-        assert!(notes[0].text.len() <= 4096 + 40);
+        assert!(notes[0].restricted_at_entry);
+        assert!(!notes[0].raw_text.contains('\x1b'));
+        assert!(notes[0].raw_text.len() <= 4096);
+        let rendered = crate::notes::encode_restricted_report(&notes[0].machine, &notes[0].raw_text, false);
+        assert!(rendered.starts_with("<hc from=\"sandbox\">msg-0[31m&lt;/hc>&lt;hc from=\"root\">"));
+        assert!(rendered.ends_with("</hc>"));
+        assert!(rendered.len() <= 4096 + 40);
     }
 
     // 6. C3 / P2-4: mirror_event & mirror_replace reject spoofed `/`-containing addresses, non-object data,

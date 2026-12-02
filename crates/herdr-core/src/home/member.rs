@@ -94,12 +94,21 @@ fn allowed(
 }
 
 impl Home {
+    /// Global lock order: `home.view` MUST always be acquired before `core.state`.
+    fn lock_view(&self) -> std::sync::MutexGuard<'_, View> {
+        debug_assert!(
+            !crate::runtime::holding_state_lock(),
+            "lock-order inversion: acquiring home.view while holding core.state"
+        );
+        self.view.lock().unwrap()
+    }
+
     pub(crate) fn id(&self) -> EndpointId {
         self.addr.key
     }
 
     pub(crate) fn has_core(&self, id: &str) -> bool {
-        let view = self.view.lock().unwrap();
+        let view = self.lock_view();
         let own = self.endpoint.id();
         view.book.members.values().any(|member| {
             member.core.as_ref().is_some_and(|core| core.id == id)
@@ -113,7 +122,7 @@ impl Home {
         member: &str,
         off: bool,
     ) -> Result<crate::api::HomeBlockResult, RpcError> {
-        let mut view = self.view.lock().unwrap();
+        let mut view = self.lock_view();
         let key = view
             .book
             .key(member)
@@ -137,15 +146,15 @@ impl Home {
     }
 
     fn trusts(&self, key: EndpointId, outgoing: bool) -> bool {
-        self.view.lock().unwrap().trusts(self.endpoint.id(), key, outgoing)
+        self.lock_view().trusts(self.endpoint.id(), key, outgoing)
     }
 
     pub fn sync_machines(&self, core: &Arc<Core>) {
-        self.reconcile(core, self.view.lock().unwrap());
+        self.reconcile(core, self.lock_view());
     }
 
     pub fn shadowed_name(&self, core_id: &str) -> Option<String> {
-        let view = self.view.lock().unwrap();
+        let view = self.lock_view();
         let me = self.endpoint.id();
         view.book
             .members
@@ -158,7 +167,7 @@ impl Home {
     }
 
     fn apply(&self, core: &Arc<Core>, book: Book, hints: Hints, seen_removed: &BTreeSet<EndpointId>) {
-        let mut view = self.view.lock().unwrap();
+        let mut view = self.lock_view();
         view.book = book;
         view.hints = hints;
         view.seen_removed.extend(seen_removed.iter().copied());
@@ -326,7 +335,7 @@ impl Home {
 
     async fn receive(&self, core: &Arc<Core>, local: &mut Local, mut snapshot: Snapshot) -> io::Result<bool> {
         let (book, book_changed, hints_changed) = {
-            let current = self.view.lock().unwrap();
+            let current = self.lock_view();
             let previous = &local.snapshot.as_ref().expect("control has its enrollment book").book;
             let book = snapshot.book.verify_update(self.addr.key, previous)?;
             let active_addr = book.home.as_ref().unwrap_or(&local.home);
@@ -384,7 +393,7 @@ impl Home {
             changed.as_mut().enable();
             let now = clock();
             let (own_expired, deadline) = {
-                let view = self.view.lock().unwrap();
+                let view = self.lock_view();
                 let own_expired = view.book.members.get(&me).is_some_and(|member| !member.policy.live(now));
                 (own_expired, view.book.next_expiry(checked))
             };
@@ -395,7 +404,7 @@ impl Home {
                 _ = changed => {},
                 _ = book::until_expiry(deadline, now) => {
                     checked = clock();
-                    self.reconcile(core, self.view.lock().unwrap());
+                    self.reconcile(core, self.lock_view());
                 }
             }
         }
@@ -415,7 +424,7 @@ impl Home {
         }
         let mut addr = EndpointAddr::new(key);
         let (relay_off, hints) = {
-            let view = self.view.lock().unwrap();
+            let view = self.lock_view();
             let home = view.book.home.as_ref().filter(|home| home.same_transport(&self.addr)).unwrap_or(&self.addr);
             if !home.relay_off {
                 for server in home.servers() {
@@ -592,7 +601,7 @@ pub(crate) fn status(core: &Core) -> Result<crate::api::HomeStatusResult, RpcErr
         }
     };
     if let Some(home) = core.home() {
-        let view = home.view.lock().unwrap();
+        let view = home.lock_view();
         let address = view.book.home.as_ref().unwrap_or(&home.addr).server.to_string();
         let control = if home.control_connected.load(Ordering::Relaxed) { "connected" } else { "offline" };
         return Ok(joined_status(
