@@ -172,8 +172,21 @@ pub(crate) fn open_secret_temp(path: &Path) -> io::Result<File> {
 
 /// A directory only this user can enter.
 pub fn private_dir(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing symlink state directory"));
+    }
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a directory"));
+    }
+    if meta.mode() & 0o7777 != 0o700 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// A new file only this user can read or write, even in an existing directory.
@@ -286,6 +299,23 @@ mod nofile_tests {
         assert_eq!(nofile_soft_limit(256, 1024), 1024);
         assert_eq!(nofile_soft_limit(16384, 32768), 16384);
         assert_eq!(nofile_soft_limit(256, 256), 256);
+    }
+
+    #[test]
+    fn private_dir_tightens_existing_dir_and_refuses_symlink() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = std::env::temp_dir().join(format!("herdr-private-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let loose = root.join("state");
+        std::fs::create_dir_all(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+        private_dir(&loose).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&loose).unwrap().mode() & 0o7777, 0o700);
+
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&loose, &link).unwrap();
+        assert!(private_dir(&link).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

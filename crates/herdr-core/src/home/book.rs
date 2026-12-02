@@ -476,8 +476,8 @@ pub(super) fn clock() -> u64 {
 
 pub(super) async fn until_expiry(expiry: Option<u64>, now: u64) {
     if let Some(expiry) = expiry {
-        // Long durations may overflow the platform's monotonic clock.
-        tokio::time::sleep(std::time::Duration::from_secs(expiry.saturating_sub(now).min(86_400))).await;
+        // Short sleep slices also bound wall-clock drift after host suspend/resume.
+        tokio::time::sleep(std::time::Duration::from_secs(expiry.saturating_sub(now).min(30))).await;
     } else {
         std::future::pending().await
     }

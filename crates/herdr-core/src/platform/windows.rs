@@ -192,17 +192,9 @@ pub fn connect(path: &Path) -> io::Result<Stream> {
     Err(io::Error::from(io::ErrorKind::TimedOut))
 }
 
-/// Who may open our pipes: this account and SYSTEM (the default also lets
-/// everyone read, and names Administrators as owner when elevated). The
-/// integrity label keeps lower processes out: an unelevated program can't
-/// drive an elevated hc.
-fn pipe_security() -> io::Result<*const SECURITY_ATTRIBUTES> {
-    use windows_sys::Win32::Security::Authorization::*;
+fn owner_sid_and_level() -> io::Result<(String, &'static str)> {
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::*;
-    static MADE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    if let Some(sa) = MADE.get() {
-        return Ok(*sa as *const SECURITY_ATTRIBUTES);
-    }
     unsafe {
         let mut token = null_mut();
         check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token))?;
@@ -225,7 +217,20 @@ fn pipe_security() -> io::Result<*const SECURITY_ATTRIBUTES> {
             &mut n,
         ))?;
         let level = if elevation.TokenIsElevated != 0 { "HI" } else { "ME" };
-        let sddl = wide(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid_text})S:(ML;;NRNW;;;{level})").as_ref());
+        Ok((sid_text, level))
+    }
+}
+
+fn security_attributes_from_sddl(
+    cache: &std::sync::OnceLock<usize>,
+    build: impl FnOnce() -> io::Result<String>,
+) -> io::Result<*const SECURITY_ATTRIBUTES> {
+    use windows_sys::Win32::Security::Authorization::*;
+    if let Some(sa) = cache.get() {
+        return Ok(*sa as *const SECURITY_ATTRIBUTES);
+    }
+    let sddl = wide(build()?.as_ref());
+    unsafe {
         let mut sd = null_mut();
         check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(),
@@ -239,8 +244,30 @@ fn pipe_security() -> io::Result<*const SECURITY_ATTRIBUTES> {
             lpSecurityDescriptor: sd,
             bInheritHandle: 0,
         }));
-        Ok(*MADE.get_or_init(|| sa as *const _ as usize) as *const SECURITY_ATTRIBUTES)
+        Ok(*cache.get_or_init(|| sa as *const _ as usize) as *const SECURITY_ATTRIBUTES)
     }
+}
+
+/// Who may open our pipes: this account and SYSTEM (the default also lets
+/// everyone read, and names Administrators as owner when elevated). The
+/// integrity label keeps lower processes out: an unelevated program can't
+/// drive an elevated hc.
+fn pipe_security() -> io::Result<*const SECURITY_ATTRIBUTES> {
+    static MADE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    security_attributes_from_sddl(&MADE, || {
+        let (sid_text, level) = owner_sid_and_level()?;
+        Ok(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid_text})S:(ML;;NRNW;;;{level})"))
+    })
+}
+
+/// Protected owner-only DACL for state directories (no inherited ACLs; files created
+/// inside inherit SYSTEM + current user full control).
+fn dir_security() -> io::Result<*const SECURITY_ATTRIBUTES> {
+    static MADE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    security_attributes_from_sddl(&MADE, || {
+        let (sid_text, _) = owner_sid_and_level()?;
+        Ok(format!("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;{sid_text})"))
+    })
 }
 
 fn new_instance(name: &[u16], first: bool) -> io::Result<Pipe> {
@@ -407,10 +434,45 @@ pub(crate) fn open_secret_temp(path: &Path) -> io::Result<File> {
 }
 
 pub fn private_dir(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
+    };
     if path.as_os_str().to_string_lossy().starts_with(r"\\.\pipe") {
         return Ok(());
     }
-    std::fs::create_dir_all(path)
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let sa = dir_security()?;
+    let name = wide(path.as_os_str());
+    unsafe {
+        if CreateDirectoryW(name.as_ptr(), sa) == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+                return Err(err);
+            }
+        }
+        let mut present: BOOL = 0;
+        let mut defaulted: BOOL = 0;
+        let mut dacl: *mut ACL = null_mut();
+        check(GetSecurityDescriptorDacl((*sa).lpSecurityDescriptor, &mut present, &mut dacl, &mut defaulted))?;
+        let status = SetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            dacl,
+            null_mut(),
+        );
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+    }
+    Ok(())
 }
 
 /// A new file with the user state directory's inherited permissions.

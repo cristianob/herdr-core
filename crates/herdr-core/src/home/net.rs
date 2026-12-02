@@ -25,6 +25,9 @@ pub(super) fn error(e: impl std::fmt::Display) -> io::Error {
 struct PinnedCa {
     sha256: [u8; 32],
     name: Option<ServerName<'static>>,
+    /// When set, verify the server's leaf certificate against this identity regardless of the
+    /// dialed address (used for public Homes whose fallback `known` IPs are excluded from the cert).
+    cert_name: Option<ServerName<'static>>,
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
@@ -38,12 +41,16 @@ impl ServerCertVerifier for PinnedCa {
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         use rustls::CertificateError;
-        let identity = match (&self.name, server) {
-            (Some(name), _) if name == server => name.clone(),
-            (Some(_), _) => return Err(rustls::Error::InvalidCertificate(CertificateError::NotValidForName)),
-            (None, ServerName::DnsName(name)) => resolver::ipv6_alias(name.as_ref())
-                .map_or_else(|| server.to_owned(), |ip| ServerName::IpAddress(IpAddr::V6(ip).into())),
-            (None, _) => server.to_owned(),
+        let identity = if let Some(cert_name) = &self.cert_name {
+            cert_name.clone()
+        } else {
+            match (&self.name, server) {
+                (Some(name), _) if name == server => name.clone(),
+                (Some(_), _) => return Err(rustls::Error::InvalidCertificate(CertificateError::NotValidForName)),
+                (None, ServerName::DnsName(name)) => resolver::ipv6_alias(name.as_ref())
+                    .map_or_else(|| server.to_owned(), |ip| ServerName::IpAddress(IpAddr::V6(ip).into())),
+                (None, _) => server.to_owned(),
+            }
         };
         let ca = chain.last().filter(|ca| Sha256::digest(ca.as_ref()).as_slice() == self.sha256);
         let ca = ca.ok_or(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer))?;
@@ -79,12 +86,16 @@ impl ServerCertVerifier for PinnedCa {
 }
 
 pub(super) fn ca_config(server: ServerName<'static>, sha256: [u8; 32]) -> iroh_relay::tls::CaTlsConfig {
-    pinned_ca(Some(server), sha256)
+    pinned_ca(Some(server), None, sha256)
 }
 
-fn pinned_ca(name: Option<ServerName<'static>>, sha256: [u8; 32]) -> iroh_relay::tls::CaTlsConfig {
+fn pinned_ca(
+    name: Option<ServerName<'static>>,
+    cert_name: Option<ServerName<'static>>,
+    sha256: [u8; 32],
+) -> iroh_relay::tls::CaTlsConfig {
     iroh_relay::tls::CaTlsConfig::custom_server_cert_verifier(Arc::new(move |provider| {
-        Ok(Arc::new(PinnedCa { sha256, name: name.clone(), provider }))
+        Ok(Arc::new(PinnedCa { sha256, name: name.clone(), cert_name: cert_name.clone(), provider }))
     }))
 }
 
@@ -127,9 +138,12 @@ pub(super) async fn endpoint(
     builder = match home.filter(|home| !home.relay_off) {
         Some(home) => {
             let relays = home.servers().map(|server| relay(server, home.qad)).collect::<io::Result<Vec<_>>>()?;
-            builder
-                .relay_mode(RelayMode::Custom(RelayMap::from_iter(relays)))
-                .ca_tls_config(pinned_ca(None, home.ca_sha256))
+            let cert_name = (!home.loopback()).then(|| home.server.tls_name()).transpose()?;
+            builder.relay_mode(RelayMode::Custom(RelayMap::from_iter(relays))).ca_tls_config(pinned_ca(
+                None,
+                cert_name,
+                home.ca_sha256,
+            ))
         }
         None => builder.relay_mode(RelayMode::Disabled),
     };

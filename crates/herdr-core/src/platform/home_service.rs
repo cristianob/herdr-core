@@ -149,6 +149,7 @@ fn systemd_unit(
          Restart=on-failure\n\
          RestartSec=2\n\
          KillMode=process\n\
+         LimitNOFILE=65536\n\
          StandardOutput=null\n\
          StandardError={stderr}\n"
     );
@@ -290,6 +291,8 @@ fn launchagent_plist(exe: &Path, session: &str, log: &Path, extra_env: &[(&str, 
     out.push_str("\t<key>StandardInPath</key>\n\t<string>/dev/null</string>\n");
     out.push_str("\t<key>StandardOutPath</key>\n\t<string>/dev/null</string>\n");
     out.push_str(&format!("\t<key>StandardErrorPath</key>\n\t<string>{}</string>\n", xml_escape(log_str)?));
+    out.push_str("\t<key>SoftResourceLimits</key>\n\t<dict>\n\t\t<key>NumberOfFiles</key>\n\t\t<integer>8192</integer>\n\t</dict>\n");
+    out.push_str("\t<key>HardResourceLimits</key>\n\t<dict>\n\t\t<key>NumberOfFiles</key>\n\t\t<integer>65536</integer>\n\t</dict>\n");
     out.push_str("\t<key>ProcessType</key>\n\t<string>Interactive</string>\n");
     out.push_str("</dict>\n</plist>\n");
     Ok(out)
@@ -451,6 +454,7 @@ mod tests {
         assert!(unit.contains("Type=exec\n"));
         assert!(unit.contains("ExecStart=\"/home/u/.local/bin/hc\" home serve\n"));
         assert!(unit.contains("Restart=on-failure\n"));
+        assert!(unit.contains("LimitNOFILE=65536\n"));
         assert!(unit.contains("WantedBy=default.target\n"));
         assert!(unit.contains("StandardError=append:/home/u/.local/state/herdr-home/default/home.log\n"));
         assert!(!unit.contains("HC_SESSION"));
@@ -487,6 +491,8 @@ mod tests {
         );
         assert!(plist.contains("<key>RunAtLoad</key>\n\t<true/>"));
         assert!(plist.contains("<key>SuccessfulExit</key>\n\t\t<false/>"));
+        assert!(plist.contains("<key>SoftResourceLimits</key>\n\t<dict>\n\t\t<key>NumberOfFiles</key>\n\t\t<integer>8192</integer>\n\t</dict>"));
+        assert!(plist.contains("<key>HardResourceLimits</key>\n\t<dict>\n\t\t<key>NumberOfFiles</key>\n\t\t<integer>65536</integer>\n\t</dict>"));
         assert!(!plist.contains("HC_SESSION"));
         assert_eq!(launchagent_label("work"), "dev.herdr.home.work");
     }

@@ -18,7 +18,10 @@ pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) -> bool {
     if conn.home
         && (id == core.info.id
             || st.machines.iter().any(|machine| machine.id == id && !machine.is_home())
-            || st.peers.get(id).is_some_and(|peer| !peer.home))
+            || st
+                .peers
+                .get(id)
+                .is_some_and(|peer| !peer.home && (st.peer_lines.contains_key(id) || !peer.outbox.is_empty())))
     {
         return false;
     }

@@ -8,29 +8,36 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use iroh_relay::http::{RELAY_PROBE_RELATIVE_PATH, RELAY_RELATIVE_PATH};
 use iroh_relay::server::http_server::{BytesBody, Handlers, RelayService, RelayServiceWithNotify};
 use iroh_relay::server::streams::MaybeTlsStream;
-use iroh_relay::server::{Metrics, QuicConfig, Server, ServerConfig};
+use iroh_relay::server::{ClientRateLimit, Metrics, QuicConfig, Server, ServerConfig};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 
 const JOIN_PATH: &str = "/join";
-const MAX_CONNS_PER_IP: usize = 16;
+const MAX_CONNS_PER_IP: usize = 8;
+pub(super) const MAX_HTTPS_TASKS: usize = 1024;
 pub(super) const MAX_JOIN_INFLIGHT: usize = 64;
 const TLS_TIMEOUT: Duration = Duration::from_secs(2);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(2);
 const BODY_TIMEOUT: Duration = Duration::from_secs(2);
+const RELAY_AUTH_TIMEOUT: Duration = Duration::from_secs(4);
+const RELAY_BYTES_PER_SEC: u32 = 16 * 1024 * 1024;
+const RELAY_BURST_BYTES: u32 = 4 * 1024 * 1024;
+const LEGACY_CA_CN: &str = "Herdr Home CA";
 
 pub(super) fn source_key(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) if v6.is_loopback() => IpAddr::V6(v6),
-        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (!0u128 << 64))),
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (!0u128 << 80))),
     }
 }
 
@@ -67,13 +74,17 @@ impl Drop for ConnGuard {
     }
 }
 
-fn ca_params() -> CertificateParams {
+fn ca_params_with_cn(cn: &str) -> CertificateParams {
     let mut ca = CertificateParams::default();
     ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
     ca.distinguished_name = rcgen::DistinguishedName::new();
-    ca.distinguished_name.push(DnType::CommonName, "Herdr Home CA");
+    ca.distinguished_name.push(DnType::CommonName, cn);
     ca
+}
+
+fn ca_params() -> CertificateParams {
+    ca_params_with_cn("localhost")
 }
 
 pub(super) fn authority() -> io::Result<(Vec<u8>, Vec<u8>)> {
@@ -83,15 +94,23 @@ pub(super) fn authority() -> io::Result<(Vec<u8>, Vec<u8>)> {
 }
 
 pub(super) fn issue_leaf(state: &mut State) -> io::Result<()> {
-    let issuer = Issuer::new(ca_params(), KeyPair::try_from(state.ca_key.as_slice()).map_err(error)?);
-    let names = state
-        .addr
-        .servers()
-        .map(|server| server.host.clone())
-        .chain(["127.0.0.1".into(), "::1".into()])
-        .collect::<std::collections::BTreeSet<_>>();
+    let params = if state.ca.windows(LEGACY_CA_CN.len()).any(|w| w == LEGACY_CA_CN.as_bytes()) {
+        ca_params_with_cn(LEGACY_CA_CN)
+    } else {
+        ca_params()
+    };
+    let issuer = Issuer::new(params, KeyPair::try_from(state.ca_key.as_slice()).map_err(error)?);
+    let mut names = std::collections::BTreeSet::from(["127.0.0.1".to_string(), "::1".to_string()]);
+    if state.addr.relay_off || state.addr.loopback() {
+        for server in state.addr.servers() {
+            names.insert(server.host.clone());
+        }
+    } else {
+        // Public Homes keep private LAN/VPC/tailnet fallback addresses out of the public TLS cert.
+        names.insert(state.addr.server.host.clone());
+    }
     let mut leaf = CertificateParams::new(names.into_iter().collect::<Vec<_>>()).map_err(error)?;
-    leaf.distinguished_name.push(DnType::CommonName, "Herdr Home");
+    leaf.distinguished_name = rcgen::DistinguishedName::new();
     leaf.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
     let now = time::OffsetDateTime::now_utc();
     leaf.not_before = now - time::Duration::minutes(5);
@@ -190,6 +209,12 @@ pub(super) fn check_binds(binds: &[SocketAddr], home: &HomeAddr) -> io::Result<(
     Ok(())
 }
 
+fn relay_rate_limit() -> ClientRateLimit {
+    let mut limit = ClientRateLimit::new(NonZeroU32::new(RELAY_BYTES_PER_SEC).expect("nonzero rate"));
+    limit.max_burst_bytes = Some(NonZeroU32::new(RELAY_BURST_BYTES).expect("nonzero burst"));
+    limit
+}
+
 pub(super) async fn listen(
     shared: Arc<Shared>,
     tls: &rustls::ServerConfig,
@@ -200,7 +225,7 @@ pub(super) async fn listen(
     let relay = RelayService::new(
         Handlers::default(),
         Default::default(),
-        None,
+        Some(relay_rate_limit()),
         iroh_relay::KeyCache::new(1024),
         shared,
         Arc::new(Metrics::default()),
@@ -292,9 +317,25 @@ pub(super) async fn connection(
 ) {
     let Ok(Ok(stream)) = tokio::time::timeout(TLS_TIMEOUT, tls.accept(stream)).await else { return };
     let io = TokioIo::new(MaybeTlsStream::Tls(stream));
-    let service = hyper::service::service_fn(move |req| {
-        let (shared, relay) = (shared.clone(), relay.clone());
-        async move { Ok::<_, Infallible>(dispatch(req, &shared, relay).await) }
+    let established = Arc::new(tokio::sync::Notify::new());
+    let upgraded = Arc::new(AtomicBool::new(false));
+    let wait_established = established.notified();
+    tokio::pin!(wait_established);
+    wait_established.as_mut().enable();
+    let service = hyper::service::service_fn({
+        let (shared, relay, established, upgraded) =
+            (shared.clone(), relay.clone(), established.clone(), upgraded.clone());
+        move |req| {
+            let (shared, relay, established, upgraded) =
+                (shared.clone(), relay.clone(), established.clone(), upgraded.clone());
+            async move {
+                let res = dispatch(req, shared, relay, established).await;
+                if res.status() == StatusCode::SWITCHING_PROTOCOLS {
+                    upgraded.store(true, Ordering::Release);
+                }
+                Ok::<_, Infallible>(res)
+            }
+        }
     });
     let _ = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
@@ -303,12 +344,20 @@ pub(super) async fn connection(
         .serve_connection(io, service)
         .with_upgrades()
         .await;
+    if upgraded.load(Ordering::Acquire) {
+        let _ = tokio::time::timeout(RELAY_AUTH_TIMEOUT, wait_established).await;
+    }
 }
 
-async fn dispatch(req: Request<Incoming>, shared: &Shared, relay: RelayService) -> Response<BytesBody> {
+async fn dispatch(
+    req: Request<Incoming>,
+    shared: Arc<Shared>,
+    relay: RelayService,
+    established: Arc<tokio::sync::Notify>,
+) -> Response<BytesBody> {
     match (req.method(), req.uri().path().strip_prefix('/').unwrap_or_default()) {
         (&Method::GET, RELAY_RELATIVE_PATH) if !shared.relay_off => {
-            RelayServiceWithNotify::new(relay, Arc::new(tokio::sync::Notify::new()))
+            RelayServiceWithNotify::with_timeout(relay, established, RELAY_AUTH_TIMEOUT)
                 .call(req)
                 .await
                 .expect("relay returns an HTTP response")
@@ -320,33 +369,43 @@ async fn dispatch(req: Request<Incoming>, shared: &Shared, relay: RelayService) 
                 "leave" => "leave",
                 _ => "removed",
             };
-            let Ok(_permit) = shared.join_limit.try_acquire() else {
+            let Ok(_permit) = shared.join_limit.clone().try_acquire_owned() else {
                 return response(StatusCode::TOO_MANY_REQUESTS, "Home is busy, try again shortly");
             };
             let body =
                 tokio::time::timeout(BODY_TIMEOUT, Limited::new(req.into_body(), book::MAX_JOIN).collect()).await;
             let Ok(Ok(body)) = body else { return response(StatusCode::BAD_REQUEST, "invalid Home request") };
             let body = body.to_bytes();
-            let result = match route {
+            let result = tokio::task::spawn_blocking(move || match route {
                 "join" => serde_json::from_slice(&body)
                     .map_err(error)
                     .and_then(|request| shared.enroll(request))
-                    .and_then(|snapshot| serde_json::to_vec(&snapshot).map(Some).map_err(error)),
-                "leave" => serde_json::from_slice(&body).map_err(error).and_then(|request| shared.leave(request)).map(
-                    |removed| {
-                        if let Some(key) = removed {
-                            super::kick_removed(&relay, key);
-                        }
-                        Some(b"{}".to_vec())
-                    },
-                ),
-                _ => serde_json::from_slice(&body).map_err(error).and_then(|probe| {
-                    shared.removed(probe).map(|receipt| serde_json::to_vec(&receipt).map_err(error)).transpose()
-                }),
+                    .and_then(|snapshot| serde_json::to_vec(&snapshot).map(Some).map_err(error))
+                    .map(|bytes| (bytes, None)),
+                "leave" => serde_json::from_slice(&body)
+                    .map_err(error)
+                    .and_then(|request| shared.leave(request))
+                    .map(|removed| (Some(b"{}".to_vec()), removed)),
+                _ => serde_json::from_slice(&body)
+                    .map_err(error)
+                    .and_then(|probe| {
+                        shared.removed(probe).map(|receipt| serde_json::to_vec(&receipt).map_err(error)).transpose()
+                    })
+                    .map(|bytes| (bytes, None)),
+            })
+            .await;
+            let result = match result {
+                Ok(inner) => inner,
+                Err(e) => Err(error(e)),
             };
             match result {
-                Ok(Some(bytes)) => response(StatusCode::OK, bytes),
-                Ok(None) => response(StatusCode::NOT_FOUND, "not found"),
+                Ok((Some(bytes), removed)) => {
+                    if let Some(key) = removed {
+                        super::kick_removed(&relay, key);
+                    }
+                    response(StatusCode::OK, bytes)
+                }
+                Ok((None, _)) => response(StatusCode::NOT_FOUND, "not found"),
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => response(StatusCode::GONE, e.to_string()),
                 Err(e) => response(StatusCode::FORBIDDEN, e.to_string()),
             }
@@ -406,7 +465,8 @@ async fn post_to(
     path: &str,
     body: &impl serde::Serialize,
 ) -> io::Result<(StatusCode, Bytes)> {
-    let name = server.tls_name()?;
+    // Public Homes keep private fallback addresses out of the leaf cert, so validate against the public identity.
+    let name = if !home.relay_off && !home.loopback() { home.server.tls_name()? } else { server.tls_name()? };
     let tls =
         ca_config(name.clone(), home.ca_sha256).client_config(iroh_relay::tls::default_provider()).map_err(error)?;
     let stream = if home.relay_off {
@@ -449,8 +509,8 @@ mod tests {
         let a_v4mapped: IpAddr = "::ffff:198.51.100.1".parse().unwrap();
         let b: IpAddr = "198.51.100.2".parse().unwrap();
         let v6_a1: IpAddr = "2001:db8:1:2::1".parse().unwrap();
-        let v6_a2: IpAddr = "2001:db8:1:2::9999".parse().unwrap();
-        let v6_other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        let v6_a2: IpAddr = "2001:db8:1:3::9999".parse().unwrap();
+        let v6_other: IpAddr = "2001:db8:2:1::1".parse().unwrap();
 
         let conns = Arc::new(ConnLimit::default());
         let mut guards = Vec::new();
@@ -465,10 +525,10 @@ mod tests {
 
         let mut v6_guards = Vec::new();
         for _ in 0..MAX_CONNS_PER_IP {
-            v6_guards.push(conns.try_acquire(v6_a1).expect("under /64 cap"));
+            v6_guards.push(conns.try_acquire(v6_a1).expect("under /48 cap"));
         }
-        assert!(conns.try_acquire(v6_a2).is_none(), "second host in same /64 shares bucket");
-        assert!(conns.try_acquire(v6_other).is_some(), "different /64 is unaffected");
+        assert!(conns.try_acquire(v6_a2).is_none(), "second subnet in same /48 shares bucket");
+        assert!(conns.try_acquire(v6_other).is_some(), "different /48 is unaffected");
     }
 
     #[tokio::test]
@@ -524,11 +584,34 @@ mod tests {
     }
 
     #[test]
-    fn the_ca_has_one_home_common_name() {
+    fn public_cert_hides_private_addresses_and_uses_neutral_names() {
         let params = ca_params();
         let mut names = params.distinguished_name.iter();
-        assert_eq!(names.next(), Some((&DnType::CommonName, &rcgen::DnValue::Utf8String("Herdr Home CA".into()))));
+        assert_eq!(names.next(), Some((&DnType::CommonName, &rcgen::DnValue::Utf8String("localhost".into()))));
         assert!(names.next().is_none());
+
+        let mut state =
+            State::new(super::super::Server::try_from("home.example.com:8443".to_string()).unwrap(), None, false)
+                .unwrap();
+        state.addr.known = vec![
+            super::super::Server::try_from("192.168.1.42:8443".to_string()).unwrap(),
+            super::super::Server::try_from("100.64.0.10:8443".to_string()).unwrap(),
+        ];
+        issue_leaf(&mut state).unwrap();
+        assert!(!state.ca.windows(b"Herdr".len()).any(|w| w == b"Herdr"));
+        assert!(!state.cert.windows(b"Herdr".len()).any(|w| w == b"Herdr"));
+        assert!(state.cert.windows(b"home.example.com".len()).any(|w| w == b"home.example.com"));
+        // IPv4 SANs are encoded as 4 raw octets in the X.509 IPAddress SAN extension.
+        assert!(!state.cert.windows(4).any(|w| w == [192, 168, 1, 42]));
+        assert!(!state.cert.windows(4).any(|w| w == [100, 64, 0, 10]));
+
+        // Private --relay-off Homes still include their Tailscale fallback addresses.
+        let mut private =
+            State::new(super::super::Server::try_from("100.64.0.10:8443".to_string()).unwrap(), None, true).unwrap();
+        private.addr.known = vec![super::super::Server::try_from("100.64.0.11:8443".to_string()).unwrap()];
+        issue_leaf(&mut private).unwrap();
+        assert!(private.cert.windows(4).any(|w| w == [100, 64, 0, 10]));
+        assert!(private.cert.windows(4).any(|w| w == [100, 64, 0, 11]));
     }
 
     #[tokio::test]
@@ -576,5 +659,58 @@ mod tests {
             .unwrap_err();
         assert!(rejected.to_string().contains("not valid for name"), "{rejected}");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_upgrade_holds_conn_guard_until_auth_or_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let running = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = running.local_addr().unwrap();
+        let state =
+            State::new(super::super::Server::try_from("127.0.0.1:443".to_string()).unwrap(), None, false).unwrap();
+        let (tls, _) = server_tls(&state).unwrap();
+        let ca_sha = state.addr.ca_sha256;
+        let shared = Arc::new(Shared::new(std::path::PathBuf::new(), state));
+        let relay = RelayService::new(
+            Handlers::default(),
+            Default::default(),
+            None,
+            iroh_relay::KeyCache::new(16),
+            shared.clone(),
+            Arc::new(Metrics::default()),
+        );
+        let conns = Arc::new(ConnLimit::default());
+        let server = tokio::spawn({
+            let conns = conns.clone();
+            async move {
+                let (stream, peer) = running.accept().await.unwrap();
+                let guard = conns.try_acquire(peer.ip().to_canonical()).unwrap();
+                connection(stream, guard, shared, relay, acceptor(&tls)).await;
+            }
+        });
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let cfg = ca_config(ServerName::from(ip), ca_sha).client_config(iroh_relay::tls::default_provider()).unwrap();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut client =
+            tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(ServerName::from(ip), tcp).await.unwrap();
+        client
+            .write_all(
+                b"GET /relay HTTP/1.1\r\n\
+                  Host: 127.0.0.1\r\n\
+                  Upgrade: websocket\r\n\
+                  Connection: upgrade\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Version: 13\r\n\
+                  Sec-WebSocket-Protocol: iroh-relay-v2\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut buf = [0u8; 512];
+        let n = client.read(&mut buf).await.unwrap();
+        assert!(buf[..n].starts_with(b"HTTP/1.1 101"), "unexpected response: {:?}", &buf[..n.min(64)]);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let held = conns.0.lock().unwrap().get(&source_key(ip)).copied().unwrap_or(0);
+        assert_eq!(held, 1, "unauthenticated upgraded relay socket must keep holding ConnGuard");
+        server.abort();
     }
 }

@@ -14,11 +14,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 pub(super) const HINT_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+pub(super) const HINT_MIN_INTERVAL: Duration = Duration::from_secs(5);
 pub(super) const EXPIRED_TOMBSTONE_GRACE: u64 = 86_400;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -52,33 +53,73 @@ pub(super) struct Redemption {
 
 pub(super) struct Shared {
     pub(super) path: PathBuf,
+    pub(super) home_key: EndpointId,
     pub(super) state: Mutex<State>,
     pub(super) signed_book: Mutex<Option<(u64, SignedBook)>>,
     pub(super) hints: Mutex<Hints>,
-    pub(super) hints_dirty: AtomicBool,
+    pub(super) pending_hints: Mutex<Hints>,
+    pub(super) hint_published_at: Mutex<BTreeMap<EndpointId, tokio::time::Instant>>,
     pub(super) online: Mutex<BTreeMap<EndpointId, usize>>,
+    pub(super) control_conns: Mutex<BTreeMap<EndpointId, (u64, iroh::endpoint::Connection)>>,
+    pub(super) next_control_id: AtomicU64,
     pub(super) waiting: Mutex<Option<String>>,
     pub(super) relay: OnceLock<iroh_relay::server::http_server::RelayService>,
     pub(super) updates: tokio::sync::watch::Sender<()>,
-    pub(super) join_limit: tokio::sync::Semaphore,
+    pub(super) join_limit: Arc<tokio::sync::Semaphore>,
     pub(super) relay_off: bool,
 }
 
 impl Shared {
     pub(super) fn new(path: PathBuf, state: State) -> Self {
         let relay_off = state.addr.relay_off;
+        let home_key = state.addr.key;
         Self {
             path,
+            home_key,
             state: Mutex::new(state),
             signed_book: Mutex::new(None),
             hints: Default::default(),
-            hints_dirty: AtomicBool::new(false),
+            pending_hints: Default::default(),
+            hint_published_at: Default::default(),
             online: Default::default(),
+            control_conns: Default::default(),
+            next_control_id: AtomicU64::new(1),
             waiting: Mutex::new(None),
             relay: OnceLock::new(),
             updates: tokio::sync::watch::channel(()).0,
-            join_limit: tokio::sync::Semaphore::new(https::MAX_JOIN_INFLIGHT),
+            join_limit: Arc::new(tokio::sync::Semaphore::new(https::MAX_JOIN_INFLIGHT)),
             relay_off,
+        }
+    }
+}
+
+struct ControlSlot<'a> {
+    conns: &'a Mutex<BTreeMap<EndpointId, (u64, iroh::endpoint::Connection)>>,
+    id: EndpointId,
+    slot_id: u64,
+}
+
+impl<'a> ControlSlot<'a> {
+    fn register(
+        conns: &'a Mutex<BTreeMap<EndpointId, (u64, iroh::endpoint::Connection)>>,
+        next_id: &AtomicU64,
+        id: EndpointId,
+        conn: &iroh::endpoint::Connection,
+    ) -> Self {
+        let slot_id = next_id.fetch_add(1, Ordering::Relaxed);
+        let prev = conns.lock().unwrap_or_else(|p| p.into_inner()).insert(id, (slot_id, conn.clone()));
+        if let Some((_, old)) = prev {
+            old.close(0u32.into(), b"replaced by newer control connection");
+        }
+        Self { conns, id, slot_id }
+    }
+}
+
+impl Drop for ControlSlot<'_> {
+    fn drop(&mut self) {
+        let mut map = self.conns.lock().unwrap_or_else(|p| p.into_inner());
+        if map.get(&self.id).is_some_and(|(sid, _)| *sid == self.slot_id) {
+            map.remove(&self.id);
         }
     }
 }
@@ -271,10 +312,10 @@ impl Shared {
     }
 
     pub(super) fn leave(&self, request: LeaveRequest) -> io::Result<Option<EndpointId>> {
-        let mut state = self.lock();
-        if !request.proves_key(state.addr.key) {
+        if !request.proves_key(self.home_key) {
             return Err(error("invalid leave signature"));
         }
+        let mut state = self.lock();
         if state.book.members.contains_key(&request.key) {
             self.revoke(&mut state, &[request.key])?;
             return Ok(Some(request.key));
@@ -300,7 +341,7 @@ impl Shared {
         Ok(expired)
     }
 
-    pub(super) async fn expire_members(&self, relay: &iroh_relay::server::http_server::RelayService) -> ! {
+    pub(super) async fn expire_members(self: &Arc<Self>, relay: &iroh_relay::server::http_server::RelayService) -> ! {
         let mut changes = self.updates.subscribe();
         loop {
             changes.borrow_and_update();
@@ -311,13 +352,20 @@ impl Shared {
             };
             tokio::select! {
                 _ = changes.changed() => {},
-                _ = book::until_expiry(deadline, now) => match self.expire() {
-                    Ok(keys) => keys.into_iter().for_each(|key| kick_removed(relay, key)),
-                    Err(e) => {
-                        eprintln!("Home: cannot remove expired memberships: {e}");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                _ = book::until_expiry(deadline, now) => {
+                    let shared = self.clone();
+                    match tokio::task::spawn_blocking(move || shared.expire()).await {
+                        Ok(Ok(keys)) => keys.into_iter().for_each(|key| kick_removed(relay, key)),
+                        Ok(Err(e)) => {
+                            eprintln!("Home: cannot remove expired memberships: {e}");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                        Err(e) => {
+                            eprintln!("Home: expiry task failed: {e}");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
                     }
-                },
+                }
             }
         }
     }
@@ -343,7 +391,9 @@ impl Shared {
         next.prune_expired_tombstones(now, EXPIRED_TOMBSTONE_GRACE);
         next.book.revision += 1;
         self.persist(state, next)?;
-        self.hints.lock().unwrap().retain(|key, _| !keys.contains(key));
+        self.hints.lock().unwrap_or_else(|p| p.into_inner()).retain(|key, _| !keys.contains(key));
+        self.pending_hints.lock().unwrap_or_else(|p| p.into_inner()).retain(|key, _| !keys.contains(key));
+        self.hint_published_at.lock().unwrap_or_else(|p| p.into_inner()).retain(|key, _| !keys.contains(key));
         Ok(())
     }
 
@@ -384,30 +434,66 @@ impl Shared {
         Ok(())
     }
 
-    pub(super) async fn refresh_leaf(&self, leaf: &https::Leaf) -> io::Result<()> {
+    pub(super) async fn refresh_leaf(self: &Arc<Self>, leaf: &Arc<https::Leaf>) -> io::Result<()> {
         let (primary, relay_off) = {
             let state = self.lock();
             (state.addr.server.clone(), state.addr.relay_off)
         };
         let known = net::known_servers(&primary, relay_off).await;
-        let mut state = self.lock();
-        let mut next = state.clone();
-        let pruned = next.prune_expired_tombstones(clock(), EXPIRED_TOMBSTONE_GRACE);
-        let renew = next.set_known(known) || next.renewal_due();
-        if renew {
-            https::issue_leaf(&mut next)?;
-        }
-        if renew || pruned {
-            self.persist(&mut state, next)?;
+        let shared = self.clone();
+        let leaf = leaf.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut state = shared.lock();
+            let mut next = state.clone();
+            let pruned = next.prune_expired_tombstones(clock(), EXPIRED_TOMBSTONE_GRACE);
+            let renew = next.set_known(known) || next.renewal_due();
             if renew {
-                leaf.reload(&state)?;
+                https::issue_leaf(&mut next)?;
             }
-        }
-        Ok(())
+            if renew || pruned {
+                shared.persist(&mut state, next)?;
+                if renew {
+                    leaf.reload(&state)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(error)?
     }
 
     pub(super) fn flush_hints(&self) {
-        if self.hints_dirty.swap(false, Ordering::AcqRel) {
+        self.flush_hints_at(tokio::time::Instant::now());
+    }
+
+    pub(super) fn flush_hints_at(&self, now: tokio::time::Instant) {
+        let mut pending = self.pending_hints.lock().unwrap_or_else(|p| p.into_inner());
+        if pending.is_empty() {
+            return;
+        }
+        let mut published_at = self.hint_published_at.lock().unwrap_or_else(|p| p.into_inner());
+        let mut hints = self.hints.lock().unwrap_or_else(|p| p.into_inner());
+        let ready: Vec<EndpointId> = pending
+            .keys()
+            .copied()
+            .filter(|id| {
+                published_at.get(id).is_none_or(|last| now.saturating_duration_since(*last) >= HINT_MIN_INTERVAL)
+            })
+            .collect();
+        let mut changed = false;
+        for id in ready {
+            if let Some(addresses) = pending.remove(&id)
+                && hints.get(&id) != Some(&addresses)
+            {
+                hints.insert(id, addresses);
+                published_at.insert(id, now);
+                changed = true;
+            }
+        }
+        drop(hints);
+        drop(published_at);
+        drop(pending);
+        if changed {
             self.updates.send_replace(());
         }
     }
@@ -426,10 +512,7 @@ impl Shared {
             if !is_core || !self.lock().book.members.contains_key(&id) {
                 continue;
             }
-            let previous = self.hints.lock().unwrap().insert(id, addresses.clone());
-            if previous.as_ref() != Some(&addresses) {
-                self.hints_dirty.store(true, Ordering::Release);
-            }
+            self.pending_hints.lock().unwrap_or_else(|p| p.into_inner()).insert(id, addresses);
         }
     }
 
@@ -442,6 +525,7 @@ impl Shared {
             }
             state.book.members.get(&id).is_some_and(|member| member.core.is_some())
         };
+        let _slot = ControlSlot::register(&self.control_conns, &self.next_control_id, id, conn);
         let (mut tx, mut rx) =
             tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await.map_err(error)?.map_err(error)?;
         let _online = OnlineGuard::enter(&self.online, id);

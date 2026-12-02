@@ -181,10 +181,16 @@ impl Home {
             conn.close(2u32.into(), b"Home core identity matches this core");
             return Err(denied("Home core identity matches this core".into()));
         }
-        if core.lock().peers.get(&identity.id).is_some_and(|p| !p.home) {
+        let st = core.lock();
+        if st
+            .peers
+            .get(&identity.id)
+            .is_some_and(|p| !p.home && (st.peer_lines.contains_key(&identity.id) || !p.outbox.is_empty()))
+        {
             conn.close(2u32.into(), b"Home core identity collides with an SSH peer");
             return Err(denied("Home core identity collides with an SSH peer".into()));
         }
+        drop(st);
         if let Some(previous) = view.shared_conn(key) {
             // Both sides use the same tie-break if their permission updates cross.
             if view.shared[&key].instance == instance && previous.side() != conn.side() && (me < key) != outgoing {
@@ -212,6 +218,8 @@ impl Home {
         let me = self.endpoint.id();
         loop {
             let changed = self.link_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             {
                 let view = self.view.lock().unwrap();
                 if !view.trusts(me, key, true) {
@@ -246,8 +254,10 @@ impl Home {
         let (me, key) = (self.endpoint.id(), address.id);
         let prefer_until = tokio::time::Instant::now() + Duration::from_millis(500);
         loop {
-            // Create the waiter before reading the view so notify_waiters covers changes before its first poll.
+            // Register the waiter before reading the view so notify_waiters covers changes before its first poll.
             let changed = self.link_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             let wait = {
                 let view = self.view.lock().unwrap();
                 if !view.trusts(me, key, true) {

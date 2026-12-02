@@ -35,7 +35,10 @@ pub(crate) fn identity_available(core: &Core, identity: &crate::api::CoreInfo) -
     let st = core.lock();
     identity.id != core.info.id
         && !st.machines.iter().any(|m| !m.is_home() && m.id == identity.id)
-        && st.peers.get(&identity.id).is_none_or(|p| p.home)
+        && st
+            .peers
+            .get(&identity.id)
+            .is_none_or(|p| p.home || (!st.peer_lines.contains_key(&identity.id) && p.outbox.is_empty()))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -605,8 +608,10 @@ impl Home {
         let mut checked = 0;
         let me = self.endpoint.id();
         loop {
-            // Create the waiter before reading the view so notify_waiters covers changes before its first poll.
+            // Register the waiter before reading the view so notify_waiters covers changes before its first poll.
             let changed = self.link_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             let now = clock();
             let (own_expired, deadline) = {
                 let view = self.view.lock().unwrap();

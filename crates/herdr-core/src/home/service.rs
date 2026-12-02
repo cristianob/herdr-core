@@ -21,6 +21,37 @@ use state::{HINT_FLUSH_INTERVAL, Shared, State, inbound_names, kick_removed};
 
 const START_ERROR: &str = "HC_HOME_START_ERROR";
 const START_SOCKET: &str = "HC_HOME_START_SOCKET";
+const MAX_CONTROL_TASKS: usize = 256;
+const ACCEPT_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+struct ErrorLogThrottle {
+    last: Option<std::time::Instant>,
+    suppressed: u64,
+}
+
+impl ErrorLogThrottle {
+    fn new() -> Self {
+        Self { last: None, suppressed: 0 }
+    }
+
+    fn log(&mut self, prefix: &str, err: &io::Error) {
+        let now = std::time::Instant::now();
+        match self.last {
+            Some(prev) if now.saturating_duration_since(prev) < ACCEPT_LOG_INTERVAL => {
+                self.suppressed += 1;
+            }
+            _ => {
+                if self.suppressed > 0 {
+                    eprintln!("{prefix}: {err} (+{} suppressed)", self.suppressed);
+                    self.suppressed = 0;
+                } else {
+                    eprintln!("{prefix}: {err}");
+                }
+                self.last = Some(now);
+            }
+        }
+    }
+}
 
 #[derive(Subcommand)]
 pub enum HomeCmd {
@@ -183,7 +214,7 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
         HomeCmd::Serve => {
             let startup_failure =
                 std::env::var_os(START_ERROR).map(PathBuf::from).unwrap_or_else(|| location.state.join("start-error"));
-            let result = runtime().and_then(|runtime| runtime.block_on(serve(location, &startup_failure)));
+            let result = serve_runtime().and_then(|runtime| runtime.block_on(serve(location, &startup_failure)));
             if let Err(reason) = &result {
                 let _ = write_secret(&startup_failure, reason.to_string().as_bytes());
             }
@@ -400,6 +431,10 @@ pub(super) fn runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread().enable_all().build()
 }
 
+fn serve_runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
+}
+
 fn lock_file(path: PathBuf) -> io::Result<std::fs::File> {
     let lock = open_lock(path)?;
     if !platform::try_lock(&lock) {
@@ -438,6 +473,7 @@ fn manage(location: &Location, request: Value) -> io::Result<Value> {
 }
 
 async fn serve(location: Location, startup_failure: &Path) -> io::Result<()> {
+    platform::raise_nofile_limit();
     let interactive_init = std::env::var_os(START_ERROR).is_some();
     platform::private_dir(&location.state)?;
     platform::private_dir(location.socket.parent().expect("socket has a parent"))?;
@@ -463,6 +499,7 @@ async fn serve(location: Location, startup_failure: &Path) -> io::Result<()> {
         let (shared, stop) = (shared.clone(), stop.clone());
         async move {
             let mut tasks = tokio::task::JoinSet::new();
+            let mut accept_errors = ErrorLogThrottle::new();
             loop {
                 tokio::select! {
                     socket = local.accept() => match socket {
@@ -470,7 +507,7 @@ async fn serve(location: Location, startup_failure: &Path) -> io::Result<()> {
                             tasks.spawn(local_request(shared.clone(), stop.clone(), rx, tx));
                         }
                         Err(e) => {
-                            eprintln!("Home: local accept error: {e}");
+                            accept_errors.log("Home: local accept error", &e);
                             tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                     },
@@ -532,6 +569,7 @@ async fn serve(location: Location, startup_failure: &Path) -> io::Result<()> {
             let mut https_tasks = tokio::task::JoinSet::new();
             let conn_limit = Arc::new(https::ConnLimit::default());
             let mut accept_delay: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+            let mut https_errors = ErrorLogThrottle::new();
             let expiry = shared.expire_members(&relay);
             tokio::pin!(expiry);
             let mut certificates = tokio::time::interval(Duration::from_secs(60));
@@ -539,7 +577,7 @@ async fn serve(location: Location, startup_failure: &Path) -> io::Result<()> {
             hint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
-                    connection = endpoint.accept() => {
+                    connection = endpoint.accept(), if tasks.len() < MAX_CONTROL_TASKS => {
                         let Some(connection) = connection else { break Err(error("Home endpoint closed")); };
                         let shared = shared.clone();
                         tasks.spawn(async move {
@@ -556,7 +594,7 @@ async fn serve(location: Location, startup_failure: &Path) -> io::Result<()> {
                     _ = async { accept_delay.as_mut().unwrap().await }, if accept_delay.is_some() => {
                         accept_delay = None;
                     }
-                    result = https::accept(&http), if accept_delay.is_none() && https_tasks.len() < 256 => match result {
+                    result = https::accept(&http), if accept_delay.is_none() && https_tasks.len() < https::MAX_HTTPS_TASKS => match result {
                         Ok((stream, peer_ip)) => {
                             if let Some(guard) = conn_limit.try_acquire(peer_ip) {
                                 https_tasks.spawn(https::connection(
@@ -569,7 +607,7 @@ async fn serve(location: Location, startup_failure: &Path) -> io::Result<()> {
                             }
                         }
                         Err(e) => {
-                            eprintln!("Home: HTTPS accept error: {e}");
+                            https_errors.log("Home: HTTPS accept error", &e);
                             accept_delay = Some(Box::pin(tokio::time::sleep(Duration::from_millis(50))));
                         }
                     },
@@ -602,60 +640,67 @@ async fn local_request(
     else {
         return;
     };
-    let wait_msg = shared.waiting.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    let result = match request["method"].as_str() {
-        Some("invite") => {
-            serde_json::from_value(request["args"].clone()).map_err(error).and_then(|args| shared.invite(args))
-        }
-        Some("status") => {
-            let mut out = json!({"version": env!("CARGO_PKG_VERSION"), "listening": shared.lock().addr.server});
-            if let Some(reason) = wait_msg {
-                out["waiting"] = reason.into();
+    let is_stop = request["method"] == "stop";
+    let result = tokio::task::spawn_blocking(move || {
+        let wait_msg = shared.waiting.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        match request["method"].as_str() {
+            Some("invite") => {
+                serde_json::from_value(request["args"].clone()).map_err(error).and_then(|args| shared.invite(args))
             }
-            Ok(out)
-        }
-        Some("ls") => {
-            let state = shared.lock();
-            let online = shared.online.lock().unwrap_or_else(|p| p.into_inner());
-            let members: Vec<Value> = state
-                .book
-                .members
-                .values()
-                .map(|member| {
-                    let mut entry = serde_json::to_value(member).unwrap_or_default();
-                    entry["online"] = online.get(&member.key).is_some_and(|&n| n > 0).into();
-                    if let Some(names) = inbound_names(&state.book, &member.policy) {
-                        entry["inbound_names"] = json!(names);
-                    }
-                    entry
-                })
-                .collect();
-            let mut out = json!({"members": members});
-            if let Some(reason) = wait_msg {
-                out["waiting"] = reason.into();
+            Some("status") => {
+                let mut out = json!({"version": env!("CARGO_PKG_VERSION"), "listening": shared.lock().addr.server});
+                if let Some(reason) = wait_msg {
+                    out["waiting"] = reason.into();
+                }
+                Ok(out)
             }
-            Ok(out)
-        }
-        Some("rm") => shared.remove(request["member"].as_str().unwrap_or_default()).map(|key| {
-            if let Some(relay) = shared.relay.get() {
-                kick_removed(relay, key);
+            Some("ls") => {
+                let state = shared.lock();
+                let online = shared.online.lock().unwrap_or_else(|p| p.into_inner());
+                let members: Vec<Value> = state
+                    .book
+                    .members
+                    .values()
+                    .map(|member| {
+                        let mut entry = serde_json::to_value(member).unwrap_or_default();
+                        entry["online"] = online.get(&member.key).is_some_and(|&n| n > 0).into();
+                        if let Some(names) = inbound_names(&state.book, &member.policy) {
+                            entry["inbound_names"] = json!(names);
+                        }
+                        entry
+                    })
+                    .collect();
+                let mut out = json!({"members": members});
+                if let Some(reason) = wait_msg {
+                    out["waiting"] = reason.into();
+                }
+                Ok(out)
             }
-            json!({"removed": key})
-        }),
-        Some("stop") => Ok(json!({"stopped": true})),
-        Some("access") => {
-            let selectors: Vec<String> = serde_json::from_value(request["inbound"].clone()).unwrap_or_default();
-            let outbound: Option<Outbound> = serde_json::from_value(request["outbound"].clone()).unwrap_or_default();
-            shared.access(request["member"].as_str().unwrap_or_default(), &selectors, outbound)
+            Some("rm") => shared.remove(request["member"].as_str().unwrap_or_default()).map(|key| {
+                if let Some(relay) = shared.relay.get() {
+                    kick_removed(relay, key);
+                }
+                json!({"removed": key})
+            }),
+            Some("stop") => Ok(json!({"stopped": true})),
+            Some("access") => {
+                let selectors: Vec<String> = serde_json::from_value(request["inbound"].clone()).unwrap_or_default();
+                let outbound: Option<Outbound> =
+                    serde_json::from_value(request["outbound"].clone()).unwrap_or_default();
+                shared.access(request["member"].as_str().unwrap_or_default(), &selectors, outbound)
+            }
+            _ => Err(error("unknown Home command")),
         }
-        _ => Err(error("unknown Home command")),
-    };
+    })
+    .await
+    .map_err(error)
+    .and_then(|inner| inner);
     let response = match result {
         Ok(value) => json!({"result": value}),
         Err(e) => json!({"error": e.to_string()}),
     };
     let _ = book::write(&mut tx, &response).await;
-    if request["method"] == "stop" {
+    if is_stop {
         stop.notify_one();
     }
 }

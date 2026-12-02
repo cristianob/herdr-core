@@ -78,6 +78,28 @@ async fn rapid_hint_updates_coalesce_to_the_newest_address_on_flush() {
     // A second flush with no new hints does not wake subscribers again.
     shared.flush_hints();
     assert!(!updates.has_changed().unwrap());
+
+    // Subsequent churn from the same member is held until HINT_MIN_INTERVAL elapses, then publishes the newest value.
+    let (mut client2, mut server2) = tokio::io::duplex(4096);
+    let runner2 = {
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let _ = shared.announce_hints(desk_key, true, &mut server2).await;
+        })
+    };
+    let a5: Vec<SocketAddr> = vec!["10.0.0.1:1005".parse().unwrap()];
+    let a6: Vec<SocketAddr> = vec!["10.0.0.1:1006".parse().unwrap()];
+    book::write(&mut client2, &a5).await.unwrap();
+    book::write(&mut client2, &a6).await.unwrap();
+    drop(client2);
+    let _ = runner2.await;
+    let t0 = tokio::time::Instant::now();
+    shared.flush_hints_at(t0 + Duration::from_secs(1));
+    assert!(!updates.has_changed().unwrap(), "churn within HINT_MIN_INTERVAL must not fan out");
+    assert_eq!(shared.hints.lock().unwrap().get(&desk_key), Some(&a4));
+    shared.flush_hints_at(t0 + state::HINT_MIN_INTERVAL + Duration::from_secs(1));
+    updates.changed().await.unwrap();
+    assert_eq!(shared.hints.lock().unwrap().get(&desk_key), Some(&a6));
 }
 
 #[test]
