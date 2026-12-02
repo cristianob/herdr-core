@@ -34,6 +34,8 @@ struct ReplyStart {
     draft_ended: bool,
 }
 
+type HeldSegment = (Option<(usize, u32)>, Vec<u8>);
+
 /// A person's typing, as it affects agent input to one terminal.
 #[derive(Default)]
 pub struct Gate {
@@ -41,7 +43,7 @@ pub struct Gate {
     /// An agent's input is going in right now: viewer input waits, tagged by source
     /// `(conn_ptr, channel)` so a detached/revoked viewer's held bytes can be dropped.
     busy: bool,
-    held: Vec<(Option<(usize, u32)>, Vec<u8>)>,
+    held: Vec<HeldSegment>,
     held_human: bool,
     draft: usize,
     pasting: bool,
@@ -317,7 +319,7 @@ impl Gate {
         if self.busy {
             self.held_human |= human && !bytes.is_empty();
             if !bytes.is_empty() {
-                let src = viewer.map(|(c, ch)| (Arc::as_ptr(c) as usize, ch));
+                let src = if human { viewer.map(|(c, ch)| (Arc::as_ptr(c) as usize, ch)) } else { None };
                 if let Some((last_src, buf)) = self.held.last_mut()
                     && *last_src == src
                 {
