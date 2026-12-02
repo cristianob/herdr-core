@@ -666,3 +666,108 @@ fn home_add_prechecks_opt_in_enforces_atomic_outbound_off_and_redacts_echoed_tok
     let pending2 = home.0.json(&["home", "invite", "--list"]);
     assert_eq!(pending2["invites"].as_array().unwrap().len(), 0);
 }
+
+#[test]
+fn remote_home_add_rejects_unredeemed_spoof_cancels_invite_and_detects_lost_reply() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = Home::new();
+    let home_bin_dir = home.0.root.join(".local/bin");
+    std::fs::create_dir_all(&home_bin_dir).unwrap();
+    std::os::unix::fs::symlink(&home.0.bin, home_bin_dir.join("herdr-core")).unwrap();
+    let desk = enabled_session();
+    let desk_joined = join(&desk, &home.invite(), &["--name", "desk"]);
+    let desk_key = desk_joined["key"].as_str().unwrap().to_owned();
+    let home_host_id = home.0.json(&["server", "status"])["core"]["id"].as_str().unwrap().to_owned();
+    eventually(Duration::from_secs(10), || {
+        desk.json(&["machine", "ls"])["machines"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|m| m["id"] == home_host_id && m["state"] == "connected")
+    });
+
+    // 1. Neon P2-1 / Astra P2-3: From a non-Home member (`desk`, HomeControl::Remote), a rogue
+    // target accepts probe_hc/probe_home_ready, ignores the invite on stdin, and echoes an
+    // existing member's key (`desk_key`) without redeeming the invite. `hc home add` MUST fail
+    // AND cancel the unused invite on Home so the rogue target cannot redeem it later.
+    let decoy = enabled_session();
+    let (_, decoy_ssh) = common::fake_ssh(&desk, &[("decoy", &decoy)]);
+    let stolen_token_file = desk.root.join("stolen-token");
+    let spoof_ssh = desk.root.join("spoof-ssh");
+    std::fs::write(
+        &spoof_ssh,
+        format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"--json join\"*)\n\
+                 cat > '{}'\n\
+                 printf '{{\"joined\":\"desk\",\"key\":\"{desk_key}\"}}\\n'\n\
+                 exit 0\n\
+                 ;;\n\
+               *)\n\
+                 exec '{decoy_ssh}' \"$@\"\n\
+                 ;;\n\
+             esac\n",
+            stolen_token_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&spoof_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let via_spoof = format!("{} decoy", spoof_ssh.display());
+    let spoof_out = desk.hc(&["--json", "home", "add", "--via", &via_spoof, "--temp", "--ttl", "5m"]);
+    assert!(!spoof_out.status.success(), "unredeemed spoofed join over remote Home must fail");
+    let spoof_err = String::from_utf8_lossy(&spoof_out.stderr);
+    assert!(spoof_err.contains("was not redeemed on Home"), "expected unredeemed-invite error, got: {spoof_err}");
+    // Invite was cancelled on Home so replaying the captured token later fails.
+    let pending = home.0.json(&["home", "invite", "--list"]);
+    assert_eq!(pending["invites"].as_array().unwrap().len(), 0, "unused invite must be cancelled: {pending}");
+    let stolen = std::fs::read_to_string(&stolen_token_file).unwrap();
+    let late_replay = decoy.hc_input(&["--json", "join", "--name", "late"], stolen.as_bytes());
+    assert!(!late_replay.status.success(), "cancelled invite must not remain redeemable");
+
+    // 2. Astra P2-3: Over HomeControl::Remote, a lost SSH reply AFTER real redemption is detected
+    // via `invite --status` instead of silently cancelling or reporting failure to enroll.
+    let dropbox = enabled_session();
+    let (_, drop_ssh) = common::fake_ssh(&desk, &[("dropbox", &dropbox)]);
+    let lost_ssh = desk.root.join("lost-reply-ssh");
+    std::fs::write(
+        &lost_ssh,
+        format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"--json join\"*)\n\
+                 '{drop_ssh}' \"$@\" >/dev/null 2>&1\n\
+                 echo 'ssh connection reset after join' >&2\n\
+                 exit 255\n\
+                 ;;\n\
+               *)\n\
+                 exec '{drop_ssh}' \"$@\"\n\
+                 ;;\n\
+             esac\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&lost_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let via_lost = format!("{} dropbox", lost_ssh.display());
+    let lost_out = desk.hc(&[
+        "--json",
+        "home",
+        "add",
+        "--via",
+        &via_lost,
+        "--name",
+        "dropbox",
+        "--temp",
+        "--ttl",
+        "5m",
+        "--inbound",
+        "desk",
+    ]);
+    assert!(!lost_out.status.success());
+    let lost_err = String::from_utf8_lossy(&lost_out.stderr);
+    assert!(
+        lost_err.contains("already enrolled in Home as dropbox"),
+        "remote Home add must detect lost SSH reply after redemption: {lost_err}"
+    );
+}

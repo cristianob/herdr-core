@@ -98,12 +98,40 @@ fn is_definitive_shell_missing(err: &crate::rpc::RpcError) -> bool {
             || lower.contains("os error 2"))
 }
 
+fn validate_inbound_selectors(selectors: &[String]) -> io::Result<()> {
+    for selector in selectors {
+        if selector == "everyone"
+            || selector == "nobody"
+            || crate::addr::check_name(selector).is_ok()
+            || selector.parse::<iroh::EndpointId>().is_ok()
+        {
+            continue;
+        }
+        return Err(error(format!(
+            "invalid --inbound selector {selector:?}; use everyone, nobody, a member name, or a member key"
+        )));
+    }
+    Ok(())
+}
+
 fn windows_cmd_quote(arg: &str) -> String {
     if arg.is_empty() || arg.contains([' ', '\t', '"', '&', '|', '<', '>', '^']) {
         format!("\"{}\"", arg.replace('"', "\"\""))
     } else {
         arg.to_owned()
     }
+}
+
+/// Builds the 5-argument `cmd.exe /d /s /c <script>` shape recognized by `platform::is_shell_line`
+/// on Windows so `machine.exec` passes the script raw without MSVC CRT argument quoting.
+fn build_windows_home_exec_argv(hc_args: &[String]) -> Vec<String> {
+    let joined = hc_args.iter().map(|a| windows_cmd_quote(a)).collect::<Vec<_>>().join(" ");
+    let script = format!(
+        "if exist \"%LOCALAPPDATA%\\Programs\\herdr-core\\herdr-core.exe\" (\"%LOCALAPPDATA%\\Programs\\herdr-core\\herdr-core.exe\" {joined}) \
+         else if exist \"%LOCALAPPDATA%\\herdr\\herdr-core.exe\" (\"%LOCALAPPDATA%\\herdr\\herdr-core.exe\" {joined}) \
+         else (herdr-core {joined})"
+    );
+    vec!["cmd.exe".into(), "/d".into(), "/s".into(), "/c".into(), script]
 }
 
 fn exec_on_home(paths: &Paths, host_machine: &str, hc_args: &[String]) -> io::Result<Value> {
@@ -128,22 +156,15 @@ fn exec_on_home(paths: &Paths, host_machine: &str, hc_args: &[String]) -> io::Re
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default()
     };
-    let run_windows = || -> io::Result<Value> {
-        let joined = hc_args.iter().map(|a| windows_cmd_quote(a)).collect::<Vec<_>>().join(" ");
-        let script = format!(
-            "if exist \"%LOCALAPPDATA%\\Programs\\herdr-core\\herdr-core.exe\" (\"%LOCALAPPDATA%\\Programs\\herdr-core\\herdr-core.exe\" {joined}) \
-             else if exist \"%LOCALAPPDATA%\\herdr\\herdr-core.exe\" (\"%LOCALAPPDATA%\\herdr\\herdr-core.exe\" {joined}) \
-             else (herdr-core {joined})"
-        );
-        run(vec!["cmd".into(), "/d".into(), "/c".into(), script]).map_err(|e| error(e.message))
-    };
+    let run_windows =
+        || -> io::Result<Value> { run(build_windows_home_exec_argv(hc_args)).map_err(|e| error(e.message)) };
     let res = match run(unix_argv) {
         Ok(res) if res["code"] == 0 => res,
         Ok(res) => {
             let stderr = decode(&res["stderr"]);
-            if (res["code"] == 127 && !stderr.contains("hc: command not found"))
-                || stderr.contains("is not recognized")
-                || stderr.contains("CommandNotFoundException")
+            let code = res["code"].as_i64().and_then(|c| i32::try_from(c).ok());
+            if (code == Some(127) && !stderr.contains("hc: command not found") && !stderr.contains("{\"error\":"))
+                || machines::looks_like_windows_shell_error(code, &stderr)
             {
                 run_windows()?
             } else {
@@ -188,7 +209,7 @@ fn mint_invite(
     control: &HomeControl,
     args: &HomeAddArgs,
 ) -> io::Result<MintedInvite> {
-    let want_outbound_off = args.temp || matches!(args.outbound, Some(Outbound::Off));
+    let explicit_outbound_off = !args.temp && matches!(args.outbound, Some(Outbound::Off));
     let reply = match control {
         HomeControl::Local => invoke_invite(
             location,
@@ -199,6 +220,7 @@ fn mint_invite(
                 outbound: args.outbound,
                 list: false,
                 cancel: None,
+                status: None,
             },
         )?,
         HomeControl::Remote { host_machine, .. } => {
@@ -236,13 +258,16 @@ fn mint_invite(
             "remote Home returned an invitation for a different Home identity; refusing to enroll the target",
         ));
     }
-    if want_outbound_off && reply["outbound_off"] != true {
-        let hash: String = book::hash(&decoded.token).iter().map(|b| format!("{b:02x}")).collect();
-        let _ = cancel_unused_invite(location, paths, control, &hash[..hash.len().min(16)]);
-        return Err(error("Home service did not confirm --outbound off on the invitation; update the Home service"));
-    }
     let hash: String = book::hash(&decoded.token).iter().map(|b| format!("{b:02x}")).collect();
-    Ok(MintedInvite { token, id: hash[..hash.len().min(16)].to_owned() })
+    let id = hash[..hash.len().min(16)].to_owned();
+    if explicit_outbound_off && reply["outbound_off"] != true {
+        let base = "Home service did not confirm --outbound off on the invitation; update the Home service";
+        return Err(match cancel_unused_invite(location, paths, control, &id) {
+            Ok(()) => error(base),
+            Err(cancel_err) => error(format!("{base}; also failed to cancel unused invitation {id}: {cancel_err}")),
+        });
+    }
+    Ok(MintedInvite { token, id })
 }
 
 fn cancel_unused_invite(location: &Location, paths: &Paths, control: &HomeControl, prefix: &str) -> io::Result<()> {
@@ -264,14 +289,167 @@ fn cancel_unused_invite(location: &Location, paths: &Paths, control: &HomeContro
     Ok(())
 }
 
-fn check_invite_status(location: &Location, paths: &Paths, control: &HomeControl, invite_id: &str) -> Option<Value> {
-    match control {
-        HomeControl::Local => manage(location, json!({"method": "invite_status", "id": invite_id})).ok(),
-        HomeControl::Remote { host_machine, .. } => {
-            // Remote Home verification via `home ls` when direct invite_status is not exposed as a CLI subcommand.
-            exec_on_home(paths, host_machine, &["--json".into(), "home".into(), "ls".into()]).ok()
+fn check_invite_status(
+    location: &Location,
+    paths: &Paths,
+    control: &HomeControl,
+    invite_id: &str,
+) -> io::Result<Value> {
+    let out = match control {
+        HomeControl::Local => manage(location, json!({"method": "invite_status", "id": invite_id}))?,
+        HomeControl::Remote { host_machine, .. } => exec_on_home(
+            paths,
+            host_machine,
+            &["--json".into(), "home".into(), "invite".into(), "--status".into(), invite_id.to_owned()],
+        )?,
+    };
+    if !out["used"].is_boolean() {
+        return Err(error("Home service returned an unexpected invitation status (update the Home service)"));
+    }
+    Ok(out)
+}
+
+fn verify_enrolled_policy(status: &Value, args: &HomeAddArgs, target: &str) -> io::Result<(String, String, bool)> {
+    let member = status.get("member").filter(|v| v.is_object()).ok_or_else(|| {
+        error(format!("{target} redeemed the invitation, but Home has no member record; check `hc home ls`"))
+    })?;
+    let actual_name = member["name"]
+        .as_str()
+        .filter(|s| crate::addr::check_name(s).is_ok())
+        .ok_or_else(|| error(format!("{target} enrolled with an invalid member name on Home; check `hc home ls`")))?
+        .to_owned();
+    let actual_key = status["key"]
+        .as_str()
+        .filter(|k| k.parse::<iroh::EndpointId>().is_ok())
+        .ok_or_else(|| error(format!("{target} enrolled with an invalid member key on Home; check `hc home ls`")))?
+        .to_owned();
+    let policy: book::Policy = if member["policy"].is_null() {
+        book::Policy::default()
+    } else {
+        serde_json::from_value(member["policy"].clone()).map_err(|_| {
+            error(format!("{target} enrolled as {actual_name} with an unreadable policy; check `hc home ls`"))
+        })?
+    };
+    let want_outbound_off = args.temp || matches!(args.outbound, Some(Outbound::Off));
+    if want_outbound_off && !policy.outbound_off {
+        return Err(error(format!("{target} enrolled as {actual_name} without outbound off; check `hc home ls`")));
+    }
+    if args.temp && policy.expires_at.is_none() {
+        return Err(error(format!("{target} enrolled as {actual_name} without temporary expiry; check `hc home ls`")));
+    }
+    if !args.temp && policy.expires_at.is_some() {
+        return Err(error(format!(
+            "{target} enrolled as {actual_name} with unexpected temporary expiry; check `hc home ls`"
+        )));
+    }
+    if let Some(expected_val) = status.get("expected_inbound").filter(|v| !v.is_null()) {
+        let expected: book::Inbound = serde_json::from_value(expected_val.clone()).map_err(|_| {
+            error(format!(
+                "{target} enrolled as {actual_name} with unreadable expected inbound policy; check `hc home ls`"
+            ))
+        })?;
+        if policy.inbound != expected {
+            return Err(error(format!(
+                "{target} enrolled as {actual_name} with an unexpected inbound policy; check `hc home ls`"
+            )));
         }
     }
+    let inbound_matches_args = match args.inbound.as_slice() {
+        [] => policy.inbound == book::Inbound::Everyone,
+        [one] if one == "everyone" => policy.inbound == book::Inbound::Everyone,
+        [one] if one == "nobody" => policy.inbound == book::Inbound::Nobody,
+        selected => matches!(&policy.inbound, book::Inbound::Selected(keys) if !keys.is_empty()
+            && selected.iter().filter_map(|s| s.parse::<iroh::EndpointId>().ok()).all(|k| keys.contains(&k))),
+    };
+    if !inbound_matches_args {
+        return Err(error(format!(
+            "{target} enrolled as {actual_name} without the requested --inbound policy; check `hc home ls`"
+        )));
+    }
+    Ok((actual_name, actual_key, policy.outbound_off))
+}
+
+fn finish_add(
+    location: &Location,
+    paths: &Paths,
+    control: &HomeControl,
+    args: &HomeAddArgs,
+    target: &str,
+    reach: Reach<'_>,
+    minted: &MintedInvite,
+) -> io::Result<Value> {
+    let joined = match machines::join_over_ssh(
+        paths,
+        reach,
+        args.session.as_deref(),
+        args.name.as_deref(),
+        &minted.token,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            let remote_err = format_remote_err(target, err);
+            // Distinguish a failed redemption from a lost/errored SSH reply after enrollment
+            // for both local and remote Home control.
+            if let Ok(status) = check_invite_status(location, paths, control, &minted.id)
+                && status["used"] == true
+            {
+                return match verify_enrolled_policy(&status, args, target) {
+                    Ok((name, key, _)) => Err(error(format!(
+                        "{target} already enrolled in Home as {name} (key {key}), but the SSH command failed afterward: {remote_err}"
+                    ))),
+                    Err(policy_err) => Err(error(format!("{policy_err}; SSH command also failed: {remote_err}"))),
+                };
+            }
+            if let Err(cancel_err) = cancel_unused_invite(location, paths, control, &minted.id) {
+                return Err(error(format!(
+                    "{remote_err}; also failed to cancel unused invitation {}: {cancel_err}",
+                    minted.id
+                )));
+            }
+            return Err(remote_err);
+        }
+    };
+    let claimed_key = joined["key"].as_str().unwrap_or_default().to_owned();
+
+    // Confirm redemption and full policy strictly against the Home's authoritative status.
+    // Never fall back to untrusted target stdout if Home cannot confirm redemption.
+    let status = match check_invite_status(location, paths, control, &minted.id) {
+        Ok(status) => status,
+        Err(status_err) => {
+            return Err(error(format!(
+                "{target} reported joining, but Home could not confirm invitation {} ({status_err}); check `hc home ls` and run `hc home invite --cancel {}` if unused",
+                minted.id, minted.id
+            )));
+        }
+    };
+    if status["used"] != true {
+        let base = format!("{target} reported joining, but invitation {} was not redeemed on Home", minted.id);
+        return Err(match cancel_unused_invite(location, paths, control, &minted.id) {
+            Ok(()) => error(base),
+            Err(cancel_err) => {
+                error(format!("{base}; also failed to cancel unused invitation {}: {cancel_err}", minted.id))
+            }
+        });
+    }
+    if status["key"].as_str() != Some(claimed_key.as_str()) {
+        return Err(error(format!(
+            "{target} reported a different key than Home's redemption record for invitation {}; check `hc home ls`",
+            minted.id
+        )));
+    }
+    let (name, key, outbound_off) = verify_enrolled_policy(&status, args, target)?;
+
+    let mut out = json!({
+        "added": name,
+        "key": key,
+        "target": target,
+        "temp": args.temp,
+        "outbound": if outbound_off { "off" } else { "on" },
+    });
+    if let Some(ttl) = args.ttl {
+        out["ttl"] = ttl.into();
+    }
+    Ok(out)
 }
 
 pub(super) fn run(location: &Location, args: HomeAddArgs) -> io::Result<Value> {
@@ -281,6 +459,7 @@ pub(super) fn run(location: &Location, args: HomeAddArgs) -> io::Result<Value> {
     if args.temp && matches!(args.outbound, Some(Outbound::On)) {
         return Err(error("sandboxes cannot open terminals on other machines"));
     }
+    validate_inbound_selectors(&args.inbound)?;
     if let Some(name) = &args.name {
         crate::addr::check_name(name).map_err(|e| error(e.message))?;
     }
@@ -319,89 +498,101 @@ pub(super) fn run(location: &Location, args: HomeAddArgs) -> io::Result<Value> {
     // Verify Home support and explicit opt-in on the target BEFORE minting any invitation.
     machines::probe_home_ready(&paths, reach, args.session.as_deref()).map_err(|e| format_remote_err(&target, e))?;
 
-    let want_outbound_off = args.temp || matches!(args.outbound, Some(Outbound::Off));
     let minted = mint_invite(location, &paths, &control, &args)?;
-    let joined = match machines::join_over_ssh(
-        &paths,
-        reach,
-        args.session.as_deref(),
-        args.name.as_deref(),
-        &minted.token,
-    ) {
-        Ok(res) => res,
-        Err(err) => {
-            let remote_err = format_remote_err(&target, err);
-            // Distinguish a failed redemption from a lost/errored SSH reply after enrollment.
-            if let HomeControl::Local = control
-                && let Some(status) = check_invite_status(location, &paths, &control, &minted.id)
-                && status["used"] == true
-            {
-                let name = status["member"]["name"].as_str().unwrap_or("?");
-                let key = status["key"].as_str().unwrap_or("?");
-                return Err(error(format!(
-                    "{target} already enrolled in Home as {name} (key {key}), but the SSH command failed afterward: {remote_err}"
-                )));
-            }
-            if let Err(cancel_err) = cancel_unused_invite(location, &paths, &control, &minted.id) {
-                return Err(error(format!(
-                    "{remote_err}; also failed to cancel unused invitation {}: {cancel_err}",
-                    minted.id
-                )));
-            }
-            return Err(remote_err);
-        }
-    };
-    let claimed_name = joined["joined"].as_str().unwrap_or_default().to_owned();
-    let claimed_key = joined["key"].as_str().unwrap_or_default().to_owned();
+    finish_add(location, &paths, &control, &args, &target, reach, &minted)
+        .map_err(|e| error(machines::redact_invite_secret(&e.to_string(), &minted.token)))
+}
 
-    // Confirm the redeemed member and its policy against the Home's authoritative state.
-    let (name, key, outbound_off) = match (&control, check_invite_status(location, &paths, &control, &minted.id)) {
-        (HomeControl::Local, Some(status)) => {
-            if status["used"] != true || status["key"].as_str() != Some(claimed_key.as_str()) {
-                return Err(error(format!(
-                    "{target} reported joining as {claimed_name} ({claimed_key}), which does not match Home's redemption record"
-                )));
-            }
-            let member = &status["member"];
-            let actual_name = member["name"].as_str().unwrap_or(&claimed_name).to_owned();
-            let actual_outbound_off = member["policy"]["outbound_off"].as_bool().unwrap_or(false);
-            if want_outbound_off && !actual_outbound_off {
-                return Err(error(format!(
-                    "{target} enrolled as {actual_name} without outbound off; check `hc home ls`"
-                )));
-            }
-            (actual_name, claimed_key, actual_outbound_off)
-        }
-        (HomeControl::Remote { .. }, Some(ls)) => {
-            let member = ls["members"]
-                .as_array()
-                .and_then(|arr| arr.iter().find(|m| m["key"].as_str() == Some(claimed_key.as_str())));
-            let Some(member) = member else {
-                return Err(error(format!(
-                    "{target} reported joining as {claimed_name} ({claimed_key}), but that key is not enrolled in Home"
-                )));
-            };
-            let actual_name = member["name"].as_str().unwrap_or(&claimed_name).to_owned();
-            let actual_outbound_off = member["policy"]["outbound_off"].as_bool().unwrap_or(false);
-            if want_outbound_off && !actual_outbound_off {
-                return Err(error(format!(
-                    "{target} enrolled as {actual_name} without outbound off; check `hc home ls`"
-                )));
-            }
-            (actual_name, claimed_key, actual_outbound_off)
-        }
-        _ => (claimed_name, claimed_key, want_outbound_off),
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::SecretKey;
 
-    let mut out = json!({
-        "added": name,
-        "key": key,
-        "target": target,
-        "temp": args.temp,
-        "outbound": if outbound_off { "off" } else { "on" },
-    });
-    if let Some(ttl) = args.ttl {
-        out["ttl"] = ttl.into();
+    fn sample_args() -> HomeAddArgs {
+        HomeAddArgs {
+            target: Some("box1".into()),
+            via: None,
+            name: None,
+            install: false,
+            session: None,
+            temp: false,
+            ttl: None,
+            inbound: Vec::new(),
+            outbound: None,
+        }
     }
-    Ok(out)
+
+    #[test]
+    fn inbound_selector_validation_rejects_shell_metacharacters_and_accepts_valid_values() {
+        let key = SecretKey::generate().public().to_string();
+        assert!(validate_inbound_selectors(&[]).is_ok());
+        assert!(validate_inbound_selectors(&["everyone".into()]).is_ok());
+        assert!(validate_inbound_selectors(&["nobody".into()]).is_ok());
+        assert!(validate_inbound_selectors(&["desk".into(), key]).is_ok());
+        for bad in ["desk & calc", "desk%PATH%", "desk;id", "desk\"x", "", "t7", "UPPER"] {
+            assert!(validate_inbound_selectors(&[bad.into()]).is_err(), "selector {bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn windows_home_exec_uses_five_arg_cmd_shell_line_shape() {
+        let argv = build_windows_home_exec_argv(&[
+            "--json".into(),
+            "home".into(),
+            "invite".into(),
+            "--status".into(),
+            "abcd".into(),
+        ]);
+        assert_eq!(argv.len(), 5, "must match platform::is_shell_line 5-arg form: {argv:?}");
+        assert_eq!(&argv[..4], ["cmd.exe", "/d", "/s", "/c"]);
+        assert!(argv[4].contains("--json home invite --status abcd"), "{}", argv[4]);
+    }
+
+    #[test]
+    fn verify_enrolled_policy_checks_outbound_expiry_and_inbound() {
+        let key = SecretKey::generate().public();
+        let owner = SecretKey::generate().public();
+        let mut args = sample_args();
+        args.temp = true;
+        args.ttl = Some(300);
+        args.inbound = vec![owner.to_string()];
+
+        let ok_status = json!({
+            "used": true,
+            "key": key,
+            "expected_inbound": {"selected": [owner]},
+            "member": {
+                "key": key,
+                "name": "box1",
+                "policy": {
+                    "inbound": {"selected": [owner]},
+                    "outbound_off": true,
+                    "expires_at": 1_900_000_000u64,
+                }
+            }
+        });
+        let (name, got_key, out_off) = verify_enrolled_policy(&ok_status, &args, "box1").unwrap();
+        assert_eq!(name, "box1");
+        assert_eq!(got_key, key.to_string());
+        assert!(out_off);
+
+        // Missing temporary expiry is rejected for --temp.
+        let mut no_expiry = ok_status.clone();
+        no_expiry["member"]["policy"]["expires_at"] = Value::Null;
+        assert!(verify_enrolled_policy(&no_expiry, &args, "box1").is_err());
+
+        // Unexpected outbound_off = false is rejected.
+        let mut out_on = ok_status.clone();
+        out_on["member"]["policy"]["outbound_off"] = false.into();
+        assert!(verify_enrolled_policy(&out_on, &args, "box1").is_err());
+
+        // Inbound mismatch (everyone instead of selected owner) is rejected.
+        let mut wrong_in = ok_status.clone();
+        wrong_in["member"]["policy"]["inbound"] = "everyone".into();
+        assert!(verify_enrolled_policy(&wrong_in, &args, "box1").is_err());
+
+        // Non-temp add rejects unexpected temporary expiry.
+        let non_temp = sample_args();
+        assert!(verify_enrolled_policy(&ok_status, &non_temp, "box1").is_err());
+    }
 }

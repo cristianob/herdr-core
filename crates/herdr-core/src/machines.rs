@@ -255,7 +255,7 @@ pub fn fetch_home_invite(paths: &crate::paths::Paths, raw_target: &str) -> std::
     parse_ssh_invite_output(raw_target, &stdout)
 }
 
-fn looks_like_windows_shell_error(code: Option<i32>, stderr: &str) -> bool {
+pub(crate) fn looks_like_windows_shell_error(code: Option<i32>, stderr: &str) -> bool {
     code != Some(255)
         && !stderr.contains("hc: command not found")
         && !stderr.contains("{\"error\":")
@@ -360,7 +360,7 @@ fn run_with_windows_fallback(
 }
 
 fn build_windows_hc_cmd(session: Option<&str>, args: &str) -> String {
-    let env_prefix = session.map(|s| format!("set \"HC_SESSION={s}\" && ")).unwrap_or_default();
+    let env_prefix = session.map(|s| format!("set HC_SESSION={s}&& ")).unwrap_or_default();
     format!("cmd /d /c \"{env_prefix}if exist {WINDOWS_HC} ({WINDOWS_HC} {args}) else (herdr-core {args})\"")
 }
 
@@ -460,6 +460,11 @@ fn redact_secret(text: &str, token: &str, inner_token: Option<&str>) -> String {
     out
 }
 
+pub(crate) fn redact_invite_secret(text: &str, token: &str) -> String {
+    let inner = crate::home::invite_secret(token);
+    redact_secret(text, token, inner.as_deref())
+}
+
 /// Runs `hc --json join` on a remote target over SSH or `--via`, passing the invite
 /// token strictly via stdin (never argv or environment). Redacts the invite secret
 /// from any remote error output and validates the returned member name and key.
@@ -497,7 +502,7 @@ pub fn join_over_ssh(
                 let mut rpc = parse_cli_error(err);
                 rpc.message = redact(&rpc.message);
                 rpc.hint = redact(&rpc.hint);
-                if !rpc.message.contains(to.target) {
+                if !rpc.message.starts_with(&format!("{}: ", to.target)) {
                     rpc.message = format!("{}: {}", to.target, rpc.message);
                 }
                 return Err(rpc);
@@ -509,7 +514,7 @@ pub fn join_over_ssh(
     let stdout = String::from_utf8_lossy(&out.stdout);
     for line in stdout.lines().rev() {
         if let Ok(val) = serde_json::from_str::<Value>(line.trim())
-            && val["joined"].as_str().is_some_and(|s| !s.is_empty())
+            && val["joined"].as_str().is_some_and(|s| check_name(s).is_ok())
             && val["key"].as_str().is_some_and(|k| k.parse::<iroh::EndpointId>().is_ok())
         {
             return Ok(val);
@@ -1041,7 +1046,8 @@ mod tests {
     #[test]
     fn windows_join_uses_hc_session_env_and_redacts_invite_secrets() {
         let win = build_windows_hc_cmd(Some("work"), "--json join --name box1");
-        assert!(win.contains("set \"HC_SESSION=work\" && "), "{win}");
+        assert!(win.contains("set HC_SESSION=work&& "), "{win}");
+        assert_eq!(win.matches('"').count(), 2, "must have only outer quotes for PowerShell compatibility: {win}");
         assert!(!win.contains("--session"), "hc join has no --session flag: {win}");
         assert!(win.contains("--json join --name box1"), "{win}");
 

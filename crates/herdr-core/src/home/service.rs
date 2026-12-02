@@ -141,6 +141,10 @@ pub struct InviteArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     #[serde(default)]
     pub(super) cancel: Option<String>,
+    /// Query whether a specific invitation id prefix was redeemed (internal, used by `hc home add`).
+    #[arg(long, hide = true, value_name = "ID", conflicts_with_all = ["temp", "ttl", "inbound", "outbound", "list", "cancel"])]
+    #[serde(default)]
+    pub(super) status: Option<String>,
 }
 
 impl InviteArgs {
@@ -239,6 +243,13 @@ fn invoke_invite(location: &Location, args: InviteArgs) -> io::Result<Value> {
         let out = manage(location, json!({"method": "invite_cancel", "prefix": prefix}))?;
         if !out["cancelled"].is_u64() {
             return Err(error("Home returned an unexpected response to --cancel (update the Home service)"));
+        }
+        return Ok(out);
+    }
+    if let Some(id) = args.status {
+        let out = manage(location, json!({"method": "invite_status", "id": id}))?;
+        if !out["used"].is_boolean() {
+            return Err(error("Home returned an unexpected response to --status (update the Home service)"));
         }
         return Ok(out);
     }

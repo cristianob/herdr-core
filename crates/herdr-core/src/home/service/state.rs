@@ -438,7 +438,14 @@ impl Shared {
         };
         if let Some(key) = redemption.used_by {
             let member = state.book.members.get(&key);
-            Ok(json!({"used": true, "key": key, "member": member}))
+            Ok(json!({
+                "used": true,
+                "key": key,
+                "member": member,
+                "expected_inbound": &redemption.inbound,
+                "expected_outbound_off": redemption.outbound_off,
+                "expected_temp": redemption.ttl.is_some(),
+            }))
         } else {
             Ok(json!({"used": false, "expired": redemption.deadline <= clock()}))
         }
