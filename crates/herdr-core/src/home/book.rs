@@ -12,6 +12,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(super) const MAX_BOOK: usize = 512 * 1024;
 pub(super) const MAX_SIGNED_BOOK: usize = 384 * 1024;
+/// Extra headroom reserved strictly for permission-narrowing updates (e.g. setting outbound off
+/// on a default member) so security withdrawals still fit within `MAX_BOOK`.
+pub(super) const MAX_SIGNED_BOOK_HARD: usize = 408 * 1024;
 pub(super) const MAX_SNAPSHOT_HINTS: usize = 96 * 1024;
 pub(super) const MAX_JOIN: usize = 4096;
 pub(super) const VERSION_MISMATCH: &str = "this needs a newer Herdr, run hc update";
@@ -127,6 +130,7 @@ impl HomeAddr {
     }
 
     pub fn allows_ip(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
         !self.relay_off || super::net::tailnet(ip) || (self.loopback() && ip.is_loopback())
     }
 
@@ -134,7 +138,7 @@ impl HomeAddr {
         if addr.port() == 0 {
             return false;
         }
-        let ip = addr.ip();
+        let ip = addr.ip().to_canonical();
         if ip.is_unspecified() || ip.is_multicast() {
             return false;
         }
@@ -757,6 +761,12 @@ mod tests {
         assert!(!public.valid_hint("[fe80::1]:5555".parse().unwrap()));
         assert!(!public.valid_hint("224.0.0.1:5555".parse().unwrap()));
         assert!(!public.valid_hint("255.255.255.255:5555".parse().unwrap()));
+        // P2-2: IPv4-mapped IPv6 addresses must be canonicalized before scope checks.
+        assert!(!public.valid_hint("[::ffff:127.0.0.1]:5555".parse().unwrap()));
+        assert!(!public.valid_hint("[::ffff:169.254.169.254]:80".parse().unwrap()));
+        assert!(!public.valid_hint("[::ffff:0.0.0.0]:5555".parse().unwrap()));
+        assert!(!public.valid_hint("[::ffff:224.0.0.1]:5555".parse().unwrap()));
+        assert!(!public.valid_hint("[::ffff:255.255.255.255]:5555".parse().unwrap()));
 
         let local = HomeAddr { server: Server::new("127.0.0.1".into(), 8443).unwrap(), ..public };
         assert!(local.valid_hint("127.0.0.1:5555".parse().unwrap()));

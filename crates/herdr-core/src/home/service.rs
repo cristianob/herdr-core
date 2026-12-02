@@ -129,6 +129,10 @@ pub struct InviteArgs {
     /// Who can open terminals here: everyone, nobody, or comma-separated members.
     #[arg(long, value_delimiter = ',', conflicts_with_all = ["list", "cancel"])]
     pub(super) inbound: Vec<String>,
+    /// Whether the enrolled member can open, read, or control terminals on other machines.
+    #[arg(long, conflicts_with_all = ["list", "cancel"])]
+    #[serde(default)]
+    pub(super) outbound: Option<Outbound>,
     /// List pending unused invitations without printing their secret codes.
     #[arg(long, conflicts_with = "cancel")]
     #[serde(default)]
@@ -141,7 +145,7 @@ pub struct InviteArgs {
 
 impl InviteArgs {
     pub(crate) fn is_restricted(&self) -> bool {
-        self.temp || !self.inbound.is_empty()
+        self.temp || !self.inbound.is_empty() || matches!(self.outbound, Some(Outbound::Off))
     }
 }
 
@@ -219,6 +223,33 @@ fn describe_addr(addr: &HomeAddr) -> String {
     if extras.is_empty() { addr.server.to_string() } else { format!("{} ({})", addr.server, extras.join(", ")) }
 }
 
+fn invoke_invite(location: &Location, args: InviteArgs) -> io::Result<Value> {
+    if args.list {
+        let out = manage(location, json!({"method": "invite_list"}))?;
+        if !out["invites"].is_array() {
+            return Err(error("Home returned an unexpected response to --list (update the Home service)"));
+        }
+        return Ok(out);
+    }
+    if let Some(prefix) = args.cancel {
+        let out = manage(location, json!({"method": "invite_cancel", "prefix": prefix}))?;
+        if !out["cancelled"].is_u64() {
+            return Err(error("Home returned an unexpected response to --cancel (update the Home service)"));
+        }
+        return Ok(out);
+    }
+    let want_outbound_off = args.temp || matches!(args.outbound, Some(Outbound::Off));
+    let method = if args.outbound.is_some() { "invite_with_policy" } else { "invite" };
+    let out = manage(location, json!({"method": method, "args": args}))?;
+    if !out["token"].is_string() {
+        return Err(error("Home returned an unexpected invitation response"));
+    }
+    if want_outbound_off && args.outbound.is_some() && out["outbound_off"] != true {
+        return Err(error("Home service does not support --outbound off on invitations; update the Home service"));
+    }
+    Ok(out)
+}
+
 pub fn run(cmd: HomeCmd) -> io::Result<Value> {
     let location = Location::new()?;
     let file = location.state.join("home.json");
@@ -244,7 +275,7 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
             result
         }
         HomeCmd::Ls => manage(&location, json!({"method": "ls"})),
-        HomeCmd::Invite(args) => manage(&location, json!({"method": "invite", "args": args})),
+        HomeCmd::Invite(args) => invoke_invite(&location, args),
         HomeCmd::Add(args) => add::run(&location, args),
         HomeCmd::Rm { member } => manage(&location, json!({"method": "rm", "member": member})),
         HomeCmd::Access { member, inbound, outbound } => {
@@ -510,7 +541,12 @@ async fn serve(location: Location, startup_failure: &Path) -> io::Result<()> {
             "Home state is older than this device's cached member list; refusing to start a restored backup (run `hc home leave` on this device, remove home.json, and create a fresh Home instead)",
         ));
     }
-    if state.sync_host() {
+    let mut save_state = state.sync_host();
+    if https::leaf_needs_migration(&state) || state.renewal_due() {
+        https::issue_leaf(&mut state)?;
+        save_state = true;
+    }
+    if save_state {
         state::save(&path, &state)?;
     }
     let addr = state.addr.clone();
@@ -599,10 +635,22 @@ async fn serve(location: Location, startup_failure: &Path) -> io::Result<()> {
             let mut https_errors = ErrorLogThrottle::new();
             let expiry = shared.expire_members(&relay);
             tokio::pin!(expiry);
-            let mut certificates = tokio::time::interval(Duration::from_secs(60));
+            let maintenance_task = tokio::spawn({
+                let (shared, leaf) = (shared.clone(), leaf.clone());
+                async move {
+                    let mut certificates = tokio::time::interval(Duration::from_secs(60));
+                    certificates.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        certificates.tick().await;
+                        if let Err(e) = shared.refresh_leaf(&leaf).await {
+                            eprintln!("Home: cannot renew its certificate: {e}");
+                        }
+                    }
+                }
+            });
             let mut hint_tick = tokio::time::interval(HINT_FLUSH_INTERVAL);
             hint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
+            let outcome = loop {
                 tokio::select! {
                     connection = endpoint.accept(), if tasks.len() < MAX_CONTROL_TASKS => {
                         let Some(connection) = connection else { break Err(error("Home endpoint closed")); };
@@ -642,13 +690,12 @@ async fn serve(location: Location, startup_failure: &Path) -> io::Result<()> {
                     Some(_) = https_tasks.join_next(), if !https_tasks.is_empty() => {},
                     _ = &mut expiry => unreachable!(),
                     _ = hint_tick.tick() => shared.flush_hints(),
-                    _ = certificates.tick() => {
-                        if let Err(e) = shared.refresh_leaf(&leaf).await { eprintln!("Home: cannot renew its certificate: {e}"); }
-                    },
                     _ = stop.notified() => break Ok(()),
                     _ = &mut term => break Ok(()),
                 }
-            }
+            };
+            maintenance_task.abort();
+            outcome
         }
     };
     control_task.abort();
@@ -671,33 +718,37 @@ async fn local_request(
     let result = tokio::task::spawn_blocking(move || {
         let wait_msg = shared.waiting.lock().unwrap_or_else(|p| p.into_inner()).clone();
         match request["method"].as_str() {
-            Some("invite") => {
+            Some("invite" | "invite_with_policy") => {
                 serde_json::from_value(request["args"].clone()).map_err(error).and_then(|args| shared.invite(args))
             }
+            Some("invite_list") => Ok(shared.list_invites()),
+            Some("invite_cancel") => shared.cancel_invites(request["prefix"].as_str().unwrap_or_default()),
+            Some("invite_status") => shared.invite_status(request["id"].as_str().unwrap_or_default()),
             Some("status") => {
-                let mut out = json!({"version": env!("CARGO_PKG_VERSION"), "listening": shared.lock().addr.server});
+                let snap = shared.read_snapshot();
+                let mut out = json!({"version": env!("CARGO_PKG_VERSION"), "listening": snap.addr.server});
                 if let Some(reason) = wait_msg {
                     out["waiting"] = reason.into();
                 }
                 Ok(out)
             }
             Some("ls") => {
-                let state = shared.lock();
+                let snap = shared.read_snapshot();
                 let online = shared.online.lock().unwrap_or_else(|p| p.into_inner());
-                let members: Vec<Value> = state
+                let members: Vec<Value> = snap
                     .book
                     .members
                     .values()
                     .map(|member| {
                         let mut entry = serde_json::to_value(member).unwrap_or_default();
                         entry["online"] = online.get(&member.key).is_some_and(|&n| n > 0).into();
-                        if let Some(names) = inbound_names(&state.book, &member.policy) {
+                        if let Some(names) = inbound_names(&snap.book, &member.policy) {
                             entry["inbound_names"] = json!(names);
                         }
                         entry
                     })
                     .collect();
-                let mut out = json!({"members": members, "recent_joins": state.recent_joins});
+                let mut out = json!({"members": members, "recent_joins": snap.recent_joins});
                 if let Some(reason) = wait_msg {
                     out["waiting"] = reason.into();
                 }
@@ -779,13 +830,7 @@ fn read_tty_invite(mut reader: impl io::BufRead) -> io::Result<Invite> {
             return Err(error("Home invitation is too large"));
         }
         let clean: String = input.chars().filter(|c| !c.is_whitespace()).collect();
-        if !clean.starts_with("herdr-home/") && !"herdr-home/".starts_with(&clean) {
-            break;
-        }
-        if clean.starts_with("herdr-home/")
-            && !clean.starts_with("herdr-home/0:")
-            && !"herdr-home/0:".starts_with(&clean)
-        {
+        if !clean.starts_with("herdr-home/0:") && !"herdr-home/0:".starts_with(&clean) {
             break;
         }
         if let Ok(invite) = Invite::decode(&input) {

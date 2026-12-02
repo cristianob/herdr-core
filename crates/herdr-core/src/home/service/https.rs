@@ -6,9 +6,11 @@ use hyper::body::{Bytes, Incoming};
 use hyper::{Method, Request, Response, StatusCode, service::Service};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use iroh_relay::http::{RELAY_PROBE_RELATIVE_PATH, RELAY_RELATIVE_PATH};
+use iroh_relay::quic::{ALPN_QUIC_ADDR_DISC, QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON};
 use iroh_relay::server::http_server::{BytesBody, Handlers, RelayService, RelayServiceWithNotify};
 use iroh_relay::server::streams::MaybeTlsStream;
-use iroh_relay::server::{ClientRateLimit, Metrics, QuicConfig, Server, ServerConfig};
+use iroh_relay::server::{ClientRateLimit, Metrics};
+use noq::crypto::rustls::QuicServerConfig;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::collections::HashMap;
@@ -22,16 +24,23 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 
 const JOIN_PATH: &str = "/join";
+pub(super) const PEER_IP_HEADER: &str = "x-herdr-peer-ip";
 const MAX_CONNS_PER_IP: usize = 8;
+const MAX_QAD_PER_IP: usize = 4;
+const MAX_QAD_TASKS: usize = 256;
 pub(super) const MAX_HTTPS_TASKS: usize = 1024;
 pub(super) const MAX_JOIN_INFLIGHT: usize = 64;
 const TLS_TIMEOUT: Duration = Duration::from_secs(2);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(2);
 const BODY_TIMEOUT: Duration = Duration::from_secs(2);
 const RELAY_AUTH_TIMEOUT: Duration = Duration::from_secs(4);
+const QAD_ESTABLISH_TIMEOUT: Duration = Duration::from_secs(2);
+const QAD_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+const QAD_MAX_LIFETIME: Duration = Duration::from_secs(15);
 const RELAY_BYTES_PER_SEC: u32 = 16 * 1024 * 1024;
 const RELAY_BURST_BYTES: u32 = 4 * 1024 * 1024;
 const LEGACY_CA_CN: &str = "Herdr Home CA";
+const LEGACY_LEAF_CN: &str = "Herdr Home";
 
 pub(super) fn source_key(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
@@ -51,10 +60,14 @@ pub(super) struct ConnGuard {
 
 impl ConnLimit {
     pub(super) fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
+        self.try_acquire_max(ip, MAX_CONNS_PER_IP)
+    }
+
+    pub(super) fn try_acquire_max(self: &Arc<Self>, ip: IpAddr, max: usize) -> Option<ConnGuard> {
         let ip = source_key(ip);
         let mut counts = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let count = counts.entry(ip).or_insert(0);
-        if *count >= MAX_CONNS_PER_IP {
+        if *count >= max {
             return None;
         }
         *count += 1;
@@ -121,6 +134,41 @@ pub(super) fn issue_leaf(state: &mut State) -> io::Result<()> {
     state.leaf_key = key.serialize_der();
     state.leaf_expires_at = leaf.not_after.unix_timestamp() as u64;
     Ok(())
+}
+
+/// Detects an older public Home leaf certificate carrying the legacy `"Herdr Home"`
+/// Subject CN or private fallback `known` IP SANs so startup reissues it immediately.
+pub(super) fn leaf_needs_migration(state: &State) -> bool {
+    if state.addr.relay_off || state.addr.loopback() {
+        return false;
+    }
+    let has_legacy_leaf_cn = state
+        .cert
+        .windows(LEGACY_LEAF_CN.len())
+        .enumerate()
+        .any(|(i, w)| w == LEGACY_LEAF_CN.as_bytes() && !state.cert[i..].starts_with(LEGACY_CA_CN.as_bytes()));
+    if has_legacy_leaf_cn {
+        return true;
+    }
+    state.addr.known.iter().filter(|s| s.host != state.addr.server.host).any(|server| {
+        match server.host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) => {
+                let mut needle = [0u8; 6];
+                needle[0] = 0x87;
+                needle[1] = 0x04;
+                needle[2..].copy_from_slice(&ip.octets());
+                state.cert.windows(needle.len()).any(|w| w == needle)
+            }
+            Ok(IpAddr::V6(ip)) => {
+                let mut needle = [0u8; 18];
+                needle[0] = 0x87;
+                needle[1] = 0x10;
+                needle[2..].copy_from_slice(&ip.octets());
+                state.cert.windows(needle.len()).any(|w| w == needle)
+            }
+            Err(_) => false,
+        }
+    })
 }
 
 fn certified(state: &State) -> io::Result<Arc<rustls::sign::CertifiedKey>> {
@@ -215,12 +263,83 @@ fn relay_rate_limit() -> ClientRateLimit {
     limit
 }
 
+/// Bounded QUIC address-discovery (QAD) listener with global/per-source admission
+/// budgets, establishment timeout, and hard connection lifetime.
+pub(super) struct QadServer {
+    endpoint: noq::Endpoint,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for QadServer {
+    fn drop(&mut self) {
+        self.task.abort();
+        self.endpoint.close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
+    }
+}
+
+impl QadServer {
+    #[cfg(test)]
+    fn quic_addr(&self) -> Option<SocketAddr> {
+        self.endpoint.local_addr().ok()
+    }
+
+    fn spawn(bind: SocketAddr, tls: &rustls::ServerConfig) -> io::Result<Self> {
+        let mut tls = tls.clone();
+        tls.alpn_protocols = vec![ALPN_QUIC_ADDR_DISC.to_vec()];
+        let crypto = QuicServerConfig::try_from(tls).map_err(error)?;
+        let mut server_config = noq::ServerConfig::with_crypto(Arc::new(crypto));
+        server_config.max_incoming(MAX_QAD_TASKS);
+        let transport = Arc::get_mut(&mut server_config.transport).expect("unique transport config");
+        transport
+            .max_concurrent_uni_streams(0u8.into())
+            .max_concurrent_bidi_streams(0u8.into())
+            .max_idle_timeout(Some(QAD_IDLE_TIMEOUT.try_into().expect("valid idle timeout")))
+            .send_observed_address_reports(true);
+        let endpoint = noq::Endpoint::server(server_config, bind)
+            .map_err(|err| error(format!("Home address discovery on {bind}: {err:#}")))?;
+        let ep = endpoint.clone();
+        let task = tokio::spawn(async move {
+            let per_ip = Arc::new(ConnLimit::default());
+            let mut tasks = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+                    incoming = ep.accept() => {
+                        let Some(incoming) = incoming else { break };
+                        let peer_ip = incoming.remote_address().ip();
+                        let guard = if tasks.len() < MAX_QAD_TASKS {
+                            per_ip.try_acquire_max(peer_ip, MAX_QAD_PER_IP)
+                        } else {
+                            None
+                        };
+                        let Some(guard) = guard else {
+                            incoming.refuse();
+                            continue;
+                        };
+                        tasks.spawn(async move {
+                            let _guard = guard;
+                            let Ok(Ok(conn)) = tokio::time::timeout(QAD_ESTABLISH_TIMEOUT, incoming).await else {
+                                return;
+                            };
+                            let _ = tokio::time::timeout(QAD_MAX_LIFETIME, conn.closed()).await;
+                            conn.close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
+                        });
+                    }
+                }
+            }
+            tasks.abort_all();
+        });
+        Ok(Self { endpoint, task })
+    }
+}
+
 pub(super) async fn listen(
     shared: Arc<Shared>,
     tls: &rustls::ServerConfig,
     binds: &[SocketAddr],
     home: &HomeAddr,
-) -> io::Result<(Vec<TcpListener>, RelayService, Vec<Server>)> {
+) -> io::Result<(Vec<TcpListener>, RelayService, Vec<QadServer>)> {
     let http = bind_listeners(binds)?;
     let relay = RelayService::new(
         Handlers::default(),
@@ -232,7 +351,7 @@ pub(super) async fn listen(
     );
     let qad = if let Some(port) = home.qad {
         let ipv6_loopback = home.server.host.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
-        address_discovery(tls, &http, port, ipv6_loopback).await?
+        address_discovery(tls, &http, port, ipv6_loopback)?
     } else {
         Vec::new()
     };
@@ -244,12 +363,12 @@ fn platform_ipv6_absent(err: &io::Error) -> bool {
         || crate::platform::address_family_unavailable(err)
 }
 
-async fn address_discovery(
+fn address_discovery(
     tls: &rustls::ServerConfig,
     http: &[TcpListener],
     port: u16,
     ipv6_loopback_required: bool,
-) -> io::Result<Vec<Server>> {
+) -> io::Result<Vec<QadServer>> {
     let mut binds = http.iter().map(TcpListener::local_addr).collect::<io::Result<Vec<_>>>()?;
     if !crate::platform::QAD_IPV6_LOOPBACK && !ipv6_loopback_required && binds.iter().any(SocketAddr::is_ipv4) {
         binds.retain(|addr| !(addr.is_ipv6() && addr.ip().is_loopback()));
@@ -262,13 +381,7 @@ async fn address_discovery(
             && bind.ip().is_unspecified()
             && socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
                 .is_ok_and(|socket| socket.set_only_v6(false).is_ok());
-        let mut config = ServerConfig::default();
-        let mut quic = QuicConfig::new(bind);
-        quic.server_config = Some(tls.clone());
-        config.quic = Some(quic);
-        servers.push(
-            Server::spawn(config).await.map_err(|err| error(format!("Home address discovery on {bind}: {err:#}")))?,
-        );
+        servers.push(QadServer::spawn(bind, tls)?);
         if dual_stack {
             break;
         }
@@ -315,6 +428,7 @@ pub(super) async fn connection(
     relay: RelayService,
     tls: tokio_rustls::TlsAcceptor,
 ) {
+    let peer_ip = stream.peer_addr().ok().map(|addr| addr.ip().to_canonical());
     let Ok(Ok(stream)) = tokio::time::timeout(TLS_TIMEOUT, tls.accept(stream)).await else { return };
     let io = TokioIo::new(MaybeTlsStream::Tls(stream));
     let established = Arc::new(tokio::sync::Notify::new());
@@ -329,7 +443,7 @@ pub(super) async fn connection(
             let (shared, relay, established, upgraded) =
                 (shared.clone(), relay.clone(), established.clone(), upgraded.clone());
             async move {
-                let res = dispatch(req, shared, relay, established).await;
+                let res = dispatch(req, peer_ip, shared, relay, established).await;
                 if res.status() == StatusCode::SWITCHING_PROTOCOLS {
                     upgraded.store(true, Ordering::Release);
                 }
@@ -350,13 +464,21 @@ pub(super) async fn connection(
 }
 
 async fn dispatch(
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
+    peer_ip: Option<IpAddr>,
     shared: Arc<Shared>,
     relay: RelayService,
     established: Arc<tokio::sync::Notify>,
 ) -> Response<BytesBody> {
     match (req.method(), req.uri().path().strip_prefix('/').unwrap_or_default()) {
         (&Method::GET, RELAY_RELATIVE_PATH) if !shared.relay_off => {
+            // Strip any client-supplied internal header and attach the verified TCP peer IP.
+            req.headers_mut().remove(PEER_IP_HEADER);
+            if let Some(ip) = peer_ip
+                && let Ok(val) = hyper::header::HeaderValue::from_str(&ip.to_string())
+            {
+                req.headers_mut().insert(PEER_IP_HEADER, val);
+            }
             RelayServiceWithNotify::with_timeout(relay, established, RELAY_AUTH_TIMEOUT)
                 .call(req)
                 .await
@@ -622,13 +744,13 @@ mod tests {
         let port = udp.local_addr().unwrap().port();
         drop(udp);
         let v4 = listener("127.0.0.1:0".parse().unwrap()).unwrap();
-        let one = address_discovery(&tls, &[v4], port, false).await.unwrap();
+        let one = address_discovery(&tls, &[v4], port, false).unwrap();
         assert_eq!(one[0].quic_addr(), Some(format!("127.0.0.1:{port}").parse().unwrap()));
         drop(one);
 
         if let Ok(v6) = listener("[::1]:0".parse().unwrap()) {
             let v4 = listener("127.0.0.1:0".parse().unwrap()).unwrap();
-            let both = address_discovery(&tls, &[v4, v6], 0, false).await.unwrap();
+            let both = address_discovery(&tls, &[v4, v6], 0, false).unwrap();
             assert_eq!(both.len(), if crate::platform::QAD_IPV6_LOOPBACK { 2 } else { 1 });
             if crate::platform::QAD_IPV6_LOOPBACK {
                 assert!(both[0].quic_addr().unwrap().is_ipv6());
@@ -712,5 +834,33 @@ mod tests {
         let held = conns.0.lock().unwrap().get(&source_key(ip)).copied().unwrap_or(0);
         assert_eq!(held, 1, "unauthenticated upgraded relay socket must keep holding ConnGuard");
         server.abort();
+    }
+
+    #[test]
+    fn public_leaf_migration_detects_legacy_cn_and_private_san_and_clears_after_reissue() {
+        let mut state =
+            State::new(super::super::Server::new("home.example.com".into(), 8443).unwrap(), None, false).unwrap();
+        state.addr.known = vec![super::super::Server::new("10.0.0.42".into(), 8443).unwrap()];
+        // Newly issued public leaf needs no migration.
+        assert!(!leaf_needs_migration(&state));
+
+        // Legacy CA ("Herdr Home CA") + legacy leaf ("Herdr Home" + private IP SAN).
+        let ca_key = KeyPair::generate().unwrap();
+        let ca = ca_params_with_cn(LEGACY_CA_CN).self_signed(&ca_key).unwrap();
+        state.ca = ca.der().to_vec();
+        state.ca_key = ca_key.serialize_der();
+        let issuer = Issuer::new(ca_params_with_cn(LEGACY_CA_CN), KeyPair::try_from(state.ca_key.as_slice()).unwrap());
+        let mut old_leaf =
+            CertificateParams::new(vec!["home.example.com".into(), "10.0.0.42".into(), "127.0.0.1".into()]).unwrap();
+        old_leaf.distinguished_name.push(DnType::CommonName, LEGACY_LEAF_CN);
+        let leaf_key = KeyPair::generate().unwrap();
+        state.cert = old_leaf.signed_by(&leaf_key, &issuer).unwrap().der().to_vec();
+        state.leaf_key = leaf_key.serialize_der();
+        assert!(leaf_needs_migration(&state), "legacy leaf with Herdr Home CN and private SAN must trigger migration");
+
+        // Reissuing under the legacy CA clears the migration flag while keeping the existing CA valid.
+        issue_leaf(&mut state).unwrap();
+        assert!(!leaf_needs_migration(&state), "reissued public leaf must not trigger migration");
+        assert!(certified(&state).is_ok());
     }
 }

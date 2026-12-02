@@ -7,21 +7,22 @@ use crate::home::net::{self, error};
 use crate::paths::{Paths, write_secret};
 use crate::platform;
 use iroh::{EndpointId, SecretKey};
-use iroh_relay::server::{Access, AccessControl, ClientRequest};
+use iroh_relay::server::{Access, AccessControl, ClientRequest, ConnectionId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Duration;
 
 pub(super) const HINT_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const HINT_MIN_INTERVAL: Duration = Duration::from_secs(5);
 pub(super) const EXPIRED_TOMBSTONE_GRACE: u64 = 86_400;
 const MAX_RECENT_JOINS: usize = 20;
+pub(super) const MAX_RELAY_CONNS_PER_MEMBER: usize = 3;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct RecentJoin {
@@ -59,19 +60,56 @@ pub(super) struct Redemption {
     #[serde(default)]
     pub(super) inbound: Inbound,
     #[serde(default)]
+    pub(super) outbound_off: bool,
+    #[serde(default)]
     pub(super) ttl: Option<u64>,
+}
+
+/// Immutable read snapshot published after every durable state update so async
+/// admission, control streams, hint checks, and status/ls never stall behind fsync.
+pub(super) struct ReadSnapshot {
+    pub(super) addr: HomeAddr,
+    pub(super) book: Book,
+    pub(super) signed_book: SignedBook,
+    pub(super) signed_book_wire_len: usize,
+    pub(super) revoked: BTreeSet<EndpointId>,
+    pub(super) key: [u8; 32],
+    pub(super) recent_joins: Vec<RecentJoin>,
+}
+
+impl ReadSnapshot {
+    fn from_state(state: &State, signed_book: SignedBook) -> Self {
+        let signed_book_wire_len =
+            serde_json::to_vec(&Control::Book(Snapshot { book: signed_book.clone(), hints: Hints::new() }))
+                .map_or(book::MAX_BOOK, |v| v.len());
+        Self {
+            addr: state.addr.clone(),
+            book: state.book.clone(),
+            signed_book,
+            signed_book_wire_len,
+            revoked: state.revoked.clone(),
+            key: state.key,
+            recent_joins: state.recent_joins.clone(),
+        }
+    }
+
+    pub(super) fn removal_receipt(&self, key: EndpointId) -> Revocation {
+        Revocation::new(&SecretKey::from_bytes(&self.key), key, self.book.revision)
+    }
 }
 
 pub(super) struct Shared {
     pub(super) path: PathBuf,
     pub(super) home_key: EndpointId,
     pub(super) state: Mutex<State>,
+    pub(super) read: RwLock<Arc<ReadSnapshot>>,
     pub(super) signed_book: Mutex<Option<(u64, SignedBook)>>,
     pub(super) hints: Mutex<Hints>,
     pub(super) pending_hints: Mutex<Hints>,
     pub(super) hint_published_at: Mutex<BTreeMap<EndpointId, tokio::time::Instant>>,
     pub(super) online: Mutex<BTreeMap<EndpointId, usize>>,
     pub(super) control_conns: Mutex<BTreeMap<EndpointId, (u64, iroh::endpoint::Connection)>>,
+    pub(super) relay_conns: Mutex<BTreeMap<EndpointId, VecDeque<(ConnectionId, Option<IpAddr>)>>>,
     pub(super) next_control_id: AtomicU64,
     pub(super) waiting: Mutex<Option<String>>,
     pub(super) relay: OnceLock<iroh_relay::server::http_server::RelayService>,
@@ -84,16 +122,21 @@ impl Shared {
     pub(super) fn new(path: PathBuf, state: State) -> Self {
         let relay_off = state.addr.relay_off;
         let home_key = state.addr.key;
+        let signed = SignedBook::new(&state.book, &SecretKey::from_bytes(&state.key)).expect("book serializes");
+        let revision = state.book.revision;
+        let read = Arc::new(ReadSnapshot::from_state(&state, signed.clone()));
         Self {
             path,
             home_key,
             state: Mutex::new(state),
-            signed_book: Mutex::new(None),
+            read: RwLock::new(read),
+            signed_book: Mutex::new(Some((revision, signed))),
             hints: Default::default(),
             pending_hints: Default::default(),
             hint_published_at: Default::default(),
             online: Default::default(),
             control_conns: Default::default(),
+            relay_conns: Default::default(),
             next_control_id: AtomicU64::new(1),
             waiting: Mutex::new(None),
             relay: OnceLock::new(),
@@ -101,6 +144,10 @@ impl Shared {
             join_limit: Arc::new(tokio::sync::Semaphore::new(https::MAX_JOIN_INFLIGHT)),
             relay_off,
         }
+    }
+
+    pub(super) fn read_snapshot(&self) -> Arc<ReadSnapshot> {
+        self.read.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 }
 
@@ -179,12 +226,45 @@ impl std::fmt::Debug for Shared {
 impl AccessControl for Shared {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
         let id = request.endpoint_id();
-        let state = self.lock();
-        if id == state.addr.key || state.book.members.get(&id).is_some_and(|m| m.policy.live(clock())) {
+        let snap = self.read_snapshot();
+        if id == snap.addr.key || snap.book.members.get(&id).is_some_and(|m| m.policy.live(clock())) {
+            let peer_ip = request
+                .headers()
+                .get(https::PEER_IP_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<IpAddr>().ok())
+                .map(|ip| ip.to_canonical());
+            let evicted = {
+                let mut conns = self.relay_conns.lock().unwrap_or_else(|p| p.into_inner());
+                let queue = conns.entry(id).or_default();
+                queue.push_back((request.connection_id(), peer_ip));
+                let mut evicted = Vec::new();
+                while queue.len() > MAX_RELAY_CONNS_PER_MEMBER {
+                    if let Some((old, _)) = queue.pop_front() {
+                        evicted.push(old);
+                    }
+                }
+                evicted
+            };
+            if let Some(relay) = self.relay.get() {
+                for old in evicted {
+                    relay.clients().disconnect(id, Some(old));
+                }
+            }
             Access::Allow
         } else {
-            let reason = state.revoked.contains(&id).then(|| "Home membership removed".into());
+            let reason = snap.revoked.contains(&id).then(|| "Home membership removed".into());
             Access::Deny { reason }
+        }
+    }
+
+    fn on_disconnect(&self, endpoint_id: EndpointId, connection_id: ConnectionId) {
+        let mut conns = self.relay_conns.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(queue) = conns.get_mut(&endpoint_id) {
+            queue.retain(|(cid, _)| *cid != connection_id);
+            if queue.is_empty() {
+                conns.remove(&endpoint_id);
+            }
         }
     }
 }
@@ -211,6 +291,11 @@ impl Shared {
     }
 
     pub(super) fn filtered_hints(&self, book: &Book, recipient: EndpointId, now: u64) -> Hints {
+        self.filtered_hints_capped(book, recipient, now, book::MAX_SNAPSHOT_HINTS)
+    }
+
+    fn filtered_hints_capped(&self, book: &Book, recipient: EndpointId, now: u64, max_bytes: usize) -> Hints {
+        let cap = max_bytes.min(book::MAX_SNAPSHOT_HINTS);
         let raw = self.hints.lock().unwrap_or_else(|p| p.into_inner());
         let mut out = Hints::new();
         let mut budget = 2usize; // `{}`
@@ -218,11 +303,9 @@ impl Shared {
             if !book.allows(recipient, peer, now) {
                 continue;
             }
-            // Rough conservative bound per entry (key + up to 32 socket addrs) so Snapshot never exceeds MAX_BOOK.
             let est = 80 + addrs.len() * 56;
-            if budget + est > book::MAX_SNAPSHOT_HINTS {
-                // Keep at least a small slice per peer if budget is tight.
-                let room = book::MAX_SNAPSHOT_HINTS.saturating_sub(budget + 80) / 56;
+            if budget + est > cap {
+                let room = cap.saturating_sub(budget + 80) / 56;
                 if room == 0 {
                     break;
                 }
@@ -237,8 +320,20 @@ impl Shared {
         out
     }
 
+    fn snapshot_from_read(&self, snap: &ReadSnapshot, recipient: EndpointId) -> Snapshot {
+        let hint_budget = book::MAX_BOOK.saturating_sub(snap.signed_book_wire_len.saturating_add(64));
+        Snapshot {
+            book: snap.signed_book.clone(),
+            hints: self.filtered_hints_capped(&snap.book, recipient, clock(), hint_budget),
+        }
+    }
+
     fn snapshot(&self, state: &State, recipient: EndpointId) -> io::Result<Snapshot> {
-        Ok(Snapshot { book: self.signed_book(state)?, hints: self.filtered_hints(&state.book, recipient, clock()) })
+        let signed = self.signed_book(state)?;
+        let book_wire =
+            serde_json::to_vec(&Control::Book(Snapshot { book: signed.clone(), hints: Hints::new() }))?.len();
+        let hint_budget = book::MAX_BOOK.saturating_sub(book_wire.saturating_add(64));
+        Ok(Snapshot { book: signed, hints: self.filtered_hints_capped(&state.book, recipient, clock(), hint_budget) })
     }
 
     pub(super) fn invite(&self, args: InviteArgs) -> io::Result<Value> {
@@ -251,21 +346,33 @@ impl Shared {
         if args.temp != args.ttl.is_some() || args.ttl == Some(0) {
             return Err(error("give --temp and --ttl together"));
         }
+        if args.temp && matches!(args.outbound, Some(Outbound::On)) {
+            return Err(error("sandboxes cannot open terminals on other machines"));
+        }
+        let outbound_off = args.ttl.is_some() || matches!(args.outbound, Some(Outbound::Off));
         let token = format!("{}{}", platform::random_hex(), platform::random_hex());
+        let hash = token_hash(&token);
         let mut state = self.lock();
         let now = clock();
         let mut next = state.clone();
         next.invites.retain(|_, value| value.deadline > now);
         next.prune_expired_tombstones(now, EXPIRED_TOMBSTONE_GRACE);
         let inbound = inbound(&state.book, &args.inbound)?.unwrap_or_default();
-        next.invites
-            .insert(token_hash(&token), Redemption { deadline: now + 600, used_by: None, ttl: args.ttl, inbound });
+        next.invites.insert(
+            hash.clone(),
+            Redemption { deadline: now + 600, used_by: None, ttl: args.ttl, inbound, outbound_off },
+        );
         self.persist(&mut state, next)?;
         let payload = Invite { home: state.addr.clone(), token }.encode()?;
-        Ok(json!({"token": payload, "expires_in_secs": 600}))
+        Ok(json!({
+            "token": payload,
+            "id": &hash[..hash.len().min(16)],
+            "expires_in_secs": 600,
+            "outbound_off": outbound_off,
+        }))
     }
 
-    fn list_invites(&self) -> Value {
+    pub(super) fn list_invites(&self) -> Value {
         let state = self.lock();
         let now = clock();
         let invites: Vec<Value> = state
@@ -277,6 +384,7 @@ impl Shared {
                     "id": &hash[..hash.len().min(8)],
                     "expires_in_secs": r.deadline.saturating_sub(now),
                     "temp": r.ttl.is_some(),
+                    "outbound_off": r.outbound_off || r.ttl.is_some(),
                     "inbound": r.inbound,
                 });
                 if let Some(ttl) = r.ttl {
@@ -293,7 +401,7 @@ impl Shared {
         json!({"invites": invites})
     }
 
-    fn cancel_invites(&self, prefix: &str) -> io::Result<Value> {
+    pub(super) fn cancel_invites(&self, prefix: &str) -> io::Result<Value> {
         let mut state = self.lock();
         let now = clock();
         let mut next = state.clone();
@@ -323,6 +431,30 @@ impl Shared {
             self.persist(&mut state, next)?;
         }
         Ok(json!({"cancelled": cancelled}))
+    }
+
+    /// Reports whether an invitation identified by hash prefix was redeemed and which
+    /// member record was admitted (used by `hc home add` to verify enrollment on Home).
+    pub(super) fn invite_status(&self, prefix: &str) -> io::Result<Value> {
+        let prefix = prefix.trim();
+        if prefix.is_empty() {
+            return Err(error("missing invitation id"));
+        }
+        let state = self.lock();
+        let matches: Vec<(&String, &Redemption)> =
+            state.invites.iter().filter(|(hash, _)| hash.starts_with(prefix)).collect();
+        if matches.len() > 1 {
+            return Err(error(format!("invitation id {prefix:?} is ambiguous")));
+        }
+        let Some((_, redemption)) = matches.first() else {
+            return Ok(json!({"used": false, "missing": true}));
+        };
+        if let Some(key) = redemption.used_by {
+            let member = state.book.members.get(&key);
+            Ok(json!({"used": true, "key": key, "member": member}))
+        } else {
+            Ok(json!({"used": false, "expired": redemption.deadline <= clock()}))
+        }
     }
 
     pub(super) fn enroll(&self, enroll: Enroll) -> io::Result<Snapshot> {
@@ -384,7 +516,7 @@ impl Shared {
         let now = clock();
         member.policy = Policy {
             expires_at: redemption.ttl.map(|ttl| now.saturating_add(ttl)),
-            outbound_off: redemption.ttl.is_some(),
+            outbound_off: redemption.ttl.is_some() || redemption.outbound_off,
             inbound: redemption.inbound.clone(),
         };
         let member_key = member.key;
@@ -438,11 +570,11 @@ impl Shared {
     }
 
     pub(super) fn removed(&self, probe: RemovalProbe) -> Option<Revocation> {
-        let state = self.lock();
-        if !state.revoked.contains(&probe.key) || !probe.proves_key(state.addr.key) {
+        let snap = self.read_snapshot();
+        if !snap.revoked.contains(&probe.key) || !probe.proves_key(snap.addr.key) {
             return None;
         }
-        Some(state.removal_receipt(probe.key))
+        Some(snap.removal_receipt(probe.key))
     }
 
     fn expire(&self) -> io::Result<Vec<EndpointId>> {
@@ -461,8 +593,8 @@ impl Shared {
             changes.borrow_and_update();
             let now = clock();
             let deadline = {
-                let state = self.lock();
-                state.book.members.values().filter_map(|member| member.policy.expires_at).min()
+                let snap = self.read_snapshot();
+                snap.book.members.values().filter_map(|member| member.policy.expires_at).min()
             };
             tokio::select! {
                 _ = changes.changed() => {},
@@ -526,9 +658,11 @@ impl Shared {
             }
             policy.outbound_off = matches!(outbound, Outbound::Off);
         }
+        let mut warning = None;
         if state.book.members[&key].policy != *policy {
+            let restriction = policy_narrows(&state.book.members[&key].policy, policy);
             next.book.revision += 1;
-            next.check_book_growth(Some(&state))?;
+            warning = next.check_book_growth(Some(&state), restriction)?;
             self.persist(&mut state, next)?;
         }
         let member = &state.book.members[&key];
@@ -536,12 +670,19 @@ impl Shared {
         if let Some(names) = inbound_names(&state.book, &member.policy) {
             out["inbound_names"] = json!(names);
         }
+        if let Some(warn) = warning {
+            eprintln!("Home: {warn}");
+            out["warning"] = warn.into();
+        }
         Ok(out)
     }
 
     fn persist(&self, state: &mut State, next: State) -> io::Result<()> {
+        let signed = self.signed_book(&next)?;
         save(&self.path, &next)?;
         let updated = next.book.revision != state.book.revision;
+        let snapshot = Arc::new(ReadSnapshot::from_state(&next, signed));
+        *self.read.write().unwrap_or_else(|p| p.into_inner()) = snapshot;
         *state = next;
         if updated {
             self.updates.send_replace(());
@@ -551,8 +692,8 @@ impl Shared {
 
     pub(super) async fn refresh_leaf(self: &Arc<Self>, leaf: &Arc<https::Leaf>) -> io::Result<()> {
         let (primary, relay_off) = {
-            let state = self.lock();
-            (state.addr.server.clone(), state.addr.relay_off)
+            let snap = self.read_snapshot();
+            (snap.addr.server.clone(), snap.addr.relay_off)
         };
         let known = net::known_servers(&primary, relay_off).await;
         let shared = self.clone();
@@ -561,11 +702,13 @@ impl Shared {
             let mut state = shared.lock();
             let mut next = state.clone();
             let pruned = next.prune_expired_tombstones(clock(), EXPIRED_TOMBSTONE_GRACE);
-            let renew = next.set_known(known) || next.renewal_due();
+            let known_changed = next.set_known(known);
+            let public_home = !next.addr.relay_off && !next.addr.loopback();
+            let renew = (known_changed && !public_home) || next.renewal_due() || https::leaf_needs_migration(&next);
             if renew {
                 https::issue_leaf(&mut next)?;
             }
-            if renew || pruned {
+            if known_changed || renew || pruned {
                 shared.persist(&mut state, next)?;
                 if renew {
                     leaf.reload(&state)?;
@@ -613,23 +756,55 @@ impl Shared {
         }
     }
 
+    fn observed_ips(&self, id: EndpointId, control_ips: &[IpAddr]) -> BTreeSet<IpAddr> {
+        let mut ips: BTreeSet<IpAddr> = control_ips.iter().map(|ip| ip.to_canonical()).collect();
+        let conns = self.relay_conns.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(queue) = conns.get(&id) {
+            for (_, ip) in queue {
+                if let Some(ip) = ip {
+                    ips.insert(ip.to_canonical());
+                }
+            }
+        }
+        ips
+    }
+
     pub(super) async fn announce_hints(
         &self,
         id: EndpointId,
         is_core: bool,
+        conn: Option<&iroh::endpoint::Connection>,
         rx: &mut (impl tokio::io::AsyncRead + Unpin),
     ) -> io::Result<()> {
         loop {
             let mut addresses = book::read::<Vec<SocketAddr>>(rx, book::MAX_JOIN).await?;
-            let home_addr = {
-                let state = self.lock();
-                if !is_core || !state.book.members.contains_key(&id) {
-                    continue;
+            let snap = self.read_snapshot();
+            if !is_core || !snap.book.members.contains_key(&id) {
+                continue;
+            }
+            let public_home = !snap.addr.relay_off && !snap.addr.loopback();
+            let observed = if public_home {
+                let mut direct = Vec::new();
+                if let Some(conn) = conn {
+                    for path in conn.paths().iter() {
+                        if let iroh::TransportAddr::Ip(sa) = path.remote_addr() {
+                            direct.push(sa.ip().to_canonical());
+                        }
+                    }
                 }
-                state.addr.clone()
+                self.observed_ips(id, &direct)
+            } else {
+                BTreeSet::new()
             };
-            addresses.retain(|addr| home_addr.valid_hint(*addr));
-            addresses.truncate(32);
+            addresses = addresses
+                .into_iter()
+                .map(|addr| SocketAddr::new(addr.ip().to_canonical(), addr.port()))
+                .filter(|addr| {
+                    snap.addr.valid_hint(*addr)
+                        && (!public_home || net::is_private_or_tailnet(addr.ip()) || observed.contains(&addr.ip()))
+                })
+                .take(32)
+                .collect();
             addresses.sort_unstable();
             addresses.dedup();
             self.pending_hints.lock().unwrap_or_else(|p| p.into_inner()).insert(id, addresses);
@@ -639,27 +814,27 @@ impl Shared {
     pub(super) async fn control(&self, conn: &iroh::endpoint::Connection) -> io::Result<()> {
         let id = conn.remote_id();
         let is_core = {
-            let state = self.lock();
-            if !state.revoked.contains(&id) && !state.book.members.contains_key(&id) {
+            let snap = self.read_snapshot();
+            if !snap.revoked.contains(&id) && !snap.book.members.contains_key(&id) {
                 return Err(error("unknown member"));
             }
-            state.book.members.get(&id).is_some_and(|member| member.core.is_some())
+            snap.book.members.get(&id).is_some_and(|member| member.core.is_some())
         };
         let _slot = ControlSlot::register(&self.control_conns, &self.next_control_id, id, conn);
         let (mut tx, mut rx) =
             tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await.map_err(error)?.map_err(error)?;
         let _online = OnlineGuard::enter(&self.online, id);
-        let announce = self.announce_hints(id, is_core, &mut rx);
+        let announce = self.announce_hints(id, is_core, Some(conn), &mut rx);
         let push = async {
             let mut updates = self.updates.subscribe();
             let mut last_sent: Option<(u64, Hints)> = None;
             loop {
                 let (message, revision) = {
-                    let state = self.lock();
-                    if state.revoked.contains(&id) {
-                        (Control::Revoked { revoked: state.removal_receipt(id) }, None)
+                    let snap = self.read_snapshot();
+                    if snap.revoked.contains(&id) {
+                        (Control::Revoked { revoked: snap.removal_receipt(id) }, None)
                     } else {
-                        (Control::Book(self.snapshot(&state, id)?), Some(state.book.revision))
+                        (Control::Book(self.snapshot_from_read(&snap, id)), Some(snap.book.revision))
                     }
                 };
                 match &message {
@@ -692,6 +867,17 @@ pub(super) fn kick_removed(relay: &iroh_relay::server::http_server::RelayService
         tokio::time::sleep(Duration::from_millis(500)).await;
         relay.clients().disconnect(key, None);
     });
+}
+
+fn policy_narrows(prev: &Policy, next: &Policy) -> bool {
+    let outbound_ok = next.outbound_off || !prev.outbound_off;
+    let inbound_ok = match (&prev.inbound, &next.inbound) {
+        (_, Inbound::Nobody) | (Inbound::Everyone, _) => true,
+        (Inbound::Selected(before), Inbound::Selected(after)) => after.is_subset(before),
+        (Inbound::Selected(_), Inbound::Everyone) => false,
+        (Inbound::Nobody, Inbound::Selected(_) | Inbound::Everyone) => false,
+    };
+    outbound_ok && inbound_ok
 }
 
 fn inbound(book: &Book, selectors: &[String]) -> io::Result<Option<Inbound>> {
@@ -754,24 +940,26 @@ impl State {
         self.leaf_expires_at <= clock() + 7 * 86_400
     }
 
-    fn removal_receipt(&self, key: EndpointId) -> Revocation {
-        Revocation::new(&SecretKey::from_bytes(&self.key), key, self.book.revision)
-    }
-
     pub(super) fn check_book_size(&self) -> io::Result<()> {
-        self.check_book_growth(None)
+        self.check_book_growth(None, false).map(|_| ())
     }
 
-    pub(super) fn check_book_growth(&self, previous: Option<&Self>) -> io::Result<()> {
+    pub(super) fn check_book_growth(&self, previous: Option<&Self>, restriction: bool) -> io::Result<Option<String>> {
         let key = SecretKey::from_bytes(&self.key);
-        let next_len = serde_json::to_vec(&SignedBook::new(&self.book, &key)?)?.len();
-        if next_len <= book::MAX_SIGNED_BOOK {
-            return Ok(());
+        let signed = SignedBook::new(&self.book, &key)?;
+        let next_len = serde_json::to_vec(&signed)?.len();
+        let frame_len = serde_json::to_vec(&Control::Book(Snapshot { book: signed, hints: Hints::new() }))?.len();
+        let limit = if restriction { book::MAX_SIGNED_BOOK_HARD } else { book::MAX_SIGNED_BOOK };
+        if next_len <= limit && frame_len <= book::MAX_BOOK {
+            return Ok(None);
         }
         if let Some(prev) = previous {
             let prev_len = serde_json::to_vec(&SignedBook::new(&prev.book, &key)?)?.len();
             if next_len < prev_len {
-                return Ok(());
+                let warning = (frame_len > book::MAX_BOOK).then(|| {
+                    "Home member list was reduced but still exceeds the 512 KiB wire limit; remove more members or shorten selected access lists before members can receive updates".into()
+                });
+                return Ok(warning);
             }
         }
         Err(error(

@@ -1064,6 +1064,7 @@ dependencies = [
  "libc",
  "n0-future",
  "netwatch",
+ "noq",
  "qrcode",
  "rcgen",
  "rustls",

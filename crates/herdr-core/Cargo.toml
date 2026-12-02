@@ -16,6 +16,7 @@ hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring"] }
 iroh-relay = { version = "=1.5.0", default-features = false, features = ["server", "tls-ring"] }
+noq = { version = "=1.5.0", default-features = false, features = ["runtime-tokio", "rustls", "ring"] }
 n0-future = "0.3"
 netwatch = "0.20"
 qrcode = { version = "0.15", default-features = false }

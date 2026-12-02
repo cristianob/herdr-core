@@ -68,10 +68,20 @@ fn oversized_book_is_refused_before_commit_while_reductions_and_revocations_succ
         candidate.book.revision += 1;
         if candidate.check_book_size().is_err() {
             oversized_hit = true;
-            // Even when full, shrinking an existing policy or revoking a member must still succeed.
+            // Even when full, a permission withdrawal (toggling outbound off on a default member)
+            // or shrinking an existing policy must still succeed within reserved headroom.
+            let mut restrict = state.clone();
+            let plain_key =
+                keys.iter().copied().find(|k| restrict.book.members[k].policy == Policy::default()).unwrap();
+            restrict.book.members.get_mut(&plain_key).unwrap().policy.outbound_off = true;
+            restrict.book.revision += 1;
+            assert!(
+                restrict.check_book_growth(Some(&state), true).is_ok(),
+                "permission withdrawal on a default member must succeed at the soft size ceiling"
+            );
             let mut shrink = candidate.clone();
             shrink.book.members.get_mut(&k).unwrap().policy.inbound = Inbound::Nobody;
-            assert!(shrink.check_book_growth(Some(&candidate)).is_ok());
+            assert!(shrink.check_book_growth(Some(&candidate), true).is_ok());
             break;
         }
         state = candidate;
@@ -105,7 +115,7 @@ async fn rapid_hint_updates_coalesce_to_the_newest_address_on_flush() {
     let runner = {
         let shared = shared.clone();
         tokio::spawn(async move {
-            let _ = shared.announce_hints(desk_key, true, &mut server).await;
+            let _ = shared.announce_hints(desk_key, true, None, &mut server).await;
         })
     };
     let a1: Vec<SocketAddr> = vec!["10.0.0.1:1001".parse().unwrap()];
@@ -131,7 +141,7 @@ async fn rapid_hint_updates_coalesce_to_the_newest_address_on_flush() {
     let runner2 = {
         let shared = shared.clone();
         tokio::spawn(async move {
-            let _ = shared.announce_hints(desk_key, true, &mut server2).await;
+            let _ = shared.announce_hints(desk_key, true, None, &mut server2).await;
         })
     };
     let a5: Vec<SocketAddr> = vec!["10.0.0.1:1005".parse().unwrap()];
@@ -298,4 +308,108 @@ fn read_tty_invite_handles_single_line_wrapped_paste_and_empty_line_abort() {
     let mut cursor = io::Cursor::new(&non_code[..]);
     assert!(read_tty_invite(&mut cursor).is_err());
     assert_eq!(cursor.position() as usize, b"mac-mini\n".len());
+}
+
+#[test]
+fn invite_with_outbound_off_enrolls_atomically_and_filters_peer_hints() {
+    let dir = crate::test_tmp().join(format!("hc-atomic-outbound-{}", platform::random_hex()));
+    platform::private_dir(&dir).unwrap();
+    let file = dir.join("home.json");
+    let mut state = State::new(Server::new("127.0.0.1".into(), 8443).unwrap(), None, false).unwrap();
+    let desk = make_member("desk", Policy::default());
+    let desk_key = desk.key;
+    state.book.members.insert(desk_key, desk);
+    state::save(&file, &state).unwrap();
+    let shared = Shared::new(file, state);
+    shared.hints.lock().unwrap().insert(desk_key, vec!["10.0.0.5:5555".parse().unwrap()]);
+
+    let minted = shared.invite(InviteArgs { outbound: Some(Outbound::Off), ..InviteArgs::default() }).unwrap();
+    assert_eq!(minted["outbound_off"], true);
+    let invite_id = minted["id"].as_str().unwrap().to_owned();
+    let invite = Invite::decode(minted["token"].as_str().unwrap()).unwrap();
+    let status_before = shared.invite_status(&invite_id).unwrap();
+    assert_eq!(status_before["used"], false);
+
+    let joiner_key = SecretKey::generate();
+    let member = Member {
+        key: joiner_key.public(),
+        name: "worker".into(),
+        core: Some(CoreInfo { id: "a".repeat(32), name: "worker".into() }),
+        policy: Policy::default(),
+    };
+    let enroll = Enroll::new(invite, member, &joiner_key).unwrap();
+    let snapshot = shared.enroll(enroll).unwrap();
+    let book = snapshot.book.verify(shared.home_key).unwrap();
+    let admitted = &book.members[&joiner_key.public()];
+    assert!(
+        admitted.policy.outbound_off,
+        "permanent member invited with --outbound off must enroll with outbound_off=true"
+    );
+    assert!(admitted.policy.expires_at.is_none());
+    assert!(snapshot.hints.is_empty(), "outbound-off enrollment snapshot must not leak peer IP hints");
+
+    let status_after = shared.invite_status(&invite_id).unwrap();
+    assert_eq!(status_after["used"], true);
+    assert_eq!(status_after["member"]["name"], "worker");
+    assert_eq!(status_after["member"]["policy"]["outbound_off"], true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn public_home_hints_require_observed_ip_for_public_candidates_and_cap_relay_conns() {
+    use iroh_relay::server::{Access, AccessControl, ClientRequest};
+
+    let mut state = State::new(Server::new("home.example.com".into(), 8443).unwrap(), None, false).unwrap();
+    let desk = make_member("desk", Policy::default());
+    let desk_key = desk.key;
+    state.book.members.insert(desk_key, desk);
+    let shared = Arc::new(Shared::new(PathBuf::new(), state));
+
+    // Simulate authenticated /relay connections from 198.51.100.10 and test duplicate cap + cleanup.
+    let mut cids = Vec::new();
+    for _ in 0..(state::MAX_RELAY_CONNS_PER_MEMBER + 2) {
+        let req =
+            hyper::Request::builder().uri("/relay").header(https::PEER_IP_HEADER, "198.51.100.10").body(()).unwrap();
+        let (parts, ()) = req.into_parts();
+        let cr = ClientRequest::new(desk_key, iroh_relay::http::ProtocolVersion::V1, parts);
+        cids.push(cr.connection_id());
+        assert!(matches!(shared.on_connect(&cr).await, Access::Allow));
+    }
+    assert_eq!(
+        shared.relay_conns.lock().unwrap().get(&desk_key).map(std::collections::VecDeque::len),
+        Some(state::MAX_RELAY_CONNS_PER_MEMBER),
+        "duplicate authenticated relay connections must be bounded per member"
+    );
+
+    // Member announces: its own observed public IP (allowed), a private LAN IP (allowed),
+    // and an unrelated third-party public IP + IPv4-mapped loopback (both rejected).
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    let runner = {
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let _ = shared.announce_hints(desk_key, true, None, &mut server).await;
+        })
+    };
+    let announced: Vec<SocketAddr> = vec![
+        "198.51.100.10:5555".parse().unwrap(),
+        "192.168.1.20:5555".parse().unwrap(),
+        "203.0.113.99:443".parse().unwrap(),
+        "[::ffff:127.0.0.1]:5555".parse().unwrap(),
+    ];
+    book::write(&mut client, &announced).await.unwrap();
+    drop(client);
+    let _ = runner.await;
+    shared.flush_hints();
+    let stored = shared.hints.lock().unwrap().get(&desk_key).cloned().unwrap_or_default();
+    assert_eq!(
+        stored,
+        vec!["192.168.1.20:5555".parse().unwrap(), "198.51.100.10:5555".parse().unwrap()],
+        "public Home must reject unowned public IPs and IPv4-mapped loopback"
+    );
+
+    // on_disconnect cleans up tracked relay connections.
+    for cid in cids {
+        shared.on_disconnect(desk_key, cid);
+    }
+    assert!(!shared.relay_conns.lock().unwrap().contains_key(&desk_key));
 }

@@ -143,6 +143,7 @@ fn mint_invite(location: &Location, paths: &Paths, control: &HomeControl, args: 
                     temp: args.temp,
                     ttl: args.ttl,
                     inbound: args.inbound.clone(),
+                    outbound: args.outbound,
                     list: false,
                     cancel: None,
                 },

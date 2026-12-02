@@ -160,9 +160,17 @@ pub(super) async fn endpoint(
 }
 
 pub(super) fn tailnet(ip: IpAddr) -> bool {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(ip) => ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]),
         IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
+/// Whether `ip` is a private LAN/ULA or Tailscale address (not a globally routable public IP).
+pub(super) fn is_private_or_tailnet(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_private() || tailnet(IpAddr::V4(v4)),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
     }
 }
 
@@ -243,31 +251,62 @@ pub(super) async fn known_servers(primary: &Server, relay_off: bool) -> Vec<Serv
         .collect()
 }
 
-/// Bind addresses for the Home service itself. When `--relay-off` is set on a non-loopback
-/// Home, asks `tailscaled` for real Tailscale IPs; if `tailscaled` cannot be queried, requires
-/// an explicit `--ip` present on a local interface so non-Tailscale CGNAT interfaces are not guessed.
-pub(super) async fn binds_for_home(home: &HomeAddr, v4: u16, v6: u16) -> io::Result<Vec<SocketAddr>> {
-    if !home.relay_off || home.loopback() {
-        return binds(home, v4, v6).await;
+fn validate_relay_off_bind(
+    explicit: Option<IpAddr>,
+    ts_ips: Option<&[IpAddr]>,
+    active_ips: &[IpAddr],
+) -> io::Result<(Option<Ipv4Addr>, Option<Ipv6Addr>)> {
+    let explicit = explicit.map(|ip| ip.to_canonical());
+    if let Some(ts_ips) = ts_ips {
+        if let Some(explicit) = explicit
+            && !ts_ips.iter().any(|ip| ip.to_canonical() == explicit)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("explicit relay-off address {explicit} is not one of this machine's Tailscale addresses"),
+            ));
+        }
+        return Ok(pick_v4_v6(ts_ips.iter().copied()));
     }
-    let (ip4, ip6) = if let Some(ts_ips) = tailscale_ips().await {
-        pick_v4_v6(ts_ips)
-    } else if let Ok(explicit) = home.server.host.parse::<IpAddr>() {
-        let state = netwatch::interfaces::State::new().await;
-        let present = interface_ips(&state).any(|ip| ip == explicit);
-        if !present {
+    if let Some(explicit) = explicit {
+        if !tailnet(explicit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "explicit relay-off address {explicit} is not a Tailscale address (expected 100.64.0.0/10 or fd7a:115c:a1e0::/48)"
+                ),
+            ));
+        }
+        if !active_ips.iter().any(|ip| ip.to_canonical() == explicit) {
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
                 format!("explicit relay-off address {explicit} is not assigned to any active interface"),
             ));
         }
-        pick_v4_v6([explicit])
+        return Ok(pick_v4_v6([explicit]));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        "cannot query Tailscale via `tailscale status --json`; pass --ip <tailscale-ip> explicitly so CGNAT interfaces are not guessed",
+    ))
+}
+
+/// Bind addresses for the Home service itself. When `--relay-off` is set on a non-loopback
+/// Home, asks `tailscaled` for real Tailscale IPs; if `tailscaled` cannot be queried, requires
+/// an explicit tailnet `--ip` present on a local interface so non-Tailscale interfaces are not bound.
+pub(super) async fn binds_for_home(home: &HomeAddr, v4: u16, v6: u16) -> io::Result<Vec<SocketAddr>> {
+    if !home.relay_off || home.loopback() {
+        return binds(home, v4, v6).await;
+    }
+    let explicit = home.server.host.parse::<IpAddr>().ok();
+    let ts_ips = tailscale_ips().await;
+    let active_ips = if ts_ips.is_none() && explicit.is_some() {
+        let state = netwatch::interfaces::State::new().await;
+        interface_ips(&state).collect::<Vec<_>>()
     } else {
-        return Err(io::Error::new(
-            io::ErrorKind::AddrNotAvailable,
-            "cannot query Tailscale via `tailscale status --json`; pass --ip <tailscale-ip> explicitly so CGNAT interfaces are not guessed",
-        ));
+        Vec::new()
     };
+    let (ip4, ip6) = validate_relay_off_bind(explicit, ts_ips.as_deref(), &active_ips)?;
     Ok(ip4
         .map(|ip| SocketAddr::new(ip.into(), v4))
         .into_iter()
@@ -428,5 +467,32 @@ mod tests {
         );
         assert!(parse_tailscale_status(br#"{"Self":{"TailscaleIPs":["192.168.1.5"]}}"#).is_none());
         assert!(parse_tailscale_status(b"not json").is_none());
+    }
+
+    #[test]
+    fn relay_off_bind_rejects_non_tailnet_explicit_ips_and_validates_against_tailscaled() {
+        let lan: IpAddr = "192.168.1.5".parse().unwrap();
+        let public: IpAddr = "203.0.113.10".parse().unwrap();
+        let ts4: IpAddr = "100.65.10.2".parse().unwrap();
+        let ts4_other: IpAddr = "100.65.10.9".parse().unwrap();
+        let ts6: IpAddr = "fd7a:115c:a1e0::42".parse().unwrap();
+
+        assert!(validate_relay_off_bind(Some(lan), None, &[lan]).is_err());
+        assert!(validate_relay_off_bind(Some(public), None, &[public]).is_err());
+        assert!(validate_relay_off_bind(Some(ts4), None, &[lan]).is_err());
+        assert_eq!(
+            validate_relay_off_bind(Some(ts4), None, &[ts4]).unwrap(),
+            (Some("100.65.10.2".parse().unwrap()), None)
+        );
+        assert_eq!(
+            validate_relay_off_bind(Some(ts6), None, &[ts6]).unwrap(),
+            (None, Some("fd7a:115c:a1e0::42".parse().unwrap()))
+        );
+        assert!(validate_relay_off_bind(Some(lan), Some(&[ts4, ts6]), &[]).is_err());
+        assert!(validate_relay_off_bind(Some(ts4_other), Some(&[ts4, ts6]), &[]).is_err());
+        assert_eq!(
+            validate_relay_off_bind(Some(ts4), Some(&[ts4, ts6]), &[]).unwrap(),
+            (Some("100.65.10.2".parse().unwrap()), Some("fd7a:115c:a1e0::42".parse().unwrap()))
+        );
     }
 }
