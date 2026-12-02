@@ -58,18 +58,38 @@ fn home_output_shows_member_names_access_online_and_linger_warning() {
     let invite_val = json!({"token": "herdr-home/0:abc", "expires_in_secs": 600});
     let host = crate::platform::hostname();
     let piped = home_output(&invite_val, true, None);
-    assert!(piped.contains("hc join herdr-home/0:abc") && piped.contains(&format!("hc join {host}")), "{piped}");
+    assert!(
+        piped.contains("Run 'hc join'")
+            && piped.contains("  herdr-home/0:abc")
+            && !piped.contains("hc join herdr-home/0:abc")
+            && piped.contains(&format!("hc join {host}")),
+        "{piped}"
+    );
     assert!(!piped.contains('▀') && !piped.contains('▄') && !piped.contains('█'), "piped invite must not draw QR");
     let tty = home_output(&invite_val, true, Some((100, 50)));
-    assert!(tty.contains("hc join herdr-home/0:abc") && tty.contains(&format!("hc join {host}")));
+    assert!(
+        tty.contains("Run 'hc join'") && tty.contains("  herdr-home/0:abc") && tty.contains(&format!("hc join {host}"))
+    );
     assert!(tty.contains('▀') || tty.contains('▄') || tty.contains('█'), "tty invite must include QR");
     let small = home_output(&invite_val, true, Some((20, 10)));
-    assert!(small.contains("hc join herdr-home/0:abc"), "small tty must still print the invite code: {small}");
+    assert!(small.contains("  herdr-home/0:abc"), "small tty must still print the invite code: {small}");
     assert!(small.contains("make the window bigger to scan"), "{small}");
     assert!(!small.contains('▀') && !small.contains('▄') && !small.contains('█'), "small tty must omit broken QR");
     let temp_invite = home_output(&invite_val, false, Some((100, 50)));
-    assert!(temp_invite.contains("hc join herdr-home/0:abc") && !temp_invite.contains("Or over SSH"));
+    assert!(temp_invite.contains("  herdr-home/0:abc") && !temp_invite.contains("Or over SSH"));
     assert!(temp_invite.contains('▀') || temp_invite.contains('▄') || temp_invite.contains('█'));
+
+    assert_eq!(home_output(&json!({"invites": []}), true, None), "No pending invitations.");
+    let inv_list = home_output(
+        &json!({"invites": [{"id": "deadbeef", "expires_in_secs": 500, "temp": true, "ttl": 1800, "inbound": "nobody"}]}),
+        true,
+        None,
+    );
+    assert!(
+        inv_list.contains("deadbeef") && inv_list.contains("sandbox (1800s)") && inv_list.contains("in: nobody"),
+        "{inv_list}"
+    );
+    assert_eq!(home_output(&json!({"cancelled": 2}), true, None), "Cancelled 2 pending invitations.");
 
     let qr = render_qr("herdr-home/0:abc").unwrap();
     let lines: Vec<_> = qr.text.lines().collect();

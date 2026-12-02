@@ -18,18 +18,26 @@ addresses in the same format as `server`, and optional `relay_off`), and `token`
 as 64 hex characters. IPv6 literals in addresses are in brackets.
 Verify the last certificate in the presented chain against `ca_sha256` and
 verify the leaf using that root and an IP or DNS SAN matching the invite.
+Public Homes put only their public `server` identity (plus loopback) in the
+leaf SANs and use neutral certificate names; private fallback addresses in
+`known` validate against the public `server` identity under the pinned CA.
 If DNS or DNS64 changes the address used to connect, keep the invite host
 as the TLS identity.
 For an IPv6 literal, iroh 1.5 relay URLs use the synthetic hostname
 `ip6-<32 lowercase hexadecimal digits>.herdr-home.invalid`. Resolve that
 hostname to its encoded IPv6 address and verify the corresponding IP SAN.
 
-Post JSON with `token`, `member`, and `signature`. A member has `key`,
-`name`, and `core`, which is a `{id,name}` object for a terminal core and
-`null` for a client. Sign `herdr-home/0 join\0` followed by compact JSON
-`[home.key,token,member]`, with member fields in the order above. The
-signature is the 64 Ed25519 bytes as a JSON array. Save the key before
-sending. The same key can retry during the ten-minute invite window.
+Post JSON with `token`, `member`, optional `payload`, and `signature`. A member
+has `key`, `name`, and `core`, which is a `{id,name}` object for a terminal core
+and `null` for a client. Clients serialize compact JSON
+`[home.key,token,member]` into `payload` and sign `herdr-home/0 join\0`
+followed by the exact UTF-8 bytes of `payload`; servers verify over the raw
+`payload` bytes when present (falling back to re-serialized `member` for older
+clients). The signature is the 64 Ed25519 bytes as a JSON array. Save the key
+before sending. The same key can retry during the ten-minute invite window.
+
+Invitations with a future `herdr-home/<N>:` version prefix or books with an
+unsupported `version > 0` return `"this needs a newer Herdr, run hc update"`.
 
 ## Control connection
 
@@ -43,18 +51,34 @@ Verify the signature on `herdr-home/0 book\0` followed by the exact UTF-8
 bytes of `book.payload`. The trusted verification key is `home.key`.
 Decode `payload` as JSON with `revision` and `members`, an object keyed by
 endpoint ID. Accept a repeated revision only if the payload is identical.
+The Home enforces an encoded `SignedBook` ceiling (384 KiB) before committing
+changes that grow the book so `Control` snapshots always fit inside the 512 KiB
+reader limit (removals and size reductions are never blocked).
+Members permanently record any key that disappears between verified books and
+refuse to trust that key again even if a restored backup advances its revision;
+recovery after key loss or rollback uses a fresh Home identity.
+Apply withdrawals in memory before persisting to disk and retry failed cache
+writes so permission cuts take effect immediately.
 The signed `home` field contains the latest Home addresses and relay mode.
 Require the same CA pin and Home key when updating those addresses.
 The optional `host` field holds the member key of the designated core running on
 the Home machine, when enrolled.
-`hints` maps member keys to UDP addresses. Check membership independently
-when using an address hint.
+`hints` maps member keys to UDP addresses for peers the recipient is allowed to
+dial (outbound-off members receive no hints). Both Home and members reject
+unroutable hints (port 0, unspecified, link-local, multicast, broadcast, and
+loopback on non-loopback Homes). Check membership independently when using an
+address hint.
 
 A member's optional `policy` sets `outbound_off` (default false),
 `expires_at` (an optional Unix timestamp in seconds), and `inbound`.
 Inbound is `"everyone"`, `"nobody"`, or `{"selected":[<member keys>]}`,
-with everyone as the default. Require both sides' permission when opening
+with everyone as the default; unknown future variants deserialize fail-closed
+as `"nobody"`. Require both sides' permission when opening
 a connection. End access at expiry even without a control connection.
+When `outbound_off` is set (including temporary sandboxes), reverse callbacks
+on a parent's line may only deliver tagged `<hc from="...">` reports to a live
+agent terminal that is not at a shell prompt (no `read`, `get`, `wait`,
+`--force`, or shell input).
 
 Removal delivers a message with a `revoked` field before control
 closes with QUIC application code 2. After the control connection fails, a member can send

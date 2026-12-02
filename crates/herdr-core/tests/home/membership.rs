@@ -453,7 +453,12 @@ fn join_supports_code_arg_ssh_target_and_tty_enter_prompt() {
     let small_term = small_invite["address"].as_str().unwrap();
     eventually(Duration::from_secs(5), || home.0.json(&["get", small_term])["state"] == "finished");
     let small_screen = common::text(&home.0, small_term);
-    assert!(small_screen.contains("hc join herdr-home/0:"), "{small_screen}");
+    assert!(
+        small_screen.contains("Run 'hc join'")
+            && small_screen.contains("herdr-home/0:")
+            && !small_screen.contains("hc join herdr-home/0:"),
+        "{small_screen}"
+    );
     assert!(small_screen.contains("make the window bigger to scan"), "{small_screen}");
     assert!(!small_screen.contains('▀') && !small_screen.contains('▄') && !small_screen.contains('█'));
 
@@ -463,6 +468,41 @@ fn join_supports_code_arg_ssh_target_and_tty_enter_prompt() {
     let invite_term = tty_invite["address"].as_str().unwrap();
     eventually(Duration::from_secs(5), || home.0.json(&["get", invite_term])["state"] == "finished");
     let screen = common::text(&home.0, invite_term);
-    assert!(screen.contains("hc join herdr-home/0:"), "{screen}");
+    assert!(
+        screen.contains("Run 'hc join'")
+            && screen.contains("herdr-home/0:")
+            && !screen.contains("hc join herdr-home/0:"),
+        "{screen}"
+    );
     assert!(screen.contains('▀') || screen.contains('▄') || screen.contains('█'), "expected QR on TTY: {screen}");
+
+    // 5. `hc home invite --list` and `--cancel` manage pending invites without exposing secret tokens,
+    // and successful joins are logged and surfaced in `hc home ls`.
+    let listed = home.0.json(&["home", "invite", "--list"]);
+    let pending = listed["invites"].as_array().unwrap();
+    assert!(!pending.is_empty(), "expected pending invites: {listed}");
+    let listed_str = listed.to_string();
+    assert!(!listed_str.contains("herdr-home/0:"), "invite --list must never print secret codes");
+    let first_id = pending[0]["id"].as_str().unwrap().to_owned();
+    let cancelled_one = home.0.json(&["home", "invite", "--cancel", &first_id]);
+    assert_eq!(cancelled_one["cancelled"], 1);
+    let cancelled_rest = home.0.json(&["home", "invite", "--cancel"]);
+    assert!(cancelled_rest["cancelled"].as_u64().unwrap() >= 1);
+    assert_eq!(home.0.json(&["home", "invite", "--list"])["invites"].as_array().unwrap().len(), 0);
+
+    // Cancelled invite token cannot enroll.
+    let stale_token = piped_json["token"].as_str().unwrap();
+    let late = enabled_session();
+    let denied = late.hc(&["join", stale_token, "--client", "--name", "late"]);
+    assert!(!denied.status.success(), "cancelled invite must be rejected");
+
+    // A fresh join records in `home ls` recent_joins and logs without the secret token.
+    let fresh_token = home.invite();
+    join(&late, &fresh_token, &["--client", "--name", "late"]);
+    let ls = home.0.json(&["home", "ls"]);
+    let recent = ls["recent_joins"].as_array().unwrap();
+    assert!(recent.iter().any(|r| r["name"] == "late" && r["kind"] == "client"), "{ls}");
+    let home_log = std::fs::read_to_string(home.0.root.join("state/herdr-home/test/home.log")).unwrap();
+    assert!(home_log.contains("enrolled late (client"), "{home_log}");
+    assert!(!home_log.contains(&fresh_token), "home.log must never contain invite tokens");
 }

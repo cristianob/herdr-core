@@ -166,6 +166,42 @@ pub(super) fn tailnet(ip: IpAddr) -> bool {
     }
 }
 
+fn parse_tailscale_status(bytes: &[u8]) -> Option<Vec<IpAddr>> {
+    let status: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let ips: Vec<IpAddr> = status["Self"]["TailscaleIPs"]
+        .as_array()?
+        .iter()
+        .filter_map(|v| v.as_str()?.parse::<IpAddr>().ok())
+        .filter(|ip| tailnet(*ip))
+        .collect();
+    (!ips.is_empty()).then_some(ips)
+}
+
+async fn tailscale_ips() -> Option<Vec<IpAddr>> {
+    let mut cmd = tokio::process::Command::new("tailscale");
+    cmd.args(["status", "--json"]).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await.ok()?.ok()?;
+    out.status.success().then(|| parse_tailscale_status(&out.stdout)).flatten()
+}
+
+fn pick_v4_v6(ips: impl IntoIterator<Item = IpAddr>) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
+    let mut v4 = None;
+    let mut v6 = None;
+    for ip in ips {
+        match ip {
+            IpAddr::V4(ip) if v4.is_none() => v4 = Some(ip),
+            IpAddr::V6(ip) if v6.is_none() => v6 = Some(ip),
+            _ => {}
+        }
+    }
+    (v4, v6)
+}
+
+fn is_tailscale_interface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("tailscale") || lower.starts_with("ts")
+}
+
 fn usable(ip: IpAddr) -> bool {
     !ip.is_unspecified()
         && !ip.is_loopback()
@@ -184,41 +220,88 @@ pub(super) async fn known_servers(primary: &Server, relay_off: bool) -> Vec<Serv
     if primary.loopback() {
         return Vec::new();
     }
-    let state = netwatch::interfaces::State::new().await;
-    state
-        .interfaces
-        .iter()
-        .filter(|(name, iface)| {
-            iface.is_up() && !["docker", "br-", "veth"].iter().any(|prefix| name.starts_with(prefix))
-        })
-        .flat_map(|(_, iface)| iface.addrs().map(|net| net.addr()))
-        .filter(|ip| usable(*ip) && (!relay_off || tailnet(*ip)))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
+    let ips: BTreeSet<IpAddr> = if relay_off {
+        // Ask tailscaled instead of guessing RFC 6598 CGNAT ranges on arbitrary interfaces.
+        let Some(ts_ips) = tailscale_ips().await else { return Vec::new() };
+        ts_ips.into_iter().filter(|ip| usable(*ip)).collect()
+    } else {
+        let state = netwatch::interfaces::State::new().await;
+        state
+            .interfaces
+            .iter()
+            .filter(|(name, iface)| {
+                iface.is_up() && !["docker", "br-", "veth"].iter().any(|prefix| name.starts_with(prefix))
+            })
+            .flat_map(|(_, iface)| iface.addrs().map(|net| net.addr()))
+            .filter(|ip| usable(*ip))
+            .collect()
+    };
+    ips.into_iter()
         .filter_map(|ip| Server::new(ip.to_string(), primary.port).ok())
         .filter(|candidate| candidate != primary)
         .take(8)
         .collect()
 }
 
+/// Bind addresses for the Home service itself. When `--relay-off` is set on a non-loopback
+/// Home, asks `tailscaled` for real Tailscale IPs; if `tailscaled` cannot be queried, requires
+/// an explicit `--ip` present on a local interface so non-Tailscale CGNAT interfaces are not guessed.
+pub(super) async fn binds_for_home(home: &HomeAddr, v4: u16, v6: u16) -> io::Result<Vec<SocketAddr>> {
+    if !home.relay_off || home.loopback() {
+        return binds(home, v4, v6).await;
+    }
+    let (ip4, ip6) = if let Some(ts_ips) = tailscale_ips().await {
+        pick_v4_v6(ts_ips)
+    } else if let Ok(explicit) = home.server.host.parse::<IpAddr>() {
+        let state = netwatch::interfaces::State::new().await;
+        let present = interface_ips(&state).any(|ip| ip == explicit);
+        if !present {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("explicit relay-off address {explicit} is not assigned to any active interface"),
+            ));
+        }
+        pick_v4_v6([explicit])
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "cannot query Tailscale via `tailscale status --json`; pass --ip <tailscale-ip> explicitly so CGNAT interfaces are not guessed",
+        ));
+    };
+    Ok(ip4
+        .map(|ip| SocketAddr::new(ip.into(), v4))
+        .into_iter()
+        .chain(ip6.map(|ip| SocketAddr::new(ip.into(), v6)))
+        .collect())
+}
+
 pub(super) async fn binds(home: &HomeAddr, v4: u16, v6: u16) -> io::Result<Vec<SocketAddr>> {
     let (ip4, ip6) = if home.loopback() {
         (Some(Ipv4Addr::LOCALHOST), Some(Ipv6Addr::LOCALHOST))
     } else if home.relay_off {
-        let state = netwatch::interfaces::State::new().await;
-        let mut tail = interface_ips(&state).filter(|ip| tailnet(*ip)).collect::<BTreeSet<_>>();
-        let ip4 = tail.extract_if(.., |ip| ip.is_ipv4()).find_map(|ip| match ip {
-            IpAddr::V4(ip) => Some(ip),
-            _ => None,
-        });
-        let ip6 = tail.into_iter().find_map(|ip| match ip {
-            IpAddr::V6(ip) => Some(ip),
-            _ => None,
-        });
+        let (ip4, ip6) = if let Some(ts_ips) = tailscale_ips().await {
+            pick_v4_v6(ts_ips)
+        } else {
+            // Without tailscaled CLI, only trust named tailscale interfaces or Tailscale's unique ULA prefix
+            // (never arbitrary RFC 6598 100.64/10 CGNAT addresses).
+            let state = netwatch::interfaces::State::new().await;
+            let verified = state
+                .interfaces
+                .iter()
+                .filter(|(_, iface)| iface.is_up())
+                .flat_map(|(name, iface)| {
+                    let ts_iface = is_tailscale_interface(name);
+                    iface.addrs().map(move |net| (ts_iface, net.addr()))
+                })
+                .filter(|&(ts_iface, ip)| tailnet(ip) && (ts_iface || ip.is_ipv6()))
+                .map(|(_, ip)| ip)
+                .collect::<BTreeSet<_>>();
+            pick_v4_v6(verified)
+        };
         if ip4.is_none() && ip6.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
-                "relay-off Home needs an active Tailscale address",
+                "relay-off Home needs an active Tailscale address (`tailscale status --json` or a tailscale interface)",
             ));
         }
         (ip4, ip6)
@@ -329,4 +412,21 @@ pub(super) fn log_paths(conn: Connection, peer: iroh::EndpointId) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_tailscale_status_extracts_verified_tailnet_ips() {
+        let json = br#"{"Self":{"TailscaleIPs":["100.65.10.2","fd7a:115c:a1e0::42","192.168.1.5"]}}"#;
+        let ips = parse_tailscale_status(json).unwrap();
+        assert_eq!(
+            ips,
+            vec!["100.65.10.2".parse::<IpAddr>().unwrap(), "fd7a:115c:a1e0::42".parse::<IpAddr>().unwrap()]
+        );
+        assert!(parse_tailscale_status(br#"{"Self":{"TailscaleIPs":["192.168.1.5"]}}"#).is_none());
+        assert!(parse_tailscale_status(b"not json").is_none());
+    }
 }

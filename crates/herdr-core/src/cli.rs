@@ -714,8 +714,35 @@ fn format_inbound(policy: &Value, inbound_names: Option<&Value>) -> String {
 
 /// A request as the JSON the API takes.
 fn home_output(value: &Value, show_ssh_invite: bool, tty_size: Option<(u16, u16)>) -> String {
+    if let Some(invites) = value["invites"].as_array() {
+        if invites.is_empty() {
+            return "No pending invitations.".into();
+        }
+        return invites
+            .iter()
+            .map(|inv| {
+                let id = inv["id"].as_str().unwrap_or("?");
+                let secs = inv["expires_in_secs"].as_u64().unwrap_or(0);
+                let kind = if inv["temp"] == true {
+                    format!("sandbox ({}s)", inv["ttl"].as_u64().unwrap_or(0))
+                } else {
+                    "member".into()
+                };
+                let inbound = format_inbound(&json!({"inbound": inv["inbound"]}), inv.get("inbound_names"));
+                format!("{id}  {kind:<16} in: {inbound}  expires in {secs}s")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    if let Some(cancelled) = value["cancelled"].as_u64() {
+        return match cancelled {
+            0 => "No pending invitations to cancel.".into(),
+            1 => "Cancelled 1 pending invitation.".into(),
+            n => format!("Cancelled {n} pending invitations."),
+        };
+    }
     if let Some(token) = value["token"].as_str() {
-        let mut out = format!("Run on the other device:\n  hc join {token}");
+        let mut out = format!("Run 'hc join' on the other device and paste this code:\n  {token}");
         if show_ssh_invite {
             let host = crate::platform::hostname();
             out.push_str(&format!("\n\nOr over SSH:\n  hc join {host}"));
@@ -773,6 +800,16 @@ fn home_output(value: &Value, show_ssh_invite: bool, tty_size: Option<(u16, u16)
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        if let Some(recent) = value["recent_joins"].as_array().filter(|list| !list.is_empty()) {
+            out.push_str("\n\nRecent joins:");
+            for entry in recent.iter().rev().take(5) {
+                let name = entry["name"].as_str().unwrap_or("?");
+                let kind = entry["kind"].as_str().unwrap_or("member");
+                let key = entry["key"].as_str().unwrap_or("");
+                let short = &key[..key.len().min(8)];
+                out.push_str(&format!("\n  {name:<16} ({kind})  {short}"));
+            }
+        }
         if let Some(waiting) = value["waiting"].as_str() {
             out = format!("Home is not listening yet ({waiting}).\n{out}");
         }

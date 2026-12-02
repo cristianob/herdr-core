@@ -117,14 +117,22 @@ pub enum HomeCmd {
 #[derive(Args, Default, Serialize, Deserialize)]
 pub struct InviteArgs {
     /// Enroll a temporary sandbox (outbound off: helpers here can only report to their parent agent).
-    #[arg(long, requires = "ttl")]
-    temp: bool,
+    #[arg(long, requires = "ttl", conflicts_with_all = ["list", "cancel"])]
+    pub(super) temp: bool,
     /// Sandbox lifetime from joining, e.g. 30m or 4h.
-    #[arg(long, requires = "temp", value_parser = ttl)]
-    ttl: Option<u64>,
+    #[arg(long, requires = "temp", value_parser = ttl, conflicts_with_all = ["list", "cancel"])]
+    pub(super) ttl: Option<u64>,
     /// Who can open terminals here: everyone, nobody, or comma-separated members.
-    #[arg(long, value_delimiter = ',')]
-    inbound: Vec<String>,
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["list", "cancel"])]
+    pub(super) inbound: Vec<String>,
+    /// List pending unused invitations without printing their secret codes.
+    #[arg(long, conflicts_with = "cancel")]
+    #[serde(default)]
+    pub(super) list: bool,
+    /// Cancel pending unused invitations (all, or pass an id prefix from --list).
+    #[arg(long, num_args = 0..=1, default_missing_value = "")]
+    #[serde(default)]
+    pub(super) cancel: Option<String>,
 }
 
 impl InviteArgs {
@@ -340,7 +348,7 @@ fn init(location: &Location, file: &Path, opts: InitOpts) -> io::Result<Value> {
         candidate.server = server.clone();
         candidate.qad = qad_port;
         candidate.relay_off = relay_off;
-        let binds = rt.block_on(net::binds(&candidate, server.port, server.port))?;
+        let binds = rt.block_on(net::binds_for_home(&candidate, server.port, server.port))?;
         https::check_binds(&binds, &candidate)?;
         let known = rt.block_on(net::known_servers(&server, relay_off));
         let readdressed = state.addr.server != server;
@@ -529,7 +537,7 @@ async fn serve(location: Location, startup_failure: &Path) -> io::Result<()> {
         let mut backoff = Duration::from_secs(1);
         loop {
             let attempt = async {
-                let binds = net::binds(&addr, addr.server.port, addr.server.port).await?;
+                let binds = net::binds_for_home(&addr, addr.server.port, addr.server.port).await?;
                 let (http, relay, qad) = https::listen(shared.clone(), &tls, &binds, &addr).await?;
                 let endpoint = if addr.relay_off {
                     net::endpoint(key.clone(), &[HOME_ALPN], Some(&addr), &binds).await?
@@ -678,7 +686,7 @@ async fn local_request(
                         entry
                     })
                     .collect();
-                let mut out = json!({"members": members});
+                let mut out = json!({"members": members, "recent_joins": state.recent_joins});
                 if let Some(reason) = wait_msg {
                     out["waiting"] = reason.into();
                 }

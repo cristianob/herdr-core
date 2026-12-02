@@ -21,6 +21,15 @@ use std::time::Duration;
 pub(super) const HINT_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const HINT_MIN_INTERVAL: Duration = Duration::from_secs(5);
 pub(super) const EXPIRED_TOMBSTONE_GRACE: u64 = 86_400;
+const MAX_RECENT_JOINS: usize = 20;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct RecentJoin {
+    pub(super) name: String,
+    pub(super) key: EndpointId,
+    pub(super) kind: String,
+    pub(super) joined_at: u64,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct State {
@@ -39,6 +48,8 @@ pub(super) struct State {
     pub(super) expired_revoked: BTreeMap<EndpointId, u64>,
     #[serde(default)]
     pub(super) designated: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) recent_joins: Vec<RecentJoin>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -231,6 +242,12 @@ impl Shared {
     }
 
     pub(super) fn invite(&self, args: InviteArgs) -> io::Result<Value> {
+        if args.list {
+            return Ok(self.list_invites());
+        }
+        if let Some(prefix) = args.cancel.as_deref() {
+            return self.cancel_invites(prefix);
+        }
         if args.temp != args.ttl.is_some() || args.ttl == Some(0) {
             return Err(error("give --temp and --ttl together"));
         }
@@ -246,6 +263,66 @@ impl Shared {
         self.persist(&mut state, next)?;
         let payload = Invite { home: state.addr.clone(), token }.encode()?;
         Ok(json!({"token": payload, "expires_in_secs": 600}))
+    }
+
+    fn list_invites(&self) -> Value {
+        let state = self.lock();
+        let now = clock();
+        let invites: Vec<Value> = state
+            .invites
+            .iter()
+            .filter(|(_, r)| r.used_by.is_none() && r.deadline > now)
+            .map(|(hash, r)| {
+                let mut entry = json!({
+                    "id": &hash[..hash.len().min(8)],
+                    "expires_in_secs": r.deadline.saturating_sub(now),
+                    "temp": r.ttl.is_some(),
+                    "inbound": r.inbound,
+                });
+                if let Some(ttl) = r.ttl {
+                    entry["ttl"] = ttl.into();
+                }
+                if let Some(names) =
+                    inbound_names(&state.book, &Policy { inbound: r.inbound.clone(), ..Policy::default() })
+                {
+                    entry["inbound_names"] = json!(names);
+                }
+                entry
+            })
+            .collect();
+        json!({"invites": invites})
+    }
+
+    fn cancel_invites(&self, prefix: &str) -> io::Result<Value> {
+        let mut state = self.lock();
+        let now = clock();
+        let mut next = state.clone();
+        let prefix = prefix.trim();
+        let targets: Vec<String> = next
+            .invites
+            .iter()
+            .filter(|(hash, r)| {
+                r.used_by.is_none() && r.deadline > now && (prefix.is_empty() || hash.starts_with(prefix))
+            })
+            .map(|(hash, _)| hash.clone())
+            .collect();
+        if !prefix.is_empty() {
+            if targets.is_empty() {
+                return Err(error(format!("no pending invitation matches {prefix:?}")));
+            }
+            if targets.len() > 1 {
+                return Err(error(format!("invitation id {prefix:?} is ambiguous; give more characters")));
+            }
+        }
+        let cancelled = targets.len();
+        for hash in targets {
+            next.invites.remove(&hash);
+        }
+        next.invites.retain(|_, r| r.deadline > now);
+        if cancelled > 0 || next.invites.len() != state.invites.len() {
+            self.persist(&mut state, next)?;
+        }
+        Ok(json!({"cancelled": cancelled}))
     }
 
     pub(super) fn enroll(&self, enroll: Enroll) -> io::Result<Snapshot> {
@@ -311,13 +388,33 @@ impl Shared {
             inbound: redemption.inbound.clone(),
         };
         let member_key = member.key;
+        let member_name = member.name.clone();
+        let kind = if redemption.ttl.is_some() {
+            "sandbox"
+        } else if member.core.is_some() {
+            "core"
+        } else {
+            "client"
+        };
         let mut next = state.clone();
         next.prune_expired_tombstones(now, EXPIRED_TOMBSTONE_GRACE);
         next.invites.get_mut(&token).unwrap().used_by = Some(member_key);
         next.book.members.insert(member_key, member);
         next.book.revision += 1;
+        next.recent_joins.push(RecentJoin {
+            name: member_name.clone(),
+            key: member_key,
+            kind: kind.into(),
+            joined_at: now,
+        });
+        if next.recent_joins.len() > MAX_RECENT_JOINS {
+            let excess = next.recent_joins.len() - MAX_RECENT_JOINS;
+            next.recent_joins.drain(..excess);
+        }
         next.check_book_size()?;
         self.persist(&mut state, next)?;
+        let short_key = member_key.to_string();
+        eprintln!("Home: enrolled {member_name} ({kind}, key {})", &short_key[..short_key.len().min(8)]);
         self.snapshot(&state, member_key)
     }
 
@@ -634,6 +731,7 @@ impl State {
             revoked: BTreeSet::new(),
             expired_revoked: BTreeMap::new(),
             designated: None,
+            recent_joins: Vec::new(),
         };
         https::issue_leaf(&mut state)?;
         Ok(state)
