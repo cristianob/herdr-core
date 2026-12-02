@@ -150,3 +150,83 @@ fn toggling_outbound_off_applies_immediately_without_restarting_cores() {
     let err: Value = serde_json::from_slice(&forced.stderr).unwrap();
     assert_eq!(err["error"]["kind"], "denied", "{err}");
 }
+
+#[test]
+fn restored_backup_cannot_resurrect_removed_device() {
+    let home = Home::new();
+    let desk = enabled_session();
+    let thief = enabled_session();
+    join(&desk, &home.invite(), &["--name", "desk"]);
+    join(&thief, &home.invite(), &["--name", "thief"]);
+    eventually(Duration::from_secs(8), || {
+        machine(&desk, "thief")["state"] == "connected" && machine(&thief, "desk")["state"] == "connected"
+    });
+    assert!(thief.hc(&["exec", "--on", "desk", "true"]).status.success());
+
+    // Snapshot home.json while thief is still a member, then remove thief.
+    let home_json = home.0.root.join("state/herdr-home/test/home.json");
+    let backup = std::fs::read(&home_json).unwrap();
+    home.0.json(&["home", "rm", "thief"]);
+    eventually(Duration::from_secs(8), || {
+        machine(&desk, "thief").is_null() && thief.json(&["home", "status"])["control"] == "removed"
+    });
+
+    // Stop Home and restore the older home.json backup.
+    home.0.json(&["home", "stop"]);
+    std::fs::write(&home_json, &backup).unwrap();
+
+    // Part 1: `hc home serve` on the Home host refuses to start with an older book than the designated core's cache.
+    let mut serve_cmd = home.0.cmd();
+    serve_cmd.args(["home", "serve"]);
+    let mut probe_serve = serve_cmd.spawn().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let exited = loop {
+        if let Some(status) = probe_serve.try_wait().unwrap() {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = home.0.hc(&["home", "stop"]);
+            let _ = probe_serve.kill();
+            let _ = probe_serve.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        exited.is_some_and(|s| !s.success()),
+        "hc home serve must exit with an error for an older restored home.json backup, got {exited:?}"
+    );
+
+    // Part 2: Even if a rolled-back backup runs without the designated core's local cache and advances
+    // its revision past desk's cached revision, desk permanently remembers thief as removed.
+    let _ = std::fs::remove_file(home.0.root.join("state/herdr-core/test/home-member.json"));
+    let mut serve = home.0.cmd();
+    serve.args(["home", "serve"]);
+    let mut child = serve.spawn().unwrap();
+    eventually(Duration::from_secs(8), || home.0.hc(&["--json", "home", "ls"]).status.success());
+
+    // Thief strips its own revoked receipt and restarts its core.
+    let thief_member_path = thief.root.join("state/herdr-core/test/home-member.json");
+    let mut thief_local: Value = serde_json::from_slice(&std::fs::read(&thief_member_path).unwrap()).unwrap();
+    thief_local.as_object_mut().unwrap().remove("revoked");
+    std::fs::write(&thief_member_path, serde_json::to_vec(&thief_local).unwrap()).unwrap();
+    thief.json(&["server", "restart"]);
+
+    // Advance the rolled-back Home's revision past desk's cached revision via ordinary access edits.
+    home.0.json(&["home", "access", "thief", "--inbound", "nobody"]);
+    home.0.json(&["home", "access", "thief", "--inbound", "everyone"]);
+    home.0.json(&["home", "access", "thief", "--inbound", "nobody"]);
+    home.0.json(&["home", "access", "thief", "--inbound", "everyone"]);
+
+    // Wait for desk to receive the newer revision and verify thief is still never trusted.
+    eventually(Duration::from_secs(8), || desk.json(&["home", "status"])["control"] == "connected");
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(machine(&desk, "thief").is_null(), "desk must never resurrect removed member thief");
+    assert!(
+        !thief.hc(&["exec", "--on", "desk", "true"]).status.success(),
+        "resurrected thief must not be able to run commands on desk"
+    );
+
+    let _ = home.0.hc(&["home", "stop"]);
+    let _ = child.wait();
+}

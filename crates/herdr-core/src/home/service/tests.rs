@@ -11,7 +11,7 @@ fn make_member(name: &str, policy: Policy) -> Member {
 }
 
 #[test]
-fn filtered_hints_only_include_peers_reachable_in_either_direction() {
+fn filtered_hints_only_include_peers_recipient_can_dial() {
     let mut state = State::new(Server::new("127.0.0.1".into(), 8443).unwrap(), None, false).unwrap();
     let desk = make_member("desk", Policy::default());
     let phone = make_member("phone", Policy::default());
@@ -36,14 +36,61 @@ fn filtered_hints_only_include_peers_reachable_in_either_direction() {
     }
     let state = shared.lock();
     let now = clock();
+    // Outbound-off sandbox cannot dial anyone and must not receive any peer IP hints.
     let sandbox_hints = shared.filtered_hints(&state.book, sandbox_key, now);
-    assert_eq!(sandbox_hints.keys().copied().collect::<Vec<_>>(), vec![desk_key]);
+    assert!(sandbox_hints.is_empty(), "sandbox must not receive peer hints: {sandbox_hints:?}");
 
     let phone_hints = shared.filtered_hints(&state.book, phone_key, now);
     assert_eq!(phone_hints.keys().copied().collect::<Vec<_>>(), vec![desk_key]);
 
     let desk_hints = shared.filtered_hints(&state.book, desk_key, now);
     assert_eq!(desk_hints.keys().copied().collect::<BTreeSet<_>>(), BTreeSet::from([phone_key, sandbox_key]));
+}
+
+#[test]
+fn oversized_book_is_refused_before_commit_while_reductions_and_revocations_succeed() {
+    let dir = crate::test_tmp().join(format!("hc-book-cap-{}", platform::random_hex()));
+    platform::private_dir(&dir).unwrap();
+    let file = dir.join("home.json");
+    let mut state = State::new(Server::new("127.0.0.1".into(), 8443).unwrap(), None, false).unwrap();
+    let mut keys = Vec::new();
+    for i in 0..80 {
+        let m = make_member(&format!("m{i}"), Policy::default());
+        keys.push(m.key);
+        state.book.members.insert(m.key, m);
+    }
+    let all_keys: BTreeSet<_> = keys.iter().copied().collect();
+    // Fill selected lists up close to MAX_SIGNED_BOOK (~384 KiB).
+    let mut oversized_hit = false;
+    for &k in &keys {
+        let mut candidate = state.clone();
+        candidate.book.members.get_mut(&k).unwrap().policy.inbound = Inbound::Selected(all_keys.clone());
+        candidate.book.revision += 1;
+        if candidate.check_book_size().is_err() {
+            oversized_hit = true;
+            // Even when full, shrinking an existing policy or revoking a member must still succeed.
+            let mut shrink = candidate.clone();
+            shrink.book.members.get_mut(&k).unwrap().policy.inbound = Inbound::Nobody;
+            assert!(shrink.check_book_growth(Some(&candidate)).is_ok());
+            break;
+        }
+        state = candidate;
+    }
+    assert!(oversized_hit, "80 members with full selected lists should exceed MAX_SIGNED_BOOK");
+    state::save(&file, &state).unwrap();
+    let shared = Shared::new(file, state);
+    // Revoking a member always works and resulting Snapshot fits under MAX_BOOK.
+    let target = keys[0];
+    let removed = shared.remove(&target.to_string()).unwrap();
+    assert_eq!(removed, target);
+    let snap = {
+        let st = shared.lock();
+        let signed = book::SignedBook::new(&st.book, &SecretKey::from_bytes(&st.key)).unwrap();
+        book::Snapshot { book: signed, hints: shared.filtered_hints(&st.book, keys[1], clock()) }
+    };
+    let wire = serde_json::to_vec(&book::Control::Book(snap)).unwrap();
+    assert!(wire.len() <= book::MAX_BOOK, "snapshot wire size {} > MAX_BOOK", wire.len());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

@@ -483,6 +483,14 @@ async fn serve(location: Location, startup_failure: &Path) -> io::Result<()> {
     }
     let path = location.state.join("home.json");
     let mut state: State = serde_json::from_slice(&std::fs::read(&path)?)?;
+    if let Ok(paths) = Paths::from_env()
+        && let Ok(Some(cached)) = super::member::cached_revision(&paths, &state.addr)
+        && state.book.revision < cached
+    {
+        return Err(error(
+            "Home state is older than this device's cached member list; refusing to start a restored backup (remove home.json and create a fresh Home instead)",
+        ));
+    }
     if state.sync_host() {
         state::save(&path, &state)?;
     }
@@ -752,7 +760,13 @@ fn read_tty_invite(mut reader: impl io::BufRead) -> io::Result<Invite> {
             return Err(error("Home invitation is too large"));
         }
         let clean: String = input.chars().filter(|c| !c.is_whitespace()).collect();
-        if !clean.starts_with("herdr-home/0:") && !"herdr-home/0:".starts_with(&clean) {
+        if !clean.starts_with("herdr-home/") && !"herdr-home/".starts_with(&clean) {
+            break;
+        }
+        if clean.starts_with("herdr-home/")
+            && !clean.starts_with("herdr-home/0:")
+            && !"herdr-home/0:".starts_with(&clean)
+        {
             break;
         }
         if let Ok(invite) = Invite::decode(&input) {
@@ -767,7 +781,7 @@ pub fn join(paths: &Paths, mut args: Join) -> io::Result<Value> {
     let invite = match args.target.take() {
         Some(arg) => {
             let trimmed: String = arg.chars().filter(|c| !c.is_whitespace()).collect();
-            let raw = if trimmed.starts_with("herdr-home/0:") {
+            let raw = if trimmed.starts_with("herdr-home/") {
                 if trimmed.len() > book::MAX_JOIN {
                     return Err(error("Home invitation is too large"));
                 }

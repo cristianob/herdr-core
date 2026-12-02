@@ -200,13 +200,30 @@ impl Shared {
     }
 
     pub(super) fn filtered_hints(&self, book: &Book, recipient: EndpointId, now: u64) -> Hints {
-        self.hints
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .filter(|&(&peer, _)| book.allows(recipient, peer, now) || book.allows(peer, recipient, now))
-            .map(|(peer, addrs)| (*peer, addrs.clone()))
-            .collect()
+        let raw = self.hints.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out = Hints::new();
+        let mut budget = 2usize; // `{}`
+        for (&peer, addrs) in raw.iter() {
+            if !book.allows(recipient, peer, now) {
+                continue;
+            }
+            // Rough conservative bound per entry (key + up to 32 socket addrs) so Snapshot never exceeds MAX_BOOK.
+            let est = 80 + addrs.len() * 56;
+            if budget + est > book::MAX_SNAPSHOT_HINTS {
+                // Keep at least a small slice per peer if budget is tight.
+                let room = book::MAX_SNAPSHOT_HINTS.saturating_sub(budget + 80) / 56;
+                if room == 0 {
+                    break;
+                }
+                let trimmed = addrs.iter().take(room).copied().collect::<Vec<_>>();
+                budget += 80 + trimmed.len() * 56;
+                out.insert(peer, trimmed);
+                continue;
+            }
+            budget += est;
+            out.insert(peer, addrs.clone());
+        }
+        out
     }
 
     fn snapshot(&self, state: &State, recipient: EndpointId) -> io::Result<Snapshot> {
@@ -239,8 +256,7 @@ impl Shared {
             .get(&token)
             .filter(|invite| invite.deadline > clock())
             .ok_or_else(|| error("invitation is invalid or expired"))?;
-        enroll.verify(state.addr.key)?;
-        let mut member = enroll.member;
+        let mut member = enroll.verify(state.addr.key)?;
         if state.revoked.contains(&member.key) {
             return Err(crate::home::removed_error());
         }
@@ -300,6 +316,7 @@ impl Shared {
         next.invites.get_mut(&token).unwrap().used_by = Some(member_key);
         next.book.members.insert(member_key, member);
         next.book.revision += 1;
+        next.check_book_size()?;
         self.persist(&mut state, next)?;
         self.snapshot(&state, member_key)
     }
@@ -414,6 +431,7 @@ impl Shared {
         }
         if state.book.members[&key].policy != *policy {
             next.book.revision += 1;
+            next.check_book_growth(Some(&state))?;
             self.persist(&mut state, next)?;
         }
         let member = &state.book.members[&key];
@@ -506,12 +524,17 @@ impl Shared {
     ) -> io::Result<()> {
         loop {
             let mut addresses = book::read::<Vec<SocketAddr>>(rx, book::MAX_JOIN).await?;
+            let home_addr = {
+                let state = self.lock();
+                if !is_core || !state.book.members.contains_key(&id) {
+                    continue;
+                }
+                state.addr.clone()
+            };
+            addresses.retain(|addr| home_addr.valid_hint(*addr));
             addresses.truncate(32);
             addresses.sort_unstable();
             addresses.dedup();
-            if !is_core || !self.lock().book.members.contains_key(&id) {
-                continue;
-            }
             self.pending_hints.lock().unwrap_or_else(|p| p.into_inner()).insert(id, addresses);
         }
     }
@@ -635,6 +658,27 @@ impl State {
 
     fn removal_receipt(&self, key: EndpointId) -> Revocation {
         Revocation::new(&SecretKey::from_bytes(&self.key), key, self.book.revision)
+    }
+
+    pub(super) fn check_book_size(&self) -> io::Result<()> {
+        self.check_book_growth(None)
+    }
+
+    pub(super) fn check_book_growth(&self, previous: Option<&Self>) -> io::Result<()> {
+        let key = SecretKey::from_bytes(&self.key);
+        let next_len = serde_json::to_vec(&SignedBook::new(&self.book, &key)?)?.len();
+        if next_len <= book::MAX_SIGNED_BOOK {
+            return Ok(());
+        }
+        if let Some(prev) = previous {
+            let prev_len = serde_json::to_vec(&SignedBook::new(&prev.book, &key)?)?.len();
+            if next_len < prev_len {
+                return Ok(());
+            }
+        }
+        Err(error(
+            "Home member list has reached its size limit; shorten selected access lists or remove unused members",
+        ))
     }
 
     pub(super) fn set_known(&mut self, known: Vec<Server>) -> bool {

@@ -11,7 +11,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(super) const MAX_BOOK: usize = 512 * 1024;
+pub(super) const MAX_SIGNED_BOOK: usize = 384 * 1024;
+pub(super) const MAX_SNAPSHOT_HINTS: usize = 96 * 1024;
 pub(super) const MAX_JOIN: usize = 4096;
+pub(super) const VERSION_MISMATCH: &str = "this needs a newer Herdr, run hc update";
 const PREFIX: &str = "herdr-home/0:";
 const BOOK_DOMAIN: &[u8] = b"herdr-home/0 book\0";
 const JOIN_DOMAIN: &[u8] = b"herdr-home/0 join\0";
@@ -125,6 +128,24 @@ impl HomeAddr {
 
     pub fn allows_ip(&self, ip: IpAddr) -> bool {
         !self.relay_off || super::net::tailnet(ip) || (self.loopback() && ip.is_loopback())
+    }
+
+    pub fn valid_hint(&self, addr: SocketAddr) -> bool {
+        if addr.port() == 0 {
+            return false;
+        }
+        let ip = addr.ip();
+        if ip.is_unspecified() || ip.is_multicast() {
+            return false;
+        }
+        if ip.is_loopback() && !self.loopback() {
+            return false;
+        }
+        let valid_scope = match ip {
+            IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_broadcast(),
+            IpAddr::V6(v6) => !v6.is_unicast_link_local(),
+        };
+        valid_scope && self.allows_ip(ip)
     }
 
     pub fn loopback(&self) -> bool {
@@ -243,7 +264,11 @@ impl Invite {
 
     pub fn decode(input: &str) -> io::Result<Self> {
         let clean: String = input.chars().filter(|c| !c.is_whitespace()).collect();
-        let data = clean.strip_prefix(PREFIX).ok_or_else(|| error("expected a herdr-home/0 invitation"))?;
+        let data = match clean.strip_prefix(PREFIX) {
+            Some(data) => data,
+            None if clean.starts_with("herdr-home/") => return Err(error(VERSION_MISMATCH)),
+            None => return Err(error("expected a herdr-home/0 invitation")),
+        };
         let wire: InviteWire = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(data).map_err(error)?)?;
         if wire.token.len() != 64 {
             return Err(error("invalid Home invitation"));
@@ -271,13 +296,31 @@ pub(super) struct Member {
     pub policy: Policy,
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Inbound {
     #[default]
     Everyone,
     Selected(BTreeSet<EndpointId>),
     Nobody,
+}
+
+impl<'de> Deserialize<'de> for Inbound {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value {
+            serde_json::Value::String(s) if s == "everyone" => Ok(Self::Everyone),
+            serde_json::Value::String(s) if s == "nobody" => Ok(Self::Nobody),
+            serde_json::Value::Object(mut map) if map.len() == 1 && map.contains_key("selected") => {
+                let raw = map.remove("selected").expect("checked");
+                let keys: BTreeSet<EndpointId> = serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+                Ok(Self::Selected(keys))
+            }
+            // Unknown future variants fail closed so older members keep syncing revocations.
+            serde_json::Value::String(_) | serde_json::Value::Object(_) => Ok(Self::Nobody),
+            other => Err(serde::de::Error::custom(format!("invalid inbound policy: {other}"))),
+        }
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,8 +341,14 @@ impl Policy {
     }
 }
 
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Book {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub version: u32,
     pub revision: u64,
     pub members: BTreeMap<EndpointId, Member>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -348,6 +397,9 @@ impl SignedBook {
     pub fn verify(&self, key: EndpointId) -> io::Result<Book> {
         key.verify(&[BOOK_DOMAIN, self.payload.as_bytes()].concat(), &self.signature).map_err(error)?;
         let book: Book = serde_json::from_str(&self.payload)?;
+        if book.version > 0 {
+            return Err(error(VERSION_MISMATCH));
+        }
         let mut cores = BTreeSet::new();
         for (key, member) in &book.members {
             if *key != member.key || member.core.as_ref().is_some_and(|core| !cores.insert(&core.id)) {
@@ -414,21 +466,34 @@ impl Revocation {
 pub(super) struct Enroll {
     pub token: String,
     pub member: Member,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<String>,
     pub signature: Signature,
 }
 
 impl Enroll {
     pub fn new(invite: Invite, member: Member, key: &SecretKey) -> io::Result<Self> {
-        let signature = key.sign(&Self::message(invite.home.key, &invite.token, &member)?);
-        Ok(Self { token: invite.token, member, signature })
+        let payload = serde_json::to_string(&(invite.home.key, &invite.token, &member))?;
+        let signature = key.sign(&[JOIN_DOMAIN, payload.as_bytes()].concat());
+        Ok(Self { token: invite.token, member, payload: Some(payload), signature })
     }
 
-    pub fn verify(&self, home: EndpointId) -> io::Result<()> {
-        self.member.key.verify(&Self::message(home, &self.token, &self.member)?, &self.signature).map_err(error)
-    }
-
-    fn message(home: EndpointId, token: &str, member: &Member) -> io::Result<Vec<u8>> {
-        Ok([JOIN_DOMAIN, &serde_json::to_vec(&(home, token, member))?].concat())
+    /// Verifies the enrollment signature and returns the signed `Member`.
+    /// When `payload` is present, verifies the signature over the raw bytes before deserializing
+    /// so unknown forward-compatible fields never break signature verification.
+    pub fn verify(&self, home: EndpointId) -> io::Result<Member> {
+        if let Some(payload) = &self.payload {
+            let (signed_home, signed_token, signed_member): (EndpointId, String, Member) =
+                serde_json::from_str(payload)?;
+            if signed_home != home || signed_token != self.token {
+                return Err(error("enrollment payload does not match invitation"));
+            }
+            signed_member.key.verify(&[JOIN_DOMAIN, payload.as_bytes()].concat(), &self.signature).map_err(error)?;
+            return Ok(signed_member);
+        }
+        let legacy = [JOIN_DOMAIN, &serde_json::to_vec(&(home, &self.token, &self.member))?].concat();
+        self.member.key.verify(&legacy, &self.signature).map_err(error)?;
+        Ok(self.member.clone())
     }
 }
 
@@ -657,5 +722,67 @@ mod tests {
         assert!(!json.contains("\"host\""));
         let decoded: Book = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.host, None);
+    }
+
+    #[test]
+    fn valid_hint_rejects_unroutable_and_non_loopback_reflection_targets() {
+        let public = HomeAddr {
+            server: Server::new("home.example.com".into(), 8443).unwrap(),
+            qad: None,
+            ca_sha256: [1; 32],
+            key: SecretKey::generate().public(),
+            known: Vec::new(),
+            relay_off: false,
+        };
+        assert!(public.valid_hint("203.0.113.10:5555".parse().unwrap()));
+        assert!(!public.valid_hint("203.0.113.10:0".parse().unwrap()));
+        assert!(!public.valid_hint("0.0.0.0:5555".parse().unwrap()));
+        assert!(!public.valid_hint("127.0.0.1:5555".parse().unwrap()));
+        assert!(!public.valid_hint("[::1]:5555".parse().unwrap()));
+        assert!(!public.valid_hint("169.254.1.2:5555".parse().unwrap()));
+        assert!(!public.valid_hint("[fe80::1]:5555".parse().unwrap()));
+        assert!(!public.valid_hint("224.0.0.1:5555".parse().unwrap()));
+        assert!(!public.valid_hint("255.255.255.255:5555".parse().unwrap()));
+
+        let local = HomeAddr { server: Server::new("127.0.0.1".into(), 8443).unwrap(), ..public };
+        assert!(local.valid_hint("127.0.0.1:5555".parse().unwrap()));
+        assert!(!local.valid_hint("127.0.0.1:0".parse().unwrap()));
+    }
+
+    #[test]
+    fn enroll_verifies_raw_payload_and_unknown_inbound_and_versions_degrade_safely() {
+        let home_key = SecretKey::generate();
+        let member_key = SecretKey::generate();
+        let m = Member { key: member_key.public(), name: "desk".into(), core: None, policy: Policy::default() };
+        let token = "a".repeat(64);
+        // Raw payload with an extra unknown field still verifies cleanly without re-serialization.
+        let payload = serde_json::json!([
+            home_key.public(),
+            token,
+            {"key": m.key, "name": "desk", "core": null, "future_field": 123}
+        ])
+        .to_string();
+        let sig = member_key.sign(&[JOIN_DOMAIN, payload.as_bytes()].concat());
+        let enroll = Enroll { token: token.clone(), member: m.clone(), payload: Some(payload), signature: sig };
+        assert_eq!(enroll.verify(home_key.public()).unwrap().name, "desk");
+
+        // Legacy Enroll without `payload` still verifies.
+        let legacy_sig =
+            member_key.sign(&[JOIN_DOMAIN, &serde_json::to_vec(&(home_key.public(), &token, &m)).unwrap()].concat());
+        let legacy = Enroll { token, member: m, payload: None, signature: legacy_sig };
+        assert_eq!(legacy.verify(home_key.public()).unwrap().name, "desk");
+
+        // Unknown Inbound variants deserialize fail-closed to Nobody.
+        let unknown_str: Inbound = serde_json::from_str("\"future_mode\"").unwrap();
+        let unknown_obj: Inbound = serde_json::from_str("{\"group\":[\"ops\"]}").unwrap();
+        assert_eq!(unknown_str, Inbound::Nobody);
+        assert_eq!(unknown_obj, Inbound::Nobody);
+
+        // Future invite and book versions return a friendly upgrade message.
+        let err = Invite::decode("herdr-home/1:AAAA").err().expect("future invite rejected");
+        assert_eq!(err.to_string(), VERSION_MISMATCH);
+        let future = Book { version: 1, revision: 1, ..Book::default() };
+        let signed = SignedBook::new(&future, &home_key).unwrap();
+        assert_eq!(signed.verify(home_key.public()).err().expect("future book rejected").to_string(), VERSION_MISMATCH);
     }
 }

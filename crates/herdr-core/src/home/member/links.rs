@@ -91,10 +91,10 @@ impl View {
     }
 
     pub(super) fn cut_lines(&mut self, me: EndpointId) {
-        let (book, blocked) = (&self.book, &self.blocked);
+        let (book, blocked, seen_removed) = (&self.book, &self.blocked, &self.seen_removed);
         self.lines.retain(|line| {
             let (Some(conn), Some(ended)) = (line.conn.upgrade(), line.ended.upgrade()) else { return false };
-            if !allowed(book, blocked, me, conn.remote_id(), line.outgoing) {
+            if !allowed(book, blocked, seen_removed, me, conn.remote_id(), line.outgoing) {
                 ended.send_replace(true);
                 if conn.alpn() == CORE_ALPN {
                     conn.close(2u32.into(), b"Home access ended");
@@ -105,7 +105,9 @@ impl View {
         });
         self.shared.retain(|key, shared| {
             let Some(conn) = shared.conn.upgrade() else { return false };
-            if !allowed(book, blocked, me, *key, true) && !allowed(book, blocked, me, *key, false) {
+            if !allowed(book, blocked, seen_removed, me, *key, true)
+                && !allowed(book, blocked, seen_removed, me, *key, false)
+            {
                 conn.close(2u32.into(), b"Home access ended");
                 return false;
             }

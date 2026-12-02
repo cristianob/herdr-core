@@ -19,6 +19,8 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 mod links;
+#[cfg(test)]
+mod tests;
 pub(crate) use links::Peer;
 
 const TARGET: &str = "home:";
@@ -49,6 +51,28 @@ struct Local {
     snapshot: Option<Snapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revoked: Option<book::Revocation>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    seen_removed: BTreeSet<EndpointId>,
+    #[serde(skip)]
+    dirty: bool,
+}
+
+fn record_removed_keys(seen: &mut BTreeSet<EndpointId>, previous: &Book, next: &Book, self_key: EndpointId) {
+    for &key in previous.members.keys() {
+        if key != self_key && !next.members.contains_key(&key) {
+            seen.insert(key);
+        }
+    }
+}
+
+pub(super) fn cached_revision(paths: &Paths, addr: &HomeAddr) -> io::Result<Option<u64>> {
+    let file = paths.state.join("home-member.json");
+    let Some(local) = read_state::<Option<Local>>(&file)? else { return Ok(None) };
+    if !local.home.identity_matches(addr) {
+        return Ok(None);
+    }
+    let Some(snapshot) = &local.snapshot else { return Ok(None) };
+    Ok(Some(snapshot.book.verify(addr.key)?.revision))
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -87,6 +111,19 @@ fn save_hints(paths: &Paths, hints: &Hints) {
         && let Err(err) = write_secret_nosync(&paths.state.join("home-hints.json"), &bytes)
     {
         eprintln!("core: cannot cache Home hints: {err}");
+    }
+}
+
+async fn try_persist_local(paths: &Paths, local: &mut Local) -> bool {
+    match save_current(paths, local).await {
+        Ok(()) => {
+            local.dirty = false;
+            true
+        }
+        Err(err) => {
+            eprintln!("core: cannot save Home member list (will retry): {err}");
+            false
+        }
     }
 }
 
@@ -172,6 +209,8 @@ pub(super) fn designate(
             home: addr.clone(),
             snapshot: None,
             revoked: None,
+            seen_removed: BTreeSet::new(),
+            dirty: false,
         },
     };
     let key = SecretKey::from_bytes(&local.key).public();
@@ -179,8 +218,11 @@ pub(super) fn designate(
     let mut snapshot = record(member)?;
     let cached_hints = load_hints(paths);
     if let Some(previous) = local.snapshot {
+        let prev_book = previous.book.verify(addr.key)?;
         let book = snapshot.book.verify_update(addr.key, &previous.book)?;
-        merge_hints(&mut snapshot.hints, &cached_hints, &book, key);
+        record_removed_keys(&mut local.seen_removed, &prev_book, &book, key);
+        let active_addr = book.home.as_ref().unwrap_or(addr);
+        merge_hints(&mut snapshot.hints, &cached_hints, &book, active_addr, key);
     }
     save_hints(paths, &snapshot.hints);
     snapshot.hints.clear();
@@ -217,6 +259,8 @@ pub(super) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Valu
                             request_id,
                             snapshot: None,
                             revoked: None,
+                            seen_removed: BTreeSet::new(),
+                            dirty: false,
                         }
                     } else if local.home.server == invite.home.server {
                         return Err(error(
@@ -236,6 +280,8 @@ pub(super) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Valu
                     request_id,
                     snapshot: None,
                     revoked: None,
+                    seen_removed: BTreeSet::new(),
+                    dirty: false,
                 }
             }
         }
@@ -245,6 +291,8 @@ pub(super) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Valu
             request_id,
             snapshot: None,
             revoked: None,
+            seen_removed: BTreeSet::new(),
+            dirty: false,
         },
     };
     let key = SecretKey::from_bytes(&local.key);
@@ -277,11 +325,17 @@ pub(super) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Valu
     let mut snapshot = service::runtime()?.block_on(service::enroll(&addr, request))?;
     let cached_hints = load_hints(paths);
     let book = if let Some(previous) = &local.snapshot {
+        let prev_book = previous.book.verify(addr.key)?;
         let book = snapshot.book.verify_update(addr.key, &previous.book)?;
-        merge_hints(&mut snapshot.hints, &cached_hints, &book, key.public());
+        record_removed_keys(&mut local.seen_removed, &prev_book, &book, key.public());
+        let active_addr = book.home.as_ref().unwrap_or(&addr);
+        merge_hints(&mut snapshot.hints, &cached_hints, &book, active_addr, key.public());
         book
     } else {
-        snapshot.book.verify(addr.key)?
+        let book = snapshot.book.verify(addr.key)?;
+        let active_addr = book.home.as_ref().unwrap_or(&addr);
+        merge_hints(&mut snapshot.hints, &Hints::default(), &book, active_addr, key.public());
+        book
     };
     let member = book.members.get(&key.public()).ok_or_else(|| error("Home did not enroll this key"))?;
     save_hints(paths, &snapshot.hints);
@@ -297,13 +351,22 @@ pub(super) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Valu
     Ok(json!({"joined": member.name, "key": member.key}))
 }
 
-fn merge_hints(hints: &mut Hints, previous: &Hints, book: &Book, me: EndpointId) {
+fn merge_hints(hints: &mut Hints, previous: &Hints, book: &Book, home: &HomeAddr, me: EndpointId) {
     let now = clock();
-    let reachable = |key: &EndpointId| book.allows(me, *key, now) || book.allows(*key, me, now);
-    hints.retain(|key, _| reachable(key));
+    let can_dial = |key: &EndpointId| book.allows(me, *key, now);
+    hints.retain(|key, addrs| {
+        if !can_dial(key) {
+            return false;
+        }
+        addrs.retain(|addr| home.valid_hint(*addr));
+        !addrs.is_empty()
+    });
     for (key, addresses) in previous {
-        if reachable(key) {
-            hints.entry(*key).or_insert_with(|| addresses.clone());
+        if can_dial(key) {
+            let valid: Vec<SocketAddr> = addresses.iter().copied().filter(|addr| home.valid_hint(*addr)).collect();
+            if !valid.is_empty() {
+                hints.entry(*key).or_insert(valid);
+            }
         }
     }
 }
@@ -330,6 +393,7 @@ struct View {
     book: Book,
     hints: Hints,
     blocked: BTreeSet<EndpointId>,
+    seen_removed: BTreeSet<EndpointId>,
     lines: Vec<links::Line>,
     shared: BTreeMap<EndpointId, links::Shared>,
     next_shared_id: u64,
@@ -337,12 +401,19 @@ struct View {
 
 impl View {
     fn trusts(&self, me: EndpointId, peer: EndpointId, outgoing: bool) -> bool {
-        allowed(&self.book, &self.blocked, me, peer, outgoing)
+        allowed(&self.book, &self.blocked, &self.seen_removed, me, peer, outgoing)
     }
 }
 
-fn allowed(book: &Book, blocked: &BTreeSet<EndpointId>, me: EndpointId, peer: EndpointId, outgoing: bool) -> bool {
-    if blocked.contains(&peer) {
+fn allowed(
+    book: &Book,
+    blocked: &BTreeSet<EndpointId>,
+    seen_removed: &BTreeSet<EndpointId>,
+    me: EndpointId,
+    peer: EndpointId,
+    outgoing: bool,
+) -> bool {
+    if blocked.contains(&peer) || seen_removed.contains(&peer) {
         return false;
     }
     let (from, to) = if outgoing { (me, peer) } else { (peer, me) };
@@ -413,10 +484,11 @@ impl Home {
             .map(|m| m.name.clone())
     }
 
-    fn apply(&self, core: &Arc<Core>, book: Book, hints: Hints) {
+    fn apply(&self, core: &Arc<Core>, book: Book, hints: Hints, seen_removed: &BTreeSet<EndpointId>) {
         let mut view = self.view.lock().unwrap();
         view.book = book;
         view.hints = hints;
+        view.seen_removed.extend(seen_removed.iter().copied());
         self.reconcile(core, view);
     }
 
@@ -536,8 +608,17 @@ impl Home {
         let _connected_guard = ControlGuard(&self.control_connected);
         let follow = async {
             let mut first = true;
+            let mut persist_retry = tokio::time::interval(Duration::from_secs(2));
+            persist_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                match book::read(&mut rx, book::MAX_BOOK).await? {
+                let message = tokio::select! {
+                    msg = book::read(&mut rx, book::MAX_BOOK) => msg?,
+                    _ = persist_retry.tick(), if local.dirty => {
+                        try_persist_local(&core.paths, local).await;
+                        continue;
+                    }
+                };
+                match message {
                     book::Control::Book(snapshot) => {
                         if self.receive(core, local, snapshot).await? {
                             return Err(removed_error());
@@ -569,9 +650,13 @@ impl Home {
             let current = self.view.lock().unwrap();
             let previous = &local.snapshot.as_ref().expect("control has its enrollment book").book;
             let book = snapshot.book.verify_update(self.addr.key, previous)?;
-            merge_hints(&mut snapshot.hints, &current.hints, &book, self.endpoint.id());
+            let active_addr = book.home.as_ref().unwrap_or(&local.home);
+            merge_hints(&mut snapshot.hints, &current.hints, &book, active_addr, self.endpoint.id());
             let book_changed = book.revision != current.book.revision;
             let hints_changed = snapshot.hints != current.hints;
+            if book_changed {
+                record_removed_keys(&mut local.seen_removed, &current.book, &book, self.endpoint.id());
+            }
             (book, book_changed, hints_changed)
         };
         let removed = !book.members.contains_key(&self.endpoint.id());
@@ -585,13 +670,17 @@ impl Home {
                 }
                 local.home = addr.clone();
             }
-            self.apply(core, book, snapshot.hints.clone());
+            // Apply withdrawals in memory first so lines close immediately even if disk writes fail.
+            self.apply(core, book, snapshot.hints.clone(), &local.seen_removed);
             save_hints(&core.paths, &snapshot.hints);
             if book_changed {
                 snapshot.hints.clear();
                 local.snapshot = Some(snapshot);
-                save_current(&core.paths, local).await?;
+                local.dirty = true;
             }
+        }
+        if local.dirty {
+            try_persist_local(&core.paths, local).await;
         }
         Ok(removed)
     }
@@ -599,9 +688,11 @@ impl Home {
     async fn record_removal(&self, core: &Arc<Core>, local: &mut Local, receipt: book::Revocation) -> io::Result<()> {
         let revision = local.snapshot.as_ref().unwrap().book.verify(local.home.key)?.revision;
         receipt.verify(local.home.key, self.endpoint.id(), revision)?;
-        self.apply(core, Book::default(), Hints::default());
+        self.apply(core, Book::default(), Hints::default(), &local.seen_removed);
         local.revoked = Some(receipt);
-        save_current(&core.paths, local).await
+        local.dirty = true;
+        try_persist_local(&core.paths, local).await;
+        Ok(())
     }
 
     async fn expiry(&self, core: &Arc<Core>) {
@@ -654,7 +745,7 @@ impl Home {
             }
             let mut hints = Vec::new();
             if let Some(peer_hints) = view.hints.get(&key) {
-                for hint in peer_hints.iter().filter(|hint| home.allows_ip(hint.ip())) {
+                for hint in peer_hints.iter().filter(|hint| home.valid_hint(**hint)) {
                     addr = addr.with_ip_addr(*hint);
                     hints.push(*hint);
                 }
@@ -763,20 +854,22 @@ pub(crate) fn status(core: &Core) -> Result<crate::api::HomeStatusResult, RpcErr
     use crate::api::{HomeBlockedMember, HomeShadowedMember, HomeStatusResult};
     let ssh_machines: Vec<(String, String)> =
         { core.lock().machines.iter().filter(|m| !m.is_home()).map(|m| (m.id.clone(), m.name.clone())).collect() };
-    let shadowed_views = |book: Option<&Book>, blocked: &BTreeSet<EndpointId>, own: EndpointId| {
-        let Some(book) = book else { return Vec::new() };
-        book.members
-            .values()
-            .filter(|member| {
-                allowed(book, blocked, own, member.key, true) || allowed(book, blocked, own, member.key, false)
-            })
-            .filter_map(|member| {
-                let id = &member.core.as_ref()?.id;
-                let (_, machine) = ssh_machines.iter().find(|(ssh_id, _)| ssh_id == id)?;
-                Some(HomeShadowedMember { member: member.name.clone(), machine: machine.clone() })
-            })
-            .collect()
-    };
+    let shadowed_views =
+        |book: Option<&Book>, blocked: &BTreeSet<EndpointId>, seen_removed: &BTreeSet<EndpointId>, own: EndpointId| {
+            let Some(book) = book else { return Vec::new() };
+            book.members
+                .values()
+                .filter(|member| {
+                    allowed(book, blocked, seen_removed, own, member.key, true)
+                        || allowed(book, blocked, seen_removed, own, member.key, false)
+                })
+                .filter_map(|member| {
+                    let id = &member.core.as_ref()?.id;
+                    let (_, machine) = ssh_machines.iter().find(|(ssh_id, _)| ssh_id == id)?;
+                    Some(HomeShadowedMember { member: member.name.clone(), machine: machine.clone() })
+                })
+                .collect()
+        };
     let blocked_views = |keys: &BTreeSet<EndpointId>, book: Option<&Book>| {
         keys.iter()
             .map(|key| HomeBlockedMember {
@@ -790,7 +883,8 @@ pub(crate) fn status(core: &Core) -> Result<crate::api::HomeStatusResult, RpcErr
                          own: EndpointId,
                          book: Option<&Book>,
                          control: &str,
-                         blocked_keys: &BTreeSet<EndpointId>| {
+                         blocked_keys: &BTreeSet<EndpointId>,
+                         seen_removed: &BTreeSet<EndpointId>| {
         HomeStatusResult {
             joined: true,
             home_id: Some(home_id.to_string()),
@@ -799,14 +893,22 @@ pub(crate) fn status(core: &Core) -> Result<crate::api::HomeStatusResult, RpcErr
             key: Some(own.to_string()),
             control: Some(control.into()),
             blocked: blocked_views(blocked_keys, book),
-            shadowed: shadowed_views(book, blocked_keys, own),
+            shadowed: shadowed_views(book, blocked_keys, seen_removed, own),
         }
     };
     if let Some(home) = core.home.lock().unwrap().clone() {
         let view = home.view.lock().unwrap();
         let address = view.book.home.as_ref().unwrap_or(&home.addr).server.to_string();
         let control = if home.control_connected.load(Ordering::Relaxed) { "connected" } else { "offline" };
-        return Ok(joined_status(home.addr.key, address, home.endpoint.id(), Some(&view.book), control, &view.blocked));
+        return Ok(joined_status(
+            home.addr.key,
+            address,
+            home.endpoint.id(),
+            Some(&view.book),
+            control,
+            &view.blocked,
+            &view.seen_removed,
+        ));
     }
     let blocked_keys: BTreeSet<EndpointId> =
         read_state(&core.paths.state.join("home-blocked.json")).unwrap_or_default();
@@ -830,7 +932,15 @@ pub(crate) fn status(core: &Core) -> Result<crate::api::HomeStatusResult, RpcErr
     let member = book.as_ref().and_then(|book| book.members.get(&own));
     let removed = local.revoked.is_some() || member.is_none() || member.is_some_and(|m| !m.policy.live(clock()));
     let control = if removed { "removed" } else { "offline" };
-    Ok(joined_status(local.home.key, local.home.server.to_string(), own, book.as_ref(), control, &blocked_keys))
+    Ok(joined_status(
+        local.home.key,
+        local.home.server.to_string(),
+        own,
+        book.as_ref(),
+        control,
+        &blocked_keys,
+        &local.seen_removed,
+    ))
 }
 
 async fn leave_local(paths: &Paths) -> io::Result<crate::api::HomeLeaveResult> {
@@ -983,16 +1093,17 @@ async fn run(
     let home = Arc::new(Home {
         addr: local.home.clone(),
         endpoint,
-        view: Mutex::new(View { blocked, ..View::default() }),
+        view: Mutex::new(View { blocked, seen_removed: local.seen_removed.clone(), ..View::default() }),
         link_changed: Default::default(),
         control_connected: AtomicBool::new(false),
         instance: SecretKey::generate().to_bytes(),
     });
     let mut initial_hints = load_hints(&core.paths);
-    merge_hints(&mut initial_hints, &Hints::default(), &book, key.public());
+    let active_addr = book.home.as_ref().unwrap_or(&local.home);
+    merge_hints(&mut initial_hints, &Hints::default(), &book, active_addr, key.public());
     *core.home.lock().unwrap() = Some(home.clone());
     *retry_backoff = Duration::from_secs(1);
-    home.apply(core, book, initial_hints);
+    home.apply(core, book, initial_hints, &local.seen_removed);
     let follow = async {
         let mut backoff = Duration::from_secs(1);
         loop {
@@ -1009,6 +1120,9 @@ async fn run(
                 home.record_removal(core, &mut local, receipt).await.map_err(RunError::Permanent)?;
                 return Err(RunError::Permanent(removed_error()));
             }
+            if local.dirty {
+                try_persist_local(&core.paths, &mut local).await;
+            }
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(Duration::from_secs(30));
         }
@@ -1021,7 +1135,7 @@ async fn run(
         _ = home.clone().accept(core.clone()) => Err(RunError::Transient(error("Home endpoint stopped accepting"))),
     };
     *core.home.lock().unwrap() = None;
-    home.apply(core, Book::default(), Hints::default());
+    home.apply(core, Book::default(), Hints::default(), &local.seen_removed);
     home.endpoint.close().await;
     result
 }
@@ -1035,44 +1149,5 @@ fn tailscale_unreachable(name: &str, hints: &[SocketAddr]) -> String {
         format!(
             "{name} has no Tailscale address yet. Once it connects to the Home or connects here, it works both ways."
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tailscale_unreachable_explains_tailnet_direction_and_prefers_v4_hint() {
-        let hints = vec!["[fd7a:115c:a1e0::1]:55624".parse().unwrap(), "100.65.168.11:55624".parse().unwrap()];
-        let msg = tailscale_unreachable("mac", &hints);
-        assert!(msg.contains("mac doesn't answer over Tailscale (100.65.168.11:55624)"));
-        assert!(msg.contains("tailnet's access rules") && msg.contains("mac connecting here still works both ways"));
-        let empty = tailscale_unreachable("mac", &[]);
-        assert!(empty.contains("mac has no Tailscale address yet"));
-    }
-
-    #[tokio::test]
-    async fn wait_after_error_retries_transient_and_parks_permanent() {
-        let (tx, mut changes) = tokio::sync::watch::channel(());
-        let mut backoff = Duration::from_millis(20);
-        let transient = || RunError::Transient(io::Error::new(io::ErrorKind::AddrNotAvailable, "no tailscale"));
-        // Transient errors back off and double.
-        assert!(wait_after_error(transient(), &mut backoff, &mut changes, std::future::pending::<()>).await);
-        assert_eq!(backoff, Duration::from_millis(40));
-        // Network change wakes transient waits immediately and resets backoff.
-        backoff = Duration::from_secs(30);
-        let start = tokio::time::Instant::now();
-        assert!(wait_after_error(transient(), &mut backoff, &mut changes, || async {}).await);
-        assert!(start.elapsed() < Duration::from_secs(1));
-        assert_eq!(backoff, Duration::from_secs(1));
-        // Permanent errors park until enrollment changes.
-        let waiter = tokio::spawn(async move {
-            wait_after_error(RunError::Permanent(removed_error()), &mut backoff, &mut changes, || async {}).await
-        });
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        assert!(!waiter.is_finished(), "permanent error must park instead of retrying");
-        tx.send_replace(());
-        assert!(waiter.await.unwrap());
     }
 }
