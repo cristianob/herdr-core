@@ -290,6 +290,7 @@ impl Shared {
         Ok(signed)
     }
 
+    #[cfg(test)]
     pub(super) fn filtered_hints(&self, book: &Book, recipient: EndpointId, now: u64) -> Hints {
         self.filtered_hints_capped(book, recipient, now, book::MAX_SNAPSHOT_HINTS)
     }

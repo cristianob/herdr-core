@@ -223,6 +223,10 @@ fn describe_addr(addr: &HomeAddr) -> String {
     if extras.is_empty() { addr.server.to_string() } else { format!("{} ({})", addr.server, extras.join(", ")) }
 }
 
+fn rpc_io(e: crate::rpc::RpcError) -> io::Error {
+    if e.hint.trim().is_empty() { error(e.message) } else { error(format!("{} ({})", e.message, e.hint.trim())) }
+}
+
 fn invoke_invite(location: &Location, args: InviteArgs) -> io::Result<Value> {
     if args.list {
         let out = manage(location, json!({"method": "invite_list"}))?;
@@ -284,17 +288,17 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
         HomeCmd::Block(params) => {
             let paths = Paths::from_env().map_err(|e| error(e.message))?;
             let stream = crate::client::connect_or_start(&paths).map_err(|e| error(e.message))?;
-            crate::client::call(&stream, "home.block", serde_json::to_value(params)?).map_err(|e| error(e.message))
+            crate::client::call(&stream, "home.block", serde_json::to_value(params)?).map_err(rpc_io)
         }
         HomeCmd::Status => {
             let paths = Paths::from_env().map_err(|e| error(e.message))?;
             let stream = crate::client::connect_or_start(&paths).map_err(|e| error(e.message))?;
-            crate::client::call(&stream, "home.status", json!({})).map_err(|e| error(e.message))
+            crate::client::call(&stream, "home.status", json!({})).map_err(rpc_io)
         }
         HomeCmd::Leave => {
             let paths = Paths::from_env().map_err(|e| error(e.message))?;
             if let Some(stream) = crate::client::connect_existing(&paths) {
-                crate::client::call(&stream, "home.leave", json!({})).map_err(|e| error(e.message))
+                crate::client::call(&stream, "home.leave", json!({})).map_err(rpc_io)
             } else {
                 serde_json::to_value(super::member::leave_offline(&paths)?).map_err(Into::into)
             }

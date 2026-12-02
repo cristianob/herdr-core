@@ -1,4 +1,4 @@
-use super::{InviteArgs, Location, Outbound, book, manage, ttl};
+use super::{InviteArgs, Location, Outbound, book, invoke_invite, manage, ttl};
 use crate::home::net::error;
 use crate::machines::{self, Reach};
 use crate::paths::Paths;
@@ -39,11 +39,20 @@ pub struct HomeAddArgs {
 
 enum HomeControl {
     Local,
-    Remote { host_machine: String },
+    Remote { host_machine: String, expected_home: book::HomeAddr },
 }
 
 fn at_terminal() -> bool {
     io::stdin().is_terminal() && io::stderr().is_terminal()
+}
+
+fn format_remote_err(target: &str, err: crate::rpc::RpcError) -> io::Error {
+    let msg = if err.message.starts_with(&format!("{target}: ")) {
+        err.message
+    } else {
+        format!("{target}: {}", err.message)
+    };
+    if err.hint.trim().is_empty() { error(msg) } else { error(format!("{msg} ({})", err.hint.trim())) }
 }
 
 fn resolve_home_control(location: &Location, paths: &Paths) -> io::Result<HomeControl> {
@@ -51,17 +60,28 @@ fn resolve_home_control(location: &Location, paths: &Paths) -> io::Result<HomeCo
         return Ok(HomeControl::Local);
     }
     if let Some(host) = super::super::member::home_host_info(paths)? {
-        let host_core_id = host.host_core_id;
         let stream = crate::client::connect_or_start(paths).map_err(|e| error(e.message))?;
         let listed = crate::client::call(&stream, "machine.list", json!({})).map_err(|e| error(e.message))?;
-        if let Some(name) = listed["machines"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|m| m["id"].as_str() == Some(host_core_id.as_str()))
+        let expected_target = format!("home:{}", host.host_key);
+        let mut machines = listed["machines"].as_array().into_iter().flatten();
+        if let Some(name) = machines
+            .clone()
+            .find(|m| {
+                m["home"] == true
+                    && m["id"].as_str() == Some(host.host_core_id.as_str())
+                    && m["target"].as_str() == Some(expected_target.as_str())
+            })
             .and_then(|m| m["name"].as_str())
         {
-            return Ok(HomeControl::Remote { host_machine: name.to_owned() });
+            return Ok(HomeControl::Remote { host_machine: name.to_owned(), expected_home: host.addr });
+        }
+        if let Some(ssh_name) = machines
+            .find(|m| m["home"] != true && m["id"].as_str() == Some(host.host_core_id.as_str()))
+            .and_then(|m| m["name"].as_str())
+        {
+            return Err(error(format!(
+                "Home host core is shadowed by private SSH machine {ssh_name}; run `hc machine rm {ssh_name}` to manage Home over Home, or run `hc home add` on the Home machine"
+            )));
         }
     }
     Err(error(
@@ -69,22 +89,37 @@ fn resolve_home_control(location: &Location, paths: &Paths) -> io::Result<HomeCo
     ))
 }
 
+fn is_definitive_shell_missing(err: &crate::rpc::RpcError) -> bool {
+    let lower = err.message.to_ascii_lowercase();
+    matches!(err.kind.as_str(), "not_found" | "spawn_failed")
+        && (lower.contains("no such file")
+            || lower.contains("not found")
+            || lower.contains("cannot find the file")
+            || lower.contains("os error 2"))
+}
+
+fn windows_cmd_quote(arg: &str) -> String {
+    if arg.is_empty() || arg.contains([' ', '\t', '"', '&', '|', '<', '>', '^']) {
+        format!("\"{}\"", arg.replace('"', "\"\""))
+    } else {
+        arg.to_owned()
+    }
+}
+
 fn exec_on_home(paths: &Paths, host_machine: &str, hc_args: &[String]) -> io::Result<Value> {
     let stream = crate::client::connect_or_start(paths).map_err(|e| error(e.message))?;
-    let mut argv = vec![
+    let mut unix_argv = vec![
         "sh".to_string(),
         "-c".to_string(),
-        "p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; \
-         [ -x \"$p\" ] || p=$(command -v hc) || p=$HOME/.local/bin/hc; \
-         [ -x \"$p\" ] || { echo \"hc: command not found\" >&2; exit 127; }; \
-         exec \"$p\" \"$@\""
-            .to_string(),
+        format!(
+            "{}; [ -x \"$p\" ] || {{ echo \"hc: command not found\" >&2; exit 127; }}; exec \"$p\" \"$@\"",
+            machines::UNIX_FIND_HC
+        ),
         "--".to_string(),
     ];
-    argv.extend(hc_args.iter().cloned());
-    let run = |argv: Vec<String>| -> io::Result<Value> {
+    unix_argv.extend(hc_args.iter().cloned());
+    let run = |argv: Vec<String>| -> Result<Value, crate::rpc::RpcError> {
         crate::client::call(&stream, "machine.exec", json!({"on": host_machine, "argv": argv}))
-            .map_err(|e| error(e.message))
     };
     let decode = |field: &Value| -> String {
         field
@@ -93,23 +128,32 @@ fn exec_on_home(paths: &Paths, host_machine: &str, hc_args: &[String]) -> io::Re
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default()
     };
-    let res = match run(argv) {
+    let run_windows = || -> io::Result<Value> {
+        let joined = hc_args.iter().map(|a| windows_cmd_quote(a)).collect::<Vec<_>>().join(" ");
+        let script = format!(
+            "if exist \"%LOCALAPPDATA%\\Programs\\herdr-core\\herdr-core.exe\" (\"%LOCALAPPDATA%\\Programs\\herdr-core\\herdr-core.exe\" {joined}) \
+             else if exist \"%LOCALAPPDATA%\\herdr\\herdr-core.exe\" (\"%LOCALAPPDATA%\\herdr\\herdr-core.exe\" {joined}) \
+             else (herdr-core {joined})"
+        );
+        run(vec!["cmd".into(), "/d".into(), "/c".into(), script]).map_err(|e| error(e.message))
+    };
+    let res = match run(unix_argv) {
         Ok(res) if res["code"] == 0 => res,
         Ok(res) => {
             let stderr = decode(&res["stderr"]);
-            if stderr.contains("not found") || stderr.contains("is not recognized") {
-                let mut direct = vec!["herdr-core".to_string()];
-                direct.extend(hc_args.iter().cloned());
-                run(direct)?
+            if (res["code"] == 127 && !stderr.contains("hc: command not found"))
+                || stderr.contains("is not recognized")
+                || stderr.contains("CommandNotFoundException")
+            {
+                run_windows()?
             } else {
                 res
             }
         }
-        Err(_) => {
-            let mut direct = vec!["herdr-core".to_string()];
-            direct.extend(hc_args.iter().cloned());
-            run(direct)?
-        }
+        // Only fall back to Windows cmd on a definitive `sh` executable-not-found error,
+        // never on an ambiguous transport failure where the first call may already have run.
+        Err(e) if is_definitive_shell_missing(&e) => run_windows()?,
+        Err(e) => return Err(error(e.message)),
     };
     if res["code"] != 0 {
         let stderr = decode(&res["stderr"]);
@@ -133,23 +177,31 @@ fn exec_on_home(paths: &Paths, host_machine: &str, hc_args: &[String]) -> io::Re
     Err(error(format!("{host_machine}: unexpected reply from Home command")))
 }
 
-fn mint_invite(location: &Location, paths: &Paths, control: &HomeControl, args: &HomeAddArgs) -> io::Result<String> {
+struct MintedInvite {
+    token: String,
+    id: String,
+}
+
+fn mint_invite(
+    location: &Location,
+    paths: &Paths,
+    control: &HomeControl,
+    args: &HomeAddArgs,
+) -> io::Result<MintedInvite> {
+    let want_outbound_off = args.temp || matches!(args.outbound, Some(Outbound::Off));
     let reply = match control {
-        HomeControl::Local => manage(
+        HomeControl::Local => invoke_invite(
             location,
-            json!({
-                "method": "invite",
-                "args": InviteArgs {
-                    temp: args.temp,
-                    ttl: args.ttl,
-                    inbound: args.inbound.clone(),
-                    outbound: args.outbound,
-                    list: false,
-                    cancel: None,
-                },
-            }),
+            InviteArgs {
+                temp: args.temp,
+                ttl: args.ttl,
+                inbound: args.inbound.clone(),
+                outbound: args.outbound,
+                list: false,
+                cancel: None,
+            },
         )?,
-        HomeControl::Remote { host_machine } => {
+        HomeControl::Remote { host_machine, .. } => {
             let mut cmd = vec!["--json".into(), "home".into(), "invite".into()];
             if args.temp {
                 cmd.push("--temp".into());
@@ -162,51 +214,64 @@ fn mint_invite(location: &Location, paths: &Paths, control: &HomeControl, args: 
                 cmd.push("--inbound".into());
                 cmd.push(args.inbound.join(","));
             }
+            if !args.temp
+                && let Some(outbound) = args.outbound
+            {
+                cmd.push("--outbound".into());
+                cmd.push(match outbound {
+                    Outbound::On => "on".into(),
+                    Outbound::Off => "off".into(),
+                });
+            }
             exec_on_home(paths, host_machine, &cmd)?
         }
     };
-    reply["token"].as_str().map(str::to_owned).ok_or_else(|| error("Home did not return an invitation token"))
-}
-
-fn cancel_unused_invite(location: &Location, paths: &Paths, control: &HomeControl, token_payload: &str) {
-    let Ok(decoded) = book::Invite::decode(token_payload) else { return };
-    let hash: String = book::hash(&decoded.token).iter().map(|b| format!("{b:02x}")).collect();
-    let prefix = &hash[..hash.len().min(16)];
-    match control {
-        HomeControl::Local => {
-            let _ = manage(
-                location,
-                json!({
-                    "method": "invite",
-                    "args": InviteArgs { cancel: Some(prefix.to_owned()), ..InviteArgs::default() },
-                }),
-            );
-        }
-        HomeControl::Remote { host_machine } => {
-            let cmd = vec!["--json".into(), "home".into(), "invite".into(), "--cancel".into(), prefix.to_owned()];
-            let _ = exec_on_home(paths, host_machine, &cmd);
-        }
+    let token =
+        reply["token"].as_str().map(str::to_owned).ok_or_else(|| error("Home did not return an invitation token"))?;
+    let decoded = book::Invite::decode(&token)?;
+    if let HomeControl::Remote { expected_home, .. } = control
+        && !decoded.home.identity_matches(expected_home)
+    {
+        return Err(error(
+            "remote Home returned an invitation for a different Home identity; refusing to enroll the target",
+        ));
     }
+    if want_outbound_off && reply["outbound_off"] != true {
+        let hash: String = book::hash(&decoded.token).iter().map(|b| format!("{b:02x}")).collect();
+        let _ = cancel_unused_invite(location, paths, control, &hash[..hash.len().min(16)]);
+        return Err(error("Home service did not confirm --outbound off on the invitation; update the Home service"));
+    }
+    let hash: String = book::hash(&decoded.token).iter().map(|b| format!("{b:02x}")).collect();
+    Ok(MintedInvite { token, id: hash[..hash.len().min(16)].to_owned() })
 }
 
-fn set_outbound_off(location: &Location, paths: &Paths, control: &HomeControl, member_key: &str) -> io::Result<()> {
+fn cancel_unused_invite(location: &Location, paths: &Paths, control: &HomeControl, prefix: &str) -> io::Result<()> {
     match control {
         HomeControl::Local => {
-            manage(location, json!({"method": "access", "member": member_key, "inbound": [], "outbound": "off"}))?;
+            let out = manage(location, json!({"method": "invite_cancel", "prefix": prefix}))?;
+            if !out["cancelled"].is_u64() {
+                return Err(error("unexpected response cancelling invitation"));
+            }
         }
-        HomeControl::Remote { host_machine } => {
-            let cmd = vec![
-                "--json".into(),
-                "home".into(),
-                "access".into(),
-                member_key.to_owned(),
-                "--outbound".into(),
-                "off".into(),
-            ];
-            exec_on_home(paths, host_machine, &cmd)?;
+        HomeControl::Remote { host_machine, .. } => {
+            let cmd = vec!["--json".into(), "home".into(), "invite".into(), "--cancel".into(), prefix.to_owned()];
+            let out = exec_on_home(paths, host_machine, &cmd)?;
+            if !out["cancelled"].is_u64() {
+                return Err(error("unexpected response cancelling invitation"));
+            }
         }
     }
     Ok(())
+}
+
+fn check_invite_status(location: &Location, paths: &Paths, control: &HomeControl, invite_id: &str) -> Option<Value> {
+    match control {
+        HomeControl::Local => manage(location, json!({"method": "invite_status", "id": invite_id})).ok(),
+        HomeControl::Remote { host_machine, .. } => {
+            // Remote Home verification via `home ls` when direct invite_status is not exposed as a CLI subcommand.
+            exec_on_home(paths, host_machine, &["--json".into(), "home".into(), "ls".into()]).ok()
+        }
+    }
 }
 
 pub(super) fn run(location: &Location, args: HomeAddArgs) -> io::Result<Value> {
@@ -231,9 +296,9 @@ pub(super) fn run(location: &Location, args: HomeAddArgs) -> io::Result<Value> {
     let control = resolve_home_control(location, &paths)?;
 
     if at_terminal() && !reach.via {
-        machines::login(&paths, reach).map_err(|e| error(e.message))?;
+        machines::login(&paths, reach).map_err(|e| format_remote_err(&target, e))?;
     }
-    match machines::probe_hc(&paths, reach, args.session.as_deref()) {
+    match machines::probe_hc(&paths, reach) {
         Ok(()) => {}
         Err(e) if (args.install || at_terminal()) && e.kind == "hc_missing" => {
             if !args.install {
@@ -241,35 +306,99 @@ pub(super) fn run(location: &Location, args: HomeAddArgs) -> io::Result<Value> {
                 let mut answer = String::new();
                 io::stdin().read_line(&mut answer)?;
                 if answer.trim().to_lowercase().starts_with('n') {
-                    return Err(error(e.message));
+                    return Err(format_remote_err(&target, e));
                 }
             }
-            let version =
-                machines::install(&paths, reach, args.session.as_deref()).map_err(|err| error(err.message))?;
+            let version = machines::install(&paths, reach, args.session.as_deref())
+                .map_err(|err| format_remote_err(&target, err))?;
             eprintln!("{target} now has {version}");
         }
-        Err(e) => return Err(error(e.message)),
+        Err(e) => return Err(format_remote_err(&target, e)),
     }
 
-    let token = mint_invite(location, &paths, &control, &args)?;
-    let joined = match machines::join_over_ssh(&paths, reach, args.session.as_deref(), args.name.as_deref(), &token) {
+    // Verify Home support and explicit opt-in on the target BEFORE minting any invitation.
+    machines::probe_home_ready(&paths, reach, args.session.as_deref()).map_err(|e| format_remote_err(&target, e))?;
+
+    let want_outbound_off = args.temp || matches!(args.outbound, Some(Outbound::Off));
+    let minted = mint_invite(location, &paths, &control, &args)?;
+    let joined = match machines::join_over_ssh(
+        &paths,
+        reach,
+        args.session.as_deref(),
+        args.name.as_deref(),
+        &minted.token,
+    ) {
         Ok(res) => res,
         Err(err) => {
-            cancel_unused_invite(location, &paths, &control, &token);
-            return Err(error(err.message));
+            let remote_err = format_remote_err(&target, err);
+            // Distinguish a failed redemption from a lost/errored SSH reply after enrollment.
+            if let HomeControl::Local = control
+                && let Some(status) = check_invite_status(location, &paths, &control, &minted.id)
+                && status["used"] == true
+            {
+                let name = status["member"]["name"].as_str().unwrap_or("?");
+                let key = status["key"].as_str().unwrap_or("?");
+                return Err(error(format!(
+                    "{target} already enrolled in Home as {name} (key {key}), but the SSH command failed afterward: {remote_err}"
+                )));
+            }
+            if let Err(cancel_err) = cancel_unused_invite(location, &paths, &control, &minted.id) {
+                return Err(error(format!(
+                    "{remote_err}; also failed to cancel unused invitation {}: {cancel_err}",
+                    minted.id
+                )));
+            }
+            return Err(remote_err);
         }
     };
-    let name = joined["joined"].as_str().unwrap_or_default().to_owned();
-    let key = joined["key"].as_str().unwrap_or_default().to_owned();
-    if !args.temp && matches!(args.outbound, Some(Outbound::Off)) {
-        set_outbound_off(location, &paths, &control, &key)?;
-    }
+    let claimed_name = joined["joined"].as_str().unwrap_or_default().to_owned();
+    let claimed_key = joined["key"].as_str().unwrap_or_default().to_owned();
+
+    // Confirm the redeemed member and its policy against the Home's authoritative state.
+    let (name, key, outbound_off) = match (&control, check_invite_status(location, &paths, &control, &minted.id)) {
+        (HomeControl::Local, Some(status)) => {
+            if status["used"] != true || status["key"].as_str() != Some(claimed_key.as_str()) {
+                return Err(error(format!(
+                    "{target} reported joining as {claimed_name} ({claimed_key}), which does not match Home's redemption record"
+                )));
+            }
+            let member = &status["member"];
+            let actual_name = member["name"].as_str().unwrap_or(&claimed_name).to_owned();
+            let actual_outbound_off = member["policy"]["outbound_off"].as_bool().unwrap_or(false);
+            if want_outbound_off && !actual_outbound_off {
+                return Err(error(format!(
+                    "{target} enrolled as {actual_name} without outbound off; check `hc home ls`"
+                )));
+            }
+            (actual_name, claimed_key, actual_outbound_off)
+        }
+        (HomeControl::Remote { .. }, Some(ls)) => {
+            let member = ls["members"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|m| m["key"].as_str() == Some(claimed_key.as_str())));
+            let Some(member) = member else {
+                return Err(error(format!(
+                    "{target} reported joining as {claimed_name} ({claimed_key}), but that key is not enrolled in Home"
+                )));
+            };
+            let actual_name = member["name"].as_str().unwrap_or(&claimed_name).to_owned();
+            let actual_outbound_off = member["policy"]["outbound_off"].as_bool().unwrap_or(false);
+            if want_outbound_off && !actual_outbound_off {
+                return Err(error(format!(
+                    "{target} enrolled as {actual_name} without outbound off; check `hc home ls`"
+                )));
+            }
+            (actual_name, claimed_key, actual_outbound_off)
+        }
+        _ => (claimed_name, claimed_key, want_outbound_off),
+    };
+
     let mut out = json!({
         "added": name,
         "key": key,
         "target": target,
         "temp": args.temp,
-        "outbound": if args.temp || matches!(args.outbound, Some(Outbound::Off)) { "off" } else { "on" },
+        "outbound": if outbound_off { "off" } else { "on" },
     });
     if let Some(ttl) = args.ttl {
         out["ttl"] = ttl.into();

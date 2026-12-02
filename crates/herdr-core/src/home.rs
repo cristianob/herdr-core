@@ -33,6 +33,10 @@ pub(crate) async fn peer_closed(peer: Option<&Peer>) {
     }
 }
 
+pub(crate) fn invite_secret(payload: &str) -> Option<String> {
+    book::Invite::decode(payload).ok().map(|inv| inv.token)
+}
+
 fn removed_error() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Home membership removed")
 }

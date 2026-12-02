@@ -1,4 +1,4 @@
-use super::book::{self, Book, Hints, HomeAddr, Member, Snapshot, clock};
+use super::book::{self, Book, Hints, HomeAddr, Snapshot, clock};
 use super::net::{self, CORE_ALPN, HOME_ALPN, SHARED_CORE_ALPN, error};
 use super::removed_error;
 use super::service;
@@ -21,9 +21,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 pub(crate) use links::Peer;
-use store::{
-    Local, Ports, join_lock, load_hints, merge_hints, record_removed_keys, save_hints, save_local, try_persist_local,
-};
+use store::{Local, Ports, join_lock, load_hints, merge_hints, record_removed_keys, save_hints, try_persist_local};
 pub(super) use store::{cached_revision, core_info, designate, has_key, home_host_info, join};
 
 const TARGET: &str = "home:";

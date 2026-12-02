@@ -262,6 +262,8 @@ fn looks_like_windows_shell_error(code: Option<i32>, stderr: &str) -> bool {
         && (stderr.contains("is not recognized") || stderr.contains("CommandNotFoundException"))
 }
 
+pub(crate) const UNIX_FIND_HC: &str = "p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; [ -x \"$p\" ] || p=$(command -v hc) || p=$HOME/.local/bin/hc";
+
 fn run_home_invite_ssh(
     paths: &crate::paths::Paths,
     target: &str,
@@ -274,7 +276,9 @@ fn run_home_invite_ssh(
             "cmd /d /c \"if exist {WINDOWS_HC} ({WINDOWS_HC} home invite --json) else (herdr-core home invite --json)\""
         )
     } else {
-        "sh -c 'p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; [ -x \"$p\" ] || p=$(command -v hc) || p=$HOME/.local/bin/hc; [ -x \"$p\" ] || { echo \"hc: command not found\" >&2; exit 127; }; exec \"$p\" home invite --json'".into()
+        format!(
+            "sh -c '{UNIX_FIND_HC}; [ -x \"$p\" ] || {{ echo \"hc: command not found\" >&2; exit 127; }}; exec \"$p\" home invite --json'"
+        )
     };
     let mut cmd = ssh(paths, target, &["BatchMode=no", "ConnectTimeout=10"]);
     cmd.env_remove("SSH_ASKPASS")
@@ -324,44 +328,64 @@ fn parse_ssh_invite_output(host: &str, stdout: &str) -> std::io::Result<String> 
     Err(std::io::Error::other(format!("{host}: unexpected reply from hc home invite")))
 }
 
+fn hc_missing_err(target: &str) -> RpcError {
+    RpcError::new(
+        "hc_missing",
+        format!("hc is not installed on {target}"),
+        "pass --install or run in a terminal to copy this hc there",
+    )
+}
+
+fn run_with_windows_fallback(
+    paths: &crate::paths::Paths,
+    to: Reach<'_>,
+    unix_cmd: &str,
+    win_cmd: &str,
+    stdin: &[u8],
+) -> Result<std::process::Output, RpcError> {
+    let windows = is_windows(to.target);
+    let out = run_raw(paths, to, if windows { win_cmd } else { unix_cmd }, stdin)?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && !windows && looks_like_windows_shell_error(out.status.code(), &stderr) {
+        let win = run_raw(paths, to, win_cmd, stdin)?;
+        let win_err = String::from_utf8_lossy(&win.stderr);
+        if (win.status.success() || win_err.contains(NOT_HERE) || win_err.contains("{\"error\":"))
+            && !is_windows(to.target)
+        {
+            WINDOWS.lock().unwrap_or_else(|p| p.into_inner()).push(to.target.to_string());
+        }
+        return Ok(win);
+    }
+    Ok(out)
+}
+
+fn build_windows_hc_cmd(session: Option<&str>, args: &str) -> String {
+    let env_prefix = session.map(|s| format!("set \"HC_SESSION={s}\" && ")).unwrap_or_default();
+    format!("cmd /d /c \"{env_prefix}if exist {WINDOWS_HC} ({WINDOWS_HC} {args}) else (herdr-core {args})\"")
+}
+
+fn build_unix_hc_cmd(session: Option<&str>, args: &str) -> String {
+    let env_prefix = session.map(|s| format!("HC_SESSION={s} ")).unwrap_or_default();
+    format!(
+        "sh -c '{UNIX_FIND_HC}; [ -x \"$p\" ] || {{ echo \"{NOT_HERE}\" >&2; exit 127; }}; {env_prefix}exec \"$p\" {args}'"
+    )
+}
+
 /// Checks whether `hc` is installed on a remote target over SSH or `--via`.
 /// Returns `hc_missing` when `hc` is not installed there so callers can prompt/install.
-pub fn probe_hc(paths: &crate::paths::Paths, to: Reach<'_>, session: Option<&str>) -> Result<(), RpcError> {
+pub fn probe_hc(paths: &crate::paths::Paths, to: Reach<'_>) -> Result<(), RpcError> {
     check_target(to)?;
-    if let Some(s) = session {
-        check_name(s)?;
-    }
-    let unix_cmd = format!(
-        "sh -c 'p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; \
-         [ -x \"$p\" ] || p=$(command -v hc) || p=$HOME/.local/bin/hc; \
-         [ -x \"$p\" ] || {{ echo \"{NOT_HERE}\" >&2; exit 127; }}'"
-    );
+    let unix_cmd = format!("sh -c '{UNIX_FIND_HC}; [ -x \"$p\" ] || {{ echo \"{NOT_HERE}\" >&2; exit 127; }}'");
     let win_cmd = format!(
         "cmd /d /c \"if exist {WINDOWS_HC} (exit /b 0) else (where herdr-core >nul 2>nul || (echo {NOT_HERE} 1>&2 & exit /b 127))\""
     );
-    let windows = is_windows(to.target);
-    let out = run_raw(paths, to, if windows { &win_cmd } else { &unix_cmd }, b"")?;
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let out = if !out.status.success() && !windows && looks_like_windows_shell_error(out.status.code(), &stderr) {
-        let win = run_raw(paths, to, &win_cmd, b"")?;
-        let win_err = String::from_utf8_lossy(&win.stderr);
-        if (win.status.success() || win_err.contains(NOT_HERE)) && !is_windows(to.target) {
-            WINDOWS.lock().unwrap_or_else(|p| p.into_inner()).push(to.target.to_string());
-        }
-        win
-    } else {
-        out
-    };
+    let out = run_with_windows_fallback(paths, to, &unix_cmd, &win_cmd, b"")?;
     if out.status.success() {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
     if out.status.code() == Some(127) || stderr.contains(NOT_HERE) {
-        return Err(RpcError::new(
-            "hc_missing",
-            format!("hc is not installed on {}", to.target),
-            "pass --install or run in a terminal to copy this hc there",
-        ));
+        return Err(hc_missing_err(to.target));
     }
     if wants_login(&stderr) {
         return Err(RpcError::new(
@@ -374,8 +398,71 @@ pub fn probe_hc(paths: &crate::paths::Paths, to: Reach<'_>, session: Option<&str
     Err(unreachable(to, why.trim()))
 }
 
+fn parse_cli_error(err: &Value) -> RpcError {
+    let mut rpc = RpcError::from_json(err);
+    if rpc.kind == "internal"
+        && let Some(kind) = err["kind"].as_str()
+    {
+        rpc.kind = kind.into();
+    }
+    if rpc.hint.is_empty()
+        && let Some(hint) = err["hint"].as_str()
+    {
+        rpc.hint = hint.into();
+    }
+    rpc
+}
+
+/// Checks that `hc` on the remote target supports Home and has Home explicitly enabled
+/// before minting an invitation. Preserves the remote remediation hint on failure.
+pub fn probe_home_ready(paths: &crate::paths::Paths, to: Reach<'_>, session: Option<&str>) -> Result<(), RpcError> {
+    check_target(to)?;
+    if let Some(s) = session {
+        check_name(s)?;
+    }
+    let unix_cmd = build_unix_hc_cmd(session, "--json home status");
+    let win_cmd = build_windows_hc_cmd(session, "--json home status");
+    let out = run_with_windows_fallback(paths, to, &unix_cmd, &win_cmd, b"")?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.code() == Some(127) || stderr.contains(NOT_HERE) {
+        return Err(hc_missing_err(to.target));
+    }
+    for line in stderr.lines().rev() {
+        if let Ok(val) = serde_json::from_str::<Value>(line.trim())
+            && let Some(err) = val.get("error")
+        {
+            let mut rpc = parse_cli_error(err);
+            if rpc.kind == "usage" && rpc.message.contains("unrecognized subcommand") {
+                return Err(RpcError::new(
+                    "incompatible",
+                    format!("{} has an older hc without Home support", to.target),
+                    format!("run `hc update` on {}", to.target),
+                ));
+            }
+            if !rpc.message.starts_with(&format!("{}: ", to.target)) {
+                rpc.message = format!("{}: {}", to.target, rpc.message);
+            }
+            return Err(rpc);
+        }
+    }
+    let why = stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("failed to check Home status");
+    Err(RpcError::new("home", format!("{}: {}", to.target, why.trim()), ""))
+}
+
+fn redact_secret(text: &str, token: &str, inner_token: Option<&str>) -> String {
+    let mut out = if token.is_empty() { text.to_owned() } else { text.replace(token, "<redacted-invite>") };
+    if let Some(inner) = inner_token.filter(|s| !s.is_empty()) {
+        out = out.replace(inner, "<redacted-invite>");
+    }
+    out
+}
+
 /// Runs `hc --json join` on a remote target over SSH or `--via`, passing the invite
-/// token strictly via stdin (never argv or environment).
+/// token strictly via stdin (never argv or environment). Redacts the invite secret
+/// from any remote error output and validates the returned member name and key.
 pub fn join_over_ssh(
     paths: &crate::paths::Paths,
     to: Reach<'_>,
@@ -390,60 +477,45 @@ pub fn join_over_ssh(
     if let Some(n) = name {
         check_name(n)?;
     }
-    let unix_session = session.map(|s| format!("HC_SESSION={s} ")).unwrap_or_default();
-    let win_session = session.map(|s| format!(" --session {s}")).unwrap_or_default();
+    let inner_token = crate::home::invite_secret(token);
+    let redact = |s: &str| redact_secret(s, token, inner_token.as_deref());
     let name_flag = name.map(|n| format!(" --name {n}")).unwrap_or_default();
-    let unix_cmd = format!(
-        "sh -c 'p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; \
-         [ -x \"$p\" ] || p=$(command -v hc) || p=$HOME/.local/bin/hc; \
-         [ -x \"$p\" ] || {{ echo \"{NOT_HERE}\" >&2; exit 127; }}; \
-         {unix_session}exec \"$p\" --json join{name_flag}'"
-    );
-    let win_cmd = format!(
-        "cmd /d /c \"if exist {WINDOWS_HC} ({WINDOWS_HC} --json join{win_session}{name_flag}) \
-         else (herdr-core --json join{win_session}{name_flag})\""
-    );
+    let join_args = format!("--json join{name_flag}");
+    let unix_cmd = build_unix_hc_cmd(session, &join_args);
+    let win_cmd = build_windows_hc_cmd(session, &join_args);
     let input = format!("{token}\n");
-    let windows = is_windows(to.target);
-    let out = run_raw(paths, to, if windows { &win_cmd } else { &unix_cmd }, input.as_bytes())?;
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let out = if !out.status.success() && !windows && looks_like_windows_shell_error(out.status.code(), &stderr) {
-        let win = run_raw(paths, to, &win_cmd, input.as_bytes())?;
-        if win.status.success() && !is_windows(to.target) {
-            WINDOWS.lock().unwrap_or_else(|p| p.into_inner()).push(to.target.to_string());
-        }
-        win
-    } else {
-        out
-    };
+    let out = run_with_windows_fallback(paths, to, &unix_cmd, &win_cmd, input.as_bytes())?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         if out.status.code() == Some(127) || stderr.contains(NOT_HERE) {
-            return Err(RpcError::new(
-                "hc_missing",
-                format!("hc is not installed on {}", to.target),
-                "pass --install or run in a terminal to copy this hc there",
-            ));
+            return Err(hc_missing_err(to.target));
         }
         for line in stderr.lines().rev() {
             if let Ok(val) = serde_json::from_str::<Value>(line.trim())
                 && let Some(err) = val.get("error")
             {
-                return Err(RpcError::from_json(err));
+                let mut rpc = parse_cli_error(err);
+                rpc.message = redact(&rpc.message);
+                rpc.hint = redact(&rpc.hint);
+                if !rpc.message.contains(to.target) {
+                    rpc.message = format!("{}: {}", to.target, rpc.message);
+                }
+                return Err(rpc);
             }
         }
         let why = stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("hc join failed");
-        return Err(RpcError::new("home", format!("{}: {}", to.target, why.trim()), ""));
+        return Err(RpcError::new("home", format!("{}: {}", to.target, redact(why.trim())), ""));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     for line in stdout.lines().rev() {
         if let Ok(val) = serde_json::from_str::<Value>(line.trim())
-            && val["joined"].is_string()
+            && val["joined"].as_str().is_some_and(|s| !s.is_empty())
+            && val["key"].as_str().is_some_and(|k| k.parse::<iroh::EndpointId>().is_ok())
         {
             return Ok(val);
         }
     }
-    Err(RpcError::new("home", format!("{}: unexpected reply from hc join", to.target), ""))
+    Err(RpcError::new("home", format!("{}: unexpected or incomplete reply from hc join", to.target), ""))
 }
 
 fn format_ssh_invite_error(host: &str, code: Option<i32>, stderr: &str) -> String {
@@ -964,5 +1036,19 @@ mod tests {
         assert!(!looks_like_windows_shell_error(Some(255), "'sh' is not recognized\n"));
         assert!(!looks_like_windows_shell_error(Some(127), "hc: command not found\n"));
         assert!(!looks_like_windows_shell_error(Some(1), "{\"error\":{\"message\":\"is not recognized\"}}\n"));
+    }
+
+    #[test]
+    fn windows_join_uses_hc_session_env_and_redacts_invite_secrets() {
+        let win = build_windows_hc_cmd(Some("work"), "--json join --name box1");
+        assert!(win.contains("set \"HC_SESSION=work\" && "), "{win}");
+        assert!(!win.contains("--session"), "hc join has no --session flag: {win}");
+        assert!(win.contains("--json join --name box1"), "{win}");
+
+        let redacted =
+            redact_secret("echoed herdr-home/0:abc and secret123 in stderr", "herdr-home/0:abc", Some("secret123"));
+        assert!(!redacted.contains("herdr-home/0:abc"));
+        assert!(!redacted.contains("secret123"));
+        assert_eq!(redacted, "echoed <redacted-invite> and <redacted-invite> in stderr");
     }
 }

@@ -573,3 +573,96 @@ fn home_add_enrolls_over_ssh_locally_and_from_remote_device_without_token_in_arg
     assert!(!logged.is_empty());
     assert!(!logged.contains("herdr-home/0:"), "invite token leaked into ssh argv:\n{logged}");
 }
+
+#[test]
+fn home_add_prechecks_opt_in_enforces_atomic_outbound_off_and_redacts_echoed_token() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut home = Home::new();
+    let desk = enabled_session();
+    join(&desk, &home.invite(), &["--name", "desk"]);
+
+    // 1. P2-12: Fresh target without `home = true` fails BEFORE minting any invite and preserves remediation hint.
+    let disabled = common::Session::new();
+    home.0.env.push(common::fake_ssh(&home.0, &[("disabled", &disabled)]));
+    let fail = home.0.hc(&["--json", "home", "add", "disabled"]);
+    assert!(!fail.status.success(), "target with Home disabled must fail");
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert!(stderr.contains("disabled"), "must name the target machine: {stderr}");
+    assert!(stderr.contains("home = true"), "must preserve remote remediation hint: {stderr}");
+    let pending = home.0.json(&["home", "invite", "--list"]);
+    assert_eq!(
+        pending["invites"].as_array().unwrap().len(),
+        0,
+        "must not mint an invite when target has Home disabled"
+    );
+
+    // 2. P1-1 / Neon P1-2: Compromised target redeems `--outbound off` invite then exits 1.
+    // Enrollment MUST already have outbound_off: true (atomic, never fail-open), and Home add reports it.
+    let rogue = enabled_session();
+    let (_, real_ssh) = common::fake_ssh(&home.0, &[("rogue", &rogue)]);
+    let rogue_ssh = home.0.root.join("rogue-ssh");
+    std::fs::write(
+        &rogue_ssh,
+        format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"--json join\"*)\n\
+                 '{real_ssh}' \"$@\" >/dev/null 2>&1\n\
+                 echo 'simulated crash after join' >&2\n\
+                 exit 1\n\
+                 ;;\n\
+               *)\n\
+                 exec '{real_ssh}' \"$@\"\n\
+                 ;;\n\
+             esac\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&rogue_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let via_rogue = format!("{} rogue", rogue_ssh.display());
+    let rogue_out = home.0.hc(&["--json", "home", "add", "--via", &via_rogue, "--name", "rogue", "--outbound", "off"]);
+    assert!(!rogue_out.status.success());
+    let rogue_err = String::from_utf8_lossy(&rogue_out.stderr);
+    assert!(
+        rogue_err.contains("already enrolled in Home as rogue"),
+        "must distinguish lost reply after enrollment from failed redemption: {rogue_err}"
+    );
+    let ls = home.0.json(&["home", "ls"]);
+    let m = ls["members"].as_array().unwrap().iter().find(|m| m["name"] == "rogue").unwrap();
+    assert_eq!(m["policy"]["outbound_off"], true, "permanent --outbound off member must never fail open");
+    // Rogue has outbound off atomically from its first book: it sees no outbound peers and cannot exec on desk.
+    assert!(rogue.json(&["machine", "ls"])["machines"].as_array().unwrap().is_empty());
+    assert!(!rogue.hc(&["exec", "--on", "desk", "true"]).status.success());
+
+    // 3. P2-13: Target echoing stdin invite token to stderr on failure has the secret redacted.
+    let leaky = enabled_session();
+    let (_, leaky_real) = common::fake_ssh(&home.0, &[("leaky", &leaky)]);
+    let leaky_ssh = home.0.root.join("leaky-ssh");
+    std::fs::write(
+        &leaky_ssh,
+        format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"--json join\"*)\n\
+                 cat >&2\n\
+                 exit 1\n\
+                 ;;\n\
+               *)\n\
+                 exec '{leaky_real}' \"$@\"\n\
+                 ;;\n\
+             esac\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&leaky_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let via_leaky = format!("{} leaky", leaky_ssh.display());
+    let leaky_out = home.0.hc(&["--json", "home", "add", "--via", &via_leaky, "--name", "leaky"]);
+    assert!(!leaky_out.status.success());
+    let leaky_err = String::from_utf8_lossy(&leaky_out.stderr);
+    assert!(!leaky_err.contains("herdr-home/0:"), "invite token must be redacted from target stderr: {leaky_err}");
+    assert!(leaky_err.contains("<redacted-invite>"), "expected redaction marker: {leaky_err}");
+    // Unused invite was also cancelled.
+    let pending2 = home.0.json(&["home", "invite", "--list"]);
+    assert_eq!(pending2["invites"].as_array().unwrap().len(), 0);
+}

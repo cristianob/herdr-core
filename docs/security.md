@@ -87,9 +87,9 @@ Exclude `home.json` and each member's `home-member.json` from automated backups 
 
 If the Home host is lost or `home.json` is compromised, recover with a fresh Home identity rather than restoring a backup (see [home-protocol.md](home-protocol.md)):
 
-1. Stop the old Home and remove `home.json`.
+1. Stop the old Home, have the Home host's designated core leave the old Home (so its local enrollment does not block re-initialization), and remove `home.json`.
 2. Re-initialize Home to generate a new Home signing key and pinned CA.
-3. Have each device leave the old Home and enroll again with a fresh invitation.
+3. Have every other device leave the old Home and enroll again with a fresh invitation.
 
 The TLS leaf certificate renews automatically before expiry, while the Home signing key and CA have no in-place rotation; rotating them means creating a fresh Home identity as above.
 
