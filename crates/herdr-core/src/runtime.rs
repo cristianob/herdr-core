@@ -127,8 +127,6 @@ pub struct Link {
     pub instance: String,
     /// Same build as this core: new terminals go here.
     pub current: bool,
-    /// Holder supports `INPUT_BOUND` foreground-pgid-checked writes.
-    bound_input: bool,
     bye: mpsc::Sender<()>,
     bye_rx: Option<mpsc::Receiver<()>>,
 }
@@ -155,14 +153,6 @@ impl Link {
         if !bytes.is_empty() {
             self.send(&proto::frame(proto::INPUT, id, bytes));
         }
-    }
-
-    pub(crate) fn writer(&self) -> mpsc::Sender<Vec<u8>> {
-        self.writer.clone()
-    }
-
-    pub(crate) fn bound_input(&self) -> bool {
-        self.bound_input
     }
 }
 
@@ -510,15 +500,8 @@ impl Core {
                 }
             }
         });
-        let link = Link {
-            writer,
-            pid: welcome.pid,
-            instance: welcome.instance.clone(),
-            current,
-            bound_input: welcome.bound_input,
-            bye,
-            bye_rx: Some(bye_rx),
-        };
+        let link =
+            Link { writer, pid: welcome.pid, instance: welcome.instance.clone(), current, bye, bye_rx: Some(bye_rx) };
         if !current {
             // Another build/login or already draining: retain its programs, take no new work.
             link.send(&proto::frame(proto::DRAIN, 0, &[]));

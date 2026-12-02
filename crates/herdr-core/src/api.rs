@@ -498,102 +498,11 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
 }
 
 async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcError> {
-    terminal_send_inner(core, p, None).await
-}
-
-/// Callback `terminal.send` from a remote machine. Carries `delivery` for all Home
-/// members (and any restricted sender) so live policy narrowing takes effect before
-/// writing, enforces `home.view` -> `core.state` lock order, refuses `--force`, skips
-/// local wait/notify bookkeeping on restricted reports, and wraps restricted text in
-/// an unambiguous server-side `<hc from="...">` frame.
-pub(crate) async fn terminal_send_from_machine(
-    core: &Arc<Core>,
-    params: serde_json::Value,
-    delivery: Option<crate::input::RemoteDelivery>,
-) -> Result<serde_json::Value, RpcError> {
-    let p: SendParams = serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
-    if p.force {
-        return Err(RpcError::new("denied", "remote callbacks cannot use --force", ""));
-    }
-    let call = Call { core, conn: None, plain: None };
-    let res = terminal_send_inner(&call, p, delivery.as_ref()).await?;
-    serde_json::to_value(res).map_err(|e| RpcError::internal(e.to_string()))
-}
-
-async fn terminal_send_inner(
-    core: Ctx<'_>,
-    p: SendParams,
-    delivery: Option<&crate::input::RemoteDelivery>,
-) -> Result<SendResult, RpcError> {
     let timeout = wait_timeout(core, p.timeout)?; // checked before anything is typed
     let id = resolve(core, &p.terminal)?;
-    let (sent, was_restricted) = if let Some(d) = delivery {
-        if d.is_ended() {
-            return Err(RpcError::new("denied", "remote report grant is no longer valid for this parent", ""));
-        }
-        if d.restricted && p.wait {
-            return Err(RpcError::new("denied", "outbound-off reports cannot wait on the parent", ""));
-        }
-        if d.restricted {
-            let allowed = {
-                let st = core.lock();
-                match st.reg.terminals.get(&id) {
-                    Some(t) if !t.is_live() => Err(RpcError::new("finished", "terminal has already finished", "")),
-                    Some(t)
-                        if !d.is_ended()
-                            && t.program_gen == d.program_gen
-                            && t.afar.contains(&d.grant)
-                            && crate::notes::can_take_note(t) =>
-                    {
-                        Ok(())
-                    }
-                    Some(_) => Err(RpcError::new(
-                        "denied",
-                        "outbound-off machines can only send reports to a live, unblocked parent agent",
-                        "",
-                    )),
-                    None => Err(RpcError::new("not_found", format!("no terminal {}", p.terminal), "")),
-                }
-            };
-            allowed?;
-            match core.foreground_status(id).await {
-                Some((_, false)) => {}
-                Some((_, true)) => {
-                    return Err(RpcError::new(
-                        "denied",
-                        "outbound-off machines cannot send into a parent sitting at a shell prompt",
-                        "",
-                    ));
-                }
-                None => {
-                    return Err(RpcError::new(
-                        "denied",
-                        "outbound-off machines cannot send when parent foreground cannot be verified",
-                        "",
-                    ));
-                }
-            }
-        }
-        let fallback_text =
-            if d.restricted { String::new() } else { core.tagged(p.caller.as_deref(), id, &p.text, false) };
-        let only_if = p.only_if.map(|w| word(&w));
-        (core.send_remote(id, &p.text, &fallback_text, only_if.as_deref(), d).await?, d.restricted)
-    } else {
-        let text = core.tagged(p.caller.as_deref(), id, &p.text, false);
-        let only_if = p.only_if.map(|w| word(&w));
-        (core.send(id, &text, p.force, only_if.as_deref()).await?, false)
-    };
-    if was_restricted {
-        // Restricted reports skip all local caller bookkeeping (`told_parent`, `saw`, `last_send`,
-        // and follow-up `wait`); only wake a working parent with the server-qualified sender tag.
-        if sent.status.as_deref() == Some("working") {
-            let from = delivery.map(|d| d.tag.clone());
-            core.lock().messages.insert(id, from);
-            core.changed.notify_waiters();
-        }
-        core.flush_observed().await?;
-        return Ok(SendResult { status: sent.status, turn: sent.turn, started: sent.started, wait: None });
-    }
+    let text = core.tagged(p.caller.as_deref(), id, &p.text, false);
+    let only_if = p.only_if.map(|w| word(&w));
+    let sent = core.send(id, &text, p.force, only_if.as_deref()).await?;
     if let Some(child) = p.caller.as_deref().and_then(crate::terminals::parse_id) {
         let mut st = core.lock();
         if let Some(c) = st

@@ -373,81 +373,8 @@ pub enum Interrupted {
     Unknown,
 }
 
-/// Authenticated context for a Home peer callback `terminal.send`.
-/// Policy narrowing closes the peer's shared connection and marks `peer.is_ended()`,
-/// cancelling any in-flight or queued delivery before it can submit under stale permissions.
-#[derive(Clone)]
-pub(crate) struct RemoteDelivery {
-    pub tag: String,
-    pub grant: String,
-    pub program_gen: u64,
-    pub restricted: bool,
-    pub peer: Option<crate::home::Peer>,
-}
-
-impl RemoteDelivery {
-    pub(crate) fn is_ended(&self) -> bool {
-        self.peer.as_ref().is_some_and(crate::home::Peer::is_ended)
-    }
-}
-
-/// Bound recipient identity for a verified multi-step restricted write (paste -> pause -> submit).
-pub(crate) struct BoundWrite {
-    pub holder: String,
-    pub pid: Option<u32>,
-    pub program_gen: u64,
-    pub fg_pgid: i32,
-    pub bound_input: bool,
-    pub writer: std::sync::mpsc::Sender<Vec<u8>>,
-    /// Re-verified (same foreground pgid + holder/pid/gen + live agent + grants + !peer.is_ended)
-    /// immediately before writing every step after a `Step::Pause`.
-    pub recheck_grants: Vec<(String, Option<crate::home::Peer>)>,
-}
-
-impl BoundWrite {
-    pub(crate) fn capture(
-        st: &State,
-        t: &Terminal,
-        id: u32,
-        fg_pgid: i32,
-        recheck_grants: Vec<(String, Option<crate::home::Peer>)>,
-    ) -> Result<Self, RpcError> {
-        let holder = t.holder.clone().ok_or_else(|| RpcError::new("denied", "terminal has no live holder", ""))?;
-        let link = st
-            .link(id)
-            .filter(|l| l.instance == holder)
-            .ok_or_else(|| RpcError::new("denied", "terminal holder link is unavailable", ""))?;
-        Ok(Self {
-            holder,
-            pid: t.pid,
-            program_gen: t.program_gen,
-            fg_pgid,
-            bound_input: link.bound_input(),
-            writer: link.writer(),
-            recheck_grants,
-        })
-    }
-
-    fn send_bytes(&self, id: u32, bytes: &[u8]) -> Result<(), RpcError> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let frame = if self.bound_input {
-            let mut payload = Vec::with_capacity(4 + bytes.len());
-            payload.extend_from_slice(&self.fg_pgid.to_le_bytes());
-            payload.extend_from_slice(bytes);
-            crate::holder_proto::frame(crate::holder_proto::INPUT_BOUND, id, &payload)
-        } else {
-            crate::holder_proto::frame(crate::holder_proto::INPUT, id, bytes)
-        };
-        self.writer
-            .send(frame)
-            .map_err(|_| RpcError::new("unavailable", "terminal holder link closed during write", ""))
-    }
-}
-
 /// Ensures `gate.busy` is always cleared and held viewer bytes are flushed even if
-/// `type_in_checked` is cancelled mid-`Step::Pause` or mid-foreground-check.
+/// `type_in` is cancelled mid-`Step::Pause`.
 struct BusyGuard<'a> {
     core: &'a Core,
     id: u32,
@@ -474,42 +401,12 @@ impl Core {
         submits: bool,
         prepare: impl FnOnce(&State, &Terminal) -> Result<(T, Vec<Step>), RpcError>,
     ) -> Result<T, RpcError> {
-        self.type_in_checked(
-            id,
-            quiet,
-            submits,
-            None,
-            || async { Ok(()) },
-            |st, t, ()| {
-                let (out, steps) = prepare(st, t)?;
-                Ok((out, steps, None))
-            },
-        )
-        .await
-    }
-
-    /// Like `type_in`, running an async `precheck` OUTSIDE `core.state` while holding the
-    /// terminal's input queue right before `prepare` runs, binding multi-step restricted
-    /// writes to one verified foreground process group across `Step::Pause`, and guaranteeing
-    /// `gate.busy` cleanup on cancellation via `BusyGuard`.
-    pub(crate) async fn type_in_checked<T, P, PFut>(
-        &self,
-        id: u32,
-        quiet: Duration,
-        submits: bool,
-        cancel_peer: Option<&crate::home::Peer>,
-        mut precheck: impl FnMut() -> PFut,
-        prepare: impl FnOnce(&State, &Terminal, P) -> Result<(T, Vec<Step>, Option<BoundWrite>), RpcError>,
-    ) -> Result<T, RpcError>
-    where
-        PFut: Future<Output = Result<P, RpcError>>,
-    {
         let draft = draft_timeout(&self.paths.config);
         let queue = self.lock().queues.entry(id).or_default().clone();
         let sends = self.lock().sends.entry(id).or_default().clone();
         let _send_turn = if submits { Some(sends.lock().await) } else { None };
         let mut prepare = Some(prepare);
-        let (out, steps, bound, _busy, _turn) = 'waiting: loop {
+        let (out, steps, _turn, _busy) = 'waiting: loop {
             if submits {
                 loop {
                     crate::server::check_cancelled()?;
@@ -525,8 +422,8 @@ impl Core {
                 if submits {
                     crate::server::check_cancelled()?;
                 }
-                let left = {
-                    let st = self.lock();
+                let ready = {
+                    let mut st = self.lock();
                     let t = st.reg.terminals.get(&id).filter(|t| t.is_live()).ok_or_else(|| {
                         RpcError::new(
                             "finished",
@@ -535,59 +432,36 @@ impl Core {
                         )
                     })?;
                     t.check_program()?;
-                    st.gates.get(&id).map_or(Duration::ZERO, |g| g.wait(quiet, submits, draft))
+                    let left = st.gates.get(&id).map_or(Duration::ZERO, |g| g.wait(quiet, submits, draft));
+                    if left.is_zero() {
+                        let (out, steps) = prepare.take().expect("prepare runs once")(&st, t)?;
+                        let gate = st.gates.entry(id).or_default();
+                        gate.busy = true;
+                        let ends_draft = steps.iter().any(|step| matches!(step, Step::EndDraft(_)));
+                        if submits || ends_draft {
+                            gate.draft = 0;
+                            gate.reply = None;
+                        }
+                        if ends_draft {
+                            gate.draft_ended = true;
+                        }
+                        Ok((out, steps, BusyGuard { core: self, id }))
+                    } else {
+                        Err(left)
+                    }
                 };
-                if left.is_zero() {
-                    let pre = precheck().await?;
-                    let ready = {
-                        let mut st = self.lock();
-                        let t = st.reg.terminals.get(&id).filter(|t| t.is_live()).ok_or_else(|| {
-                            RpcError::new(
-                                "finished",
-                                format!("{} has finished", crate::terminals::address(id)),
-                                format!("hc read {}", crate::terminals::address(id)),
-                            )
-                        })?;
-                        t.check_program()?;
-                        let still_left = st.gates.get(&id).map_or(Duration::ZERO, |g| g.wait(quiet, submits, draft));
-                        if still_left.is_zero() {
-                            let (out, steps, bound) = prepare.take().expect("prepare runs once")(&st, t, pre)?;
-                            let gate = st.gates.entry(id).or_default();
-                            gate.busy = true;
-                            let ends_draft = steps.iter().any(|step| matches!(step, Step::EndDraft(_)));
-                            if submits || ends_draft {
-                                gate.draft = 0;
-                                gate.reply = None;
-                            }
-                            if ends_draft {
-                                gate.draft_ended = true;
-                            }
-                            Ok((out, steps, bound, BusyGuard { core: self, id }))
-                        } else {
-                            Err(still_left)
+                match ready {
+                    Ok((out, steps, busy)) => break 'waiting (out, steps, turn, busy),
+                    Err(left) => {
+                        if submits {
+                            drop(turn);
+                            continue 'waiting;
                         }
-                    };
-                    match ready {
-                        Ok((out, steps, bound, busy)) => break 'waiting (out, steps, bound, busy, turn),
-                        Err(still_left) => {
-                            if submits {
-                                drop(turn);
-                                continue 'waiting;
-                            }
-                            tokio::time::sleep(still_left.min(Duration::from_millis(25))).await;
-                            continue;
-                        }
+                        tokio::time::sleep(left.min(Duration::from_millis(25))).await;
                     }
                 }
-                if submits {
-                    drop(turn);
-                    continue 'waiting;
-                }
-                tokio::time::sleep(left.min(Duration::from_millis(25))).await;
             }
         };
-        let mut paused = false;
-        let mut write_err: Option<RpcError> = None;
         for step in steps {
             match step {
                 Step::FirstTask(bytes) => {
@@ -602,56 +476,14 @@ impl Core {
                     }
                 }
                 Step::Write(bytes) | Step::EndDraft(bytes) => {
-                    if let Some(b) = &bound {
-                        if paused {
-                            // Re-verify exact foreground process group OUTSIDE `core.state` before writing submit.
-                            let fg_ok = self.foreground_status(id).await == Some((b.fg_pgid, false));
-                            let still_bound = fg_ok && {
-                                let st = self.lock();
-                                st.reg.terminals.get(&id).is_some_and(|t| {
-                                    t.holder.as_deref() == Some(b.holder.as_str())
-                                        && t.pid == b.pid
-                                        && t.program_gen == b.program_gen
-                                        && crate::notes::can_take_note(t)
-                                        && b.recheck_grants.iter().all(|(g, p)| {
-                                            t.afar.contains(g) && p.as_ref().is_none_or(|peer| !peer.is_ended())
-                                        })
-                                })
-                            };
-                            if !still_bound {
-                                write_err = Some(RpcError::new(
-                                    "denied",
-                                    "parent recipient changed or stopped taking reports before submit",
-                                    "",
-                                ));
-                                break;
-                            }
-                            paused = false;
-                        }
-                        if let Err(err) = b.send_bytes(id, &bytes) {
-                            write_err = Some(err);
-                            break;
-                        }
-                    } else {
-                        if cancel_peer.is_some_and(crate::home::Peer::is_ended) {
-                            write_err = Some(RpcError::new("denied", "Home peer access ended before submit", ""));
-                            break;
-                        }
-                        if let Some(link) = self.lock().link(id) {
-                            link.input(id, &bytes);
-                        }
+                    if let Some(link) = self.lock().link(id) {
+                        link.input(id, &bytes);
                     }
                 }
-                Step::Pause(d) => {
-                    tokio::time::sleep(d).await;
-                    paused = true;
-                }
+                Step::Pause(d) => tokio::time::sleep(d).await,
             }
         }
         drop(_busy);
-        if let Some(err) = write_err {
-            return Err(err);
-        }
         Ok(out)
     }
 
@@ -663,144 +495,6 @@ impl Core {
 
     pub(crate) async fn send_first_task(&self, id: u32, text: &str) -> Result<Sent, RpcError> {
         self.send_message(id, text, false, None, true).await
-    }
-
-    /// Remote callback `terminal.send` carrying authenticated grant/peer context so ended
-    /// peers abort immediately and restricted reports bind to one verified foreground pgid.
-    pub(crate) async fn send_remote(
-        &self,
-        id: u32,
-        raw_text: &str,
-        fallback_text: &str,
-        only_if: Option<&str>,
-        delivery: &RemoteDelivery,
-    ) -> Result<Sent, RpcError> {
-        if let Some(t) = self.lock().reg.terminals.get(&id) {
-            t.check_program()?;
-        }
-        self.settle(id).await?;
-        let restricted = delivery.restricted;
-        let (status, turn, reported) = self
-            .type_in_checked(
-                id,
-                quiet(),
-                true,
-                delivery.peer.as_ref(),
-                || async {
-                    if delivery.is_ended() {
-                        return Err(RpcError::new(
-                            "denied",
-                            "remote report grant is no longer valid for this parent",
-                            "",
-                        ));
-                    }
-                    let fg = if restricted { self.foreground_status(id).await } else { None };
-                    Ok(fg)
-                },
-                |st, t, fg| {
-                    if delivery.is_ended() || t.program_gen != delivery.program_gen || !t.afar.contains(&delivery.grant)
-                    {
-                        return Err(RpcError::new(
-                            "denied",
-                            "remote report grant is no longer valid for this parent",
-                            "",
-                        ));
-                    }
-                    let fg_pgid = if restricted {
-                        if !crate::notes::can_take_note(t) {
-                            return Err(RpcError::new(
-                                "denied",
-                                "outbound-off machines can only send reports to a live, unblocked parent agent",
-                                "",
-                            ));
-                        }
-                        match fg {
-                            Some((pgid, false)) => Some(pgid),
-                            Some((_, true)) => {
-                                return Err(RpcError::new(
-                                    "denied",
-                                    "outbound-off machines cannot send into a parent sitting at a shell prompt",
-                                    "",
-                                ));
-                            }
-                            None => {
-                                return Err(RpcError::new(
-                                    "denied",
-                                    "outbound-off machines cannot send when parent foreground cannot be verified",
-                                    "",
-                                ));
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    let word = state_word(t);
-                    if word.as_deref() == Some("blocked") {
-                        return Err(RpcError::new(
-                            "blocked",
-                            format!(
-                                "{} is blocked ({})",
-                                crate::terminals::address(id),
-                                t.status.as_ref().and_then(|s| s.kind.as_deref()).unwrap_or("waiting")
-                            ),
-                            format!(
-                                "typing would answer its dialog; read its screen first (hc read {}), or --force",
-                                crate::terminals::address(id)
-                            ),
-                        ));
-                    }
-                    if let Some(want) = only_if
-                        && word.as_deref() != Some(want)
-                    {
-                        return Err(RpcError::new(
-                            "status_mismatch",
-                            format!(
-                                "{} is {}, not {want}",
-                                crate::terminals::address(id),
-                                word.as_deref().unwrap_or("silent")
-                            ),
-                            "nothing was typed",
-                        ));
-                    }
-                    let screen = st.screens.get(&id).expect("live terminal has a screen");
-                    let bracketed = screen.dec_mode(2004);
-                    let submit = match &t.submit {
-                        Some(key) => crate::keys::encode(screen, key)?,
-                        None => b"\r".to_vec(),
-                    };
-                    let gap = t.paste_gap_ms.map_or(PASTE_GAP, Duration::from_millis);
-                    let final_text = if restricted {
-                        crate::notes::encode_restricted_report(&delivery.tag, raw_text, bracketed)
-                    } else {
-                        fallback_text.to_owned()
-                    };
-                    let bytes = paste(bracketed, &final_text);
-                    let steps = vec![Step::Write(bytes), Step::Pause(gap), Step::Write(submit)];
-                    let bound = if let Some(pgid) = fg_pgid {
-                        Some(BoundWrite::capture(
-                            st,
-                            t,
-                            id,
-                            pgid,
-                            vec![(delivery.grant.clone(), delivery.peer.clone())],
-                        )?)
-                    } else {
-                        None
-                    };
-                    Ok(((word, t.turn, t.reported), steps, bound))
-                },
-            )
-            .await?;
-        let started = if reported {
-            let went =
-                |st: &State| st.reg.terminals.get(&id).is_none_or(|t| t.turn > turn || working(t) || !t.is_live());
-            self.wait_for(started_window(), went).await;
-            let st = self.lock();
-            Some(st.reg.terminals.get(&id).is_some_and(|t| t.turn > turn || working(t)))
-        } else {
-            None
-        };
-        Ok(Sent { status, turn, started })
     }
 
     async fn send_message(

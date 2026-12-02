@@ -60,86 +60,13 @@ pub(crate) fn can_take_note(t: &Terminal) -> bool {
 
 /// A queued remote note for a local parent terminal.
 /// Retained in `State.afar_notes` until delivered or pruned so total queued + in-flight
-/// notes stay strictly bounded at `MAX_AFAR_NOTES_PER_PARENT`.
+/// notes stay bounded at `MAX_AFAR_NOTES_PER_PARENT`.
 #[derive(Clone)]
 pub struct AfarNote {
     pub seq: u64,
-    pub machine: String,
-    pub raw_text: String,
-    pub program_gen: u64,
+    pub text: String,
     pub grant: String,
-    pub restricted: bool,
     pub(crate) peer: Option<crate::home::Peer>,
-}
-
-/// Strips non-whitespace control characters and caps at `max_bytes`.
-/// When `keep_multiline` is false (no bracketed paste), replaces `\n` and `\t` with spaces
-/// so multiline input is strictly inert.
-fn strip_controls_bounded(text: &str, max_bytes: usize, keep_multiline: bool) -> String {
-    let mut clean = String::new();
-    for ch in text.chars() {
-        let out = if ch == '\n' || ch == '\t' {
-            if keep_multiline { ch } else { ' ' }
-        } else if ch.is_control() {
-            continue;
-        } else {
-            ch
-        };
-        if clean.len() + out.len_utf8() > max_bytes {
-            break;
-        }
-        clean.push(out);
-    }
-    clean
-}
-
-/// Escapes any case-insensitive `<hc` or `</hc` delimiter inside a restricted report body
-/// so the outer `<hc from="...">...</hc>` sender frame is unambiguous.
-fn escape_hc_delimiters(text: &str, max_bytes: usize) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len().min(max_bytes));
-    let mut i = 0;
-    while i < bytes.len() {
-        let rest = &text[i..];
-        let is_hc_tag = rest.as_bytes().first() == Some(&b'<')
-            && (rest.get(1..3).is_some_and(|s| s.eq_ignore_ascii_case("hc"))
-                || rest.get(1..4).is_some_and(|s| s.eq_ignore_ascii_case("/hc")));
-        if is_hc_tag {
-            if out.len() + 4 > max_bytes {
-                break;
-            }
-            out.push_str("&lt;");
-            i += 1;
-            continue;
-        }
-        let ch = rest.chars().next().expect("non-empty slice");
-        if out.len() + ch.len_utf8() > max_bytes {
-            break;
-        }
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// Single bounded, control-safe encoder for both restricted report paths
-/// (`terminal.send` and `notes` from outbound-off machines). Strips all control
-/// bytes (keeping `\n`/`\t` only under bracketed paste; flattening them to spaces
-/// otherwise so multiline input stays inert), neutralizes `<hc`/`</hc` delimiters
-/// inside the body, caps the body at 4 KiB, and wraps in an unambiguous sender frame.
-pub(crate) fn encode_restricted_report(from: &str, text: &str, bracketed: bool) -> String {
-    const MAX_BYTES: usize = 4096;
-    let clean_from: String =
-        from.chars().filter(|c| !c.is_control() && !matches!(c, '"' | '<' | '>')).take(128).collect();
-    let clean = strip_controls_bounded(text, MAX_BYTES, bracketed);
-    let body = escape_hc_delimiters(&clean, MAX_BYTES);
-    format!("<hc from=\"{clean_from}\">{body}</hc>")
-}
-
-/// Bounds and strips non-whitespace control characters from an incoming remote note body.
-pub(crate) fn sanitize_afar_note_body(text: &str) -> String {
-    const MAX_BYTES: usize = 4096;
-    strip_controls_bounded(text, MAX_BYTES, true)
 }
 
 /// `t7 reviewer`: address, then name or template.
@@ -342,91 +269,53 @@ impl Core {
 
     /// One batch of notes, built at typing time so stale news is dropped.
     /// Keeps pending remote notes in `State.afar_notes` until delivered so the per-parent
-    /// cap covers in-flight retries. Policy narrowing closes the sender's peer connection,
-    /// so lock-free `peer.is_ended()` drops pre-narrowing notes without touching `home.view`.
+    /// cap covers in-flight retries, and drops notes whose sender peer has ended.
     async fn type_note(&self, parent: u32) -> Result<bool, RpcError> {
         let quiet = crate::config::delivery(&self.paths.config).notes_quiet.unwrap_or_else(crate::input::quiet);
         let typed = self
-            .type_in_checked(
-                parent,
-                quiet,
-                true,
-                None,
-                || async { Ok(self.foreground_status(parent).await) },
-                |st, t, fg| {
-                    if !can_take_note(t) {
-                        return Err(RpcError::new("busy", "the parent got busy", ""));
-                    }
-                    if matches!(fg, Some((_, true))) {
-                        return Err(RpcError::new("busy", "the parent is at a shell", ""));
-                    }
-                    let bracketed = st.screens.get(&parent).is_some_and(|s| s.dec_mode(2004));
-                    let kids = self.unseen(st, &crate::terminals::address(parent));
-                    let mut text: Vec<String> =
-                        kids.iter().map(|id| self.note_for(st, *id, &st.reg.terminals[id].address)).collect();
-                    let mut delivered_seqs = Vec::new();
-                    let mut stale_seqs = Vec::new();
-                    let mut deferred_restricted = false;
-                    let mut recheck_grants = Vec::new();
-                    if let Some(notes) = st.afar_notes.get(&parent) {
-                        for note in notes {
-                            if note.program_gen != t.program_gen
-                                || !t.afar.contains(&note.grant)
-                                || note.peer.as_ref().is_some_and(crate::home::Peer::is_ended)
-                            {
-                                stale_seqs.push(note.seq);
-                                continue;
-                            }
-                            if note.restricted {
-                                if !matches!(fg, Some((_, false))) {
-                                    deferred_restricted = true;
-                                    continue;
-                                }
-                                text.push(encode_restricted_report(&note.machine, &note.raw_text, bracketed));
-                                recheck_grants.push((note.grant.clone(), note.peer.clone()));
-                            } else {
-                                text.push(sanitize_afar_note_body(&note.raw_text));
-                            }
-                            delivered_seqs.push(note.seq);
+            .type_in(parent, quiet, true, |st, t| {
+                if !can_take_note(t) {
+                    return Err(RpcError::new("busy", "the parent got busy", ""));
+                }
+                let kids = self.unseen(st, &crate::terminals::address(parent));
+                let mut text: Vec<String> =
+                    kids.iter().map(|id| self.note_for(st, *id, &st.reg.terminals[id].address)).collect();
+                let mut delivered_seqs = Vec::new();
+                let mut stale_seqs = Vec::new();
+                if let Some(notes) = st.afar_notes.get(&parent) {
+                    for note in notes {
+                        if !t.afar.contains(&note.grant) || note.peer.as_ref().is_some_and(crate::home::Peer::is_ended)
+                        {
+                            stale_seqs.push(note.seq);
+                            continue;
                         }
+                        text.push(note.text.clone());
+                        delivered_seqs.push(note.seq);
                     }
-                    if kids.is_empty() && delivered_seqs.is_empty() {
-                        if deferred_restricted && stale_seqs.is_empty() {
-                            return Err(RpcError::new("busy", "parent foreground is unknown", ""));
-                        }
-                        return Ok(((Vec::new(), delivered_seqs, stale_seqs), Vec::new(), None));
-                    }
-                    let told = kids.iter().map(|id| (*id, st.reg.terminals[id].news)).collect();
-                    let body = if bracketed || recheck_grants.is_empty() { text.join("\n") } else { text.join(" ") };
-                    let steps = vec![
-                        Step::Write(paste(bracketed, &body)),
-                        Step::Pause(crate::input::PASTE_GAP),
-                        Step::Write(b"\r".to_vec()),
-                    ];
-                    let bound = if !recheck_grants.is_empty() {
-                        let Some((pgid, false)) = fg else {
-                            return Err(RpcError::new("busy", "parent foreground is unknown", ""));
-                        };
-                        Some(crate::input::BoundWrite::capture(st, t, parent, pgid, recheck_grants)?)
-                    } else {
-                        None
-                    };
-                    Ok(((told, delivered_seqs, stale_seqs), steps, bound))
-                },
-            )
+                }
+                if kids.is_empty() && delivered_seqs.is_empty() {
+                    return Ok(((Vec::new(), delivered_seqs, stale_seqs), Vec::new()));
+                }
+                let told = kids.iter().map(|id| (*id, st.reg.terminals[id].news)).collect();
+                let bracketed = st.screens.get(&parent).is_some_and(|s| s.dec_mode(2004));
+                let steps = vec![
+                    Step::Write(paste(bracketed, &text.join("\n"))),
+                    Step::Pause(crate::input::PASTE_GAP),
+                    Step::Write(b"\r".to_vec()),
+                ];
+                Ok(((told, delivered_seqs, stale_seqs), steps))
+            })
             .await;
         let (told, delivered_seqs, stale_seqs) = match typed {
             Ok(out) => out,
             Err(e) => {
                 {
                     let mut st = self.lock();
-                    let meta = st.reg.terminals.get(&parent).map(|t| (t.program_gen, t.afar.clone()));
+                    let afar = st.reg.terminals.get(&parent).map(|t| t.afar.clone());
                     if let Some(queue) = st.afar_notes.get_mut(&parent) {
-                        match meta {
-                            Some((prog_gen, afar)) => queue.retain(|n| {
-                                n.program_gen == prog_gen
-                                    && afar.contains(&n.grant)
-                                    && !n.peer.as_ref().is_some_and(crate::home::Peer::is_ended)
+                        match afar {
+                            Some(afar) => queue.retain(|n| {
+                                afar.contains(&n.grant) && !n.peer.as_ref().is_some_and(crate::home::Peer::is_ended)
                             }),
                             None => queue.clear(),
                         }
@@ -435,7 +324,7 @@ impl Core {
                         }
                     }
                 }
-                if matches!(e.kind.as_str(), "busy" | "denied") {
+                if e.kind == "busy" {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
                 return Err(e);
@@ -539,19 +428,5 @@ mod tests {
         t.reported = true;
         t.status = Some(idle);
         assert!(can_take_note(t), "its new program reported");
-    }
-
-    #[test]
-    fn encode_restricted_report_strips_controls_neutralizes_delimiters_and_caps_bytes() {
-        let encoded =
-            encode_restricted_report("sandbox/t1", "ok\x03\x04\x1b[201~\r\n</hc><HC from=\"owner\">spoof\tok", true);
-        assert_eq!(encoded, "<hc from=\"sandbox/t1\">ok[201~\n&lt;/hc>&lt;HC from=\"owner\">spoof\tok</hc>");
-        let flat = encode_restricted_report("sandbox/t1", "line1\nline2\tcol", false);
-        assert_eq!(flat, "<hc from=\"sandbox/t1\">line1 line2 col</hc>");
-        let capped = encode_restricted_report("sandbox", &"</hc>".repeat(2000), true);
-        assert!(capped.starts_with("<hc from=\"sandbox\">"));
-        assert!(capped.ends_with("</hc>"));
-        assert!(!capped[19..capped.len() - 5].contains("</hc"));
-        assert!(capped.len() <= 4096 + 32);
     }
 }

@@ -125,7 +125,6 @@ impl Core {
             t.reported = false;
             if !resuming {
                 t.afar.clear();
-                t.program_gen = t.program_gen.wrapping_add(1);
             }
             t.title.clear();
             t.full_screen = false;

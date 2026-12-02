@@ -798,8 +798,9 @@ const CALLS_BACK: &[&str] = &["terminal.send", "terminal.get", "terminal.read", 
 
 /// A call or a note from a machine we dialed. It reaches only terminals here
 /// that started work there: adding a machine gives it no say over the rest.
-/// When `restricted` (outbound off on a Home member), only tagged `terminal.send`
-/// to a live unblocked parent agent and bounded framed `notes` are allowed.
+/// When `restricted` (outbound off on a Home member), only `terminal.send` to
+/// its parent terminal (without `--force` or `--wait`) and automatic child
+/// `notes` are allowed; everything else is refused.
 async fn from_machine(
     core: Arc<Core>,
     m: Machine,
@@ -815,13 +816,12 @@ async fn from_machine(
     let parent = params[key].as_str().and_then(|t| {
         let st = core.lock();
         let id = st.reg.resolve(crate::addr::local(t, &core.info.id, &core.info.name).ok()?).ok()?;
-        st.reg.terminals.get(&id).filter(|t| t.afar.contains(&grant)).map(|t| (id, t.program_gen))
+        st.reg.terminals.get(&id).is_some_and(|t| t.afar.contains(&grant)).then_some(id)
     });
     if method == "notes" {
-        if let (Some((id, program_gen)), Some(text)) = (parent, params["text"].as_str()) {
-            let raw_text = crate::notes::sanitize_afar_note_body(text);
+        if let (Some(id), Some(text)) = (parent, params["text"].as_str()) {
             let mut st = core.lock();
-            if st.reg.terminals.get(&id).is_none_or(|t| t.program_gen != program_gen || !t.afar.contains(&grant)) {
+            if st.reg.terminals.get(&id).is_none_or(|t| !t.afar.contains(&grant)) {
                 return;
             }
             if st.afar_notes.get(&id).is_some_and(|q| q.len() >= MAX_AFAR_NOTES_PER_PARENT) {
@@ -831,11 +831,8 @@ async fn from_machine(
             let seq = st.next_note_seq;
             st.afar_notes.entry(id).or_default().push(crate::notes::AfarNote {
                 seq,
-                machine: m.name.clone(),
-                raw_text,
-                program_gen,
+                text: text.to_owned(),
                 grant,
-                restricted,
                 peer,
             });
             drop(st);
@@ -848,35 +845,20 @@ async fn from_machine(
         None => Err(RpcError::new(
             "denied",
             if restricted {
-                format!("{} has outbound off and can only send reports to its parent agent", m.name)
+                format!("{} has outbound off and can only send to its parent terminal", m.name)
             } else {
                 format!("{} may only reach the terminals here that started its own", m.name)
             },
             "",
         )),
-        Some((id, program_gen)) => {
+        Some(id) => {
             params["terminal"] = crate::terminals::address(id).into();
             if method == "terminal.wait" && !params["children"].is_null() {
                 Err(RpcError::new("denied", "remote callbacks cannot wait on children", ""))
-            } else if method == "terminal.send" {
-                let raw_caller = params["caller"].as_str().map(str::to_owned);
-                let tag = match raw_caller.as_deref().filter(|c| crate::terminals::parse_id(c).is_some()) {
-                    Some(c) => format!("{}/{c}", m.name),
-                    None => m.name.clone(),
-                };
-                if restricted {
-                    params["caller"] = Value::Null;
-                } else if let Some(caller) = raw_caller {
-                    params["caller"] = format!("{}/{caller}", m.name).into();
-                }
-                let delivery = (restricted || peer.is_some()).then_some(crate::input::RemoteDelivery {
-                    tag,
-                    grant,
-                    program_gen,
-                    restricted,
-                    peer,
-                });
-                crate::api::terminal_send_from_machine(&core, params, delivery).await
+            } else if method == "terminal.send" && params["force"] == true {
+                Err(RpcError::new("denied", "remote callbacks cannot use --force", ""))
+            } else if restricted && params["wait"] == true {
+                Err(RpcError::new("denied", "outbound-off machines cannot use --wait", ""))
             } else {
                 if let Some(caller) = params["caller"].as_str() {
                     params["caller"] = format!("{}/{caller}", m.name).into();

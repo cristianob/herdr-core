@@ -174,16 +174,6 @@ fn shell_root(root: &Foreground) -> bool {
 }
 
 impl Core {
-    /// Live synchronous check of terminal `id`'s current foreground process group and
-    /// whether it is sitting at an interactive shell prompt.
-    /// Returns `Some((pgid, is_shell))` when the foreground process group can be inspected,
-    /// or `None` when the foreground process cannot be determined.
-    pub(crate) async fn foreground_status(&self, id: u32) -> Option<(i32, bool)> {
-        let pgid = self.foreground(id).await;
-        let now = (pgid > 0).then(|| about(pgid)).flatten()?;
-        Some((pgid, shell_root(&now)))
-    }
-
     /// Keeps every live terminal's `foreground` current, with an event on each change.
     pub async fn watch_foreground(self: Arc<Self>) {
         let ms = std::env::var("HC_FOREGROUND_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(500);

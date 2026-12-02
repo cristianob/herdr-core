@@ -76,9 +76,10 @@ with everyone as the default; unknown future variants deserialize fail-closed
 as `"nobody"`. Require both sides' permission when opening
 a connection. End access at expiry even without a control connection.
 When `outbound_off` is set (including temporary sandboxes), reverse callbacks
-on a parent's line may only deliver tagged `<hc from="...">` reports to a live
-agent terminal that is not at a shell prompt (no `read`, `get`, `wait`,
-`--force`, or shell input).
+on a parent's line may only `terminal.send` to the parent terminal that started
+work on that member (without `--force` or `--wait`), plus automatic child notes;
+any other terminal ID or method (`read`, `get`, `wait`, `keys`, `exec`, etc.) is
+refused.
 
 Removal delivers a message with a `revoked` field before control
 closes with QUIC application code 2. After the control connection fails, a member can send

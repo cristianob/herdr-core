@@ -177,7 +177,7 @@ fn pastes_are_bracketed_only_when_asked_and_cannot_end_early() {
 }
 
 #[test]
-fn busy_guard_clears_busy_on_drop_and_bound_write_encodes_pgid_and_reports_closed_writer() {
+fn busy_guard_clears_busy_on_drop() {
     let dir = crate::test_tmp().join(format!("hc-busy-guard-{}", crate::platform::random_hex()));
     let paths = crate::paths::Paths {
         socket: dir.join("core.sock"),
@@ -202,29 +202,5 @@ fn busy_guard_clears_busy_on_drop_and_bound_write_encodes_pgid_and_reports_close
         let gate = st.gates.entry(1).or_default();
         assert_eq!(gate.viewer(b"live-keys", true), b"live-keys");
     }
-
-    // BoundWrite with bound_input sends INPUT_BOUND prefixed with expected fg_pgid, and errors when closed.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let bound = BoundWrite {
-        holder: "h1".into(),
-        pid: Some(100),
-        program_gen: 1,
-        fg_pgid: 4242,
-        bound_input: true,
-        writer: tx,
-        recheck_grants: Vec::new(),
-    };
-    bound.send_bytes(7, b"\r").unwrap();
-    let frame = rx.recv().unwrap();
-    let mut cursor = std::io::Cursor::new(frame);
-    let (kind, tid, payload) = crate::holder_proto::read(&mut cursor).unwrap().unwrap();
-    assert_eq!(kind, crate::holder_proto::INPUT_BOUND);
-    assert_eq!(tid, 7);
-    assert_eq!(&payload[..4], &4242i32.to_le_bytes());
-    assert_eq!(&payload[4..], b"\r");
-    drop(rx);
-    let err = bound.send_bytes(7, b"\r").unwrap_err();
-    assert_eq!(err.kind, "unavailable");
-
     let _ = std::fs::remove_dir_all(&dir);
 }

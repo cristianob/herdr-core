@@ -21,8 +21,7 @@ struct Term {
     pid: u32,
     pty: Arc<Pty>,
     /// Input goes through its own thread: a program that stops reading blocks only itself.
-    /// Optional `i32` binds the write to an expected PTY foreground process group.
-    input: std::sync::mpsc::Sender<(Option<i32>, Vec<u8>)>,
+    input: std::sync::mpsc::Sender<Vec<u8>>,
     cols: u16,
     rows: u16,
     tail: VecDeque<u8>,
@@ -213,7 +212,6 @@ impl Holder {
                 build: crate::client::build_id(),
                 login_session: self.login_session,
                 draining: self.draining.load(std::sync::atomic::Ordering::SeqCst),
-                bound_input: true,
                 previous: st.previous.into(),
                 terminals: ids
                     .iter()
@@ -261,13 +259,7 @@ impl Holder {
                 proto::SPAWN => self.spawn(id, proto::parse(&payload)?),
                 proto::INPUT => {
                     if let Some(t) = self.lock().terms.get(&id) {
-                        let _ = t.input.send((None, payload));
-                    }
-                }
-                proto::INPUT_BOUND if payload.len() >= 4 => {
-                    let pgid = i32::from_le_bytes(payload[..4].try_into().unwrap());
-                    if let Some(t) = self.lock().terms.get(&id).filter(|t| t.exit.is_none()) {
-                        let _ = t.input.send((Some(pgid), payload[4..].to_vec()));
+                        let _ = t.input.send(payload);
                     }
                 }
                 proto::RESIZE => {
@@ -364,16 +356,9 @@ impl Holder {
             }
             Ok((reader, mut writer, pty, child)) => {
                 let pid = child.id();
-                let pty = Arc::new(pty);
-                let pty_writer = pty.clone();
-                let (input, queued) = std::sync::mpsc::channel::<(Option<i32>, Vec<u8>)>();
+                let (input, queued) = std::sync::mpsc::channel::<Vec<u8>>();
                 std::thread::spawn(move || {
-                    for (expected_pgid, bytes) in queued {
-                        if let Some(want) = expected_pgid
-                            && pty_writer.foreground() != want
-                        {
-                            continue;
-                        }
+                    for bytes in queued {
                         if writer.write_all(&bytes).is_err() {
                             break;
                         }
@@ -384,7 +369,7 @@ impl Holder {
                     Term {
                         pid,
                         input,
-                        pty,
+                        pty: Arc::new(pty),
                         cols: spec.cols,
                         rows: spec.rows,
                         tail: VecDeque::new(),
