@@ -497,9 +497,42 @@ impl Home {
     }
 }
 
+enum RunOutcome {
+    Stop,
+    Reload(Option<Box<Local>>),
+}
+
 enum RunError {
     Permanent(io::Error, Option<Box<Local>>),
-    Transient(io::Error),
+    Transient(io::Error, Option<Box<Local>>),
+}
+
+fn same_enrollment(a: &Local, b: &Local) -> bool {
+    a.key == b.key && a.request_id == b.request_id && a.home.identity_matches(&b.home)
+}
+
+fn disk_enrollment_changed(paths: &Paths, dirty: &Local) -> bool {
+    match read_state::<Option<Local>>(&paths.state.join("home-member.json")) {
+        Ok(None) => true,
+        Ok(Some(disk)) => !same_enrollment(&disk, dirty),
+        Err(_) => false,
+    }
+}
+
+async fn resolve_next_local(paths: &Paths, pending_dirty: Option<Box<Local>>) -> Option<Local> {
+    if let Some(mut dirty) = pending_dirty.filter(|l| l.dirty)
+        && !disk_enrollment_changed(paths, &dirty)
+    {
+        try_persist_local(paths, &mut dirty).await;
+        return Some(*dirty);
+    }
+    match read_state::<Option<Local>>(&paths.state.join("home-member.json")) {
+        Ok(local) => local.filter(|local| local.snapshot.is_some()),
+        Err(err) => {
+            eprintln!("core: Home unavailable: {err}");
+            None
+        }
+    }
 }
 
 async fn wait_after_error<N, NFut>(
@@ -509,7 +542,7 @@ async fn wait_after_error<N, NFut>(
     changes: &mut tokio::sync::watch::Receiver<()>,
     net_change: N,
     retry_every: Duration,
-) -> bool
+) -> (bool, Option<Box<Local>>)
 where
     N: FnOnce() -> NFut,
     NFut: Future<Output = ()>,
@@ -523,7 +556,23 @@ where
             retry.tick().await;
             loop {
                 tokio::select! {
-                    result = changes.changed() => return result.is_ok(),
+                    result = changes.changed() => {
+                        if result.is_err() {
+                            return (false, None);
+                        }
+                        if let Some(local) = dirty.as_mut()
+                            && local.dirty
+                        {
+                            if disk_enrollment_changed(paths, local) {
+                                return (true, None);
+                            }
+                            if try_persist_local(paths, local).await {
+                                dirty = None;
+                            }
+                            continue;
+                        }
+                        return (true, None);
+                    }
                     _ = retry.tick(), if dirty.as_ref().is_some_and(|l| l.dirty) => {
                         if let Some(local) = dirty.as_mut()
                             && try_persist_local(paths, local).await
@@ -534,9 +583,9 @@ where
                 }
             }
         }
-        RunError::Transient(err) => {
+        RunError::Transient(err, mut dirty) => {
             eprintln!("core: Home startup failed (retrying in {}s): {err}", backoff.as_secs());
-            tokio::select! {
+            let keep_going = tokio::select! {
                 result = changes.changed() => {
                     *backoff = Duration::from_secs(1);
                     result.is_ok()
@@ -549,7 +598,15 @@ where
                     *backoff = Duration::from_secs(1);
                     true
                 }
+            };
+            if keep_going
+                && let Some(local) = dirty.as_mut()
+                && local.dirty
+                && !disk_enrollment_changed(paths, local)
+            {
+                try_persist_local(paths, local).await;
             }
+            (keep_going, dirty.filter(|l| l.dirty))
         }
     }
 }
@@ -723,12 +780,16 @@ pub(crate) fn reload(core: &Arc<Core>) -> io::Result<()> {
         let mut next = Some(local);
         let mut backoff = Duration::from_secs(1);
         loop {
+            let mut pending_dirty = None;
             if let Some(local) = next.take() {
                 match run(&core, local, &mut changes, &mut backoff).await {
-                    Ok(true) => backoff = Duration::from_secs(1),
-                    Ok(false) => return,
+                    Ok(RunOutcome::Reload(dirty)) => {
+                        backoff = Duration::from_secs(1);
+                        pending_dirty = dirty;
+                    }
+                    Ok(RunOutcome::Stop) => return,
                     Err(err) => {
-                        let keep_going = wait_after_error(
+                        let (keep_going, dirty) = wait_after_error(
                             &core.paths,
                             err,
                             &mut backoff,
@@ -743,13 +804,11 @@ pub(crate) fn reload(core: &Arc<Core>) -> io::Result<()> {
                         if !keep_going {
                             return;
                         }
+                        pending_dirty = dirty;
                     }
                 }
             }
-            match read_state::<Option<Local>>(&path) {
-                Ok(local) => next = local.filter(|local| local.snapshot.is_some()),
-                Err(err) => eprintln!("core: Home unavailable: {err}"),
-            }
+            next = resolve_next_local(&core.paths, pending_dirty).await;
             if next.is_none() && changes.changed().await.is_err() {
                 return;
             }
@@ -763,47 +822,80 @@ async fn run(
     mut local: Local,
     changes: &mut tokio::sync::watch::Receiver<()>,
     retry_backoff: &mut Duration,
-) -> Result<bool, RunError> {
+) -> Result<RunOutcome, RunError> {
+    macro_rules! bail_perm {
+        ($err:expr) => {
+            return Err(RunError::Permanent($err, local.dirty.then(|| Box::new(local))))
+        };
+    }
+    macro_rules! bail_startup {
+        ($err:expr) => {{
+            let err = $err;
+            let dirty = local.dirty.then(|| Box::new(local));
+            return Err(if err.kind() == io::ErrorKind::PermissionDenied {
+                RunError::Permanent(err, dirty)
+            } else {
+                RunError::Transient(err, dirty)
+            });
+        }};
+    }
     let key = SecretKey::from_bytes(&local.key);
-    let snapshot = local.snapshot.as_ref().unwrap();
-    let book = snapshot.book.verify(local.home.key).map_err(|e| RunError::Permanent(e, None))?;
+    let book = match local.snapshot.as_ref().unwrap().book.verify(local.home.key) {
+        Ok(book) => book,
+        Err(e) => bail_perm!(e),
+    };
     if let Some(receipt) = &local.revoked {
-        receipt.verify(local.home.key, key.public(), book.revision).map_err(|e| RunError::Permanent(e, None))?;
-        return Err(RunError::Permanent(removed_error(), None));
+        if let Err(e) = receipt.verify(local.home.key, key.public(), book.revision) {
+            bail_perm!(e);
+        }
+        bail_perm!(removed_error());
     }
     let Some(member) = book.members.get(&key.public()).filter(|member| member.policy.live(clock())) else {
-        return Err(RunError::Permanent(removed_error(), None));
+        bail_perm!(removed_error());
     };
     if member.core.as_ref().is_none_or(|info| info.id != core.info.id) {
-        return Err(RunError::Permanent(error("Home enrollment does not belong to this core"), None));
+        bail_perm!(error("Home enrollment does not belong to this core"));
     }
     let port_file = core.paths.state.join("home-udp.json");
-    let Ports { v4, v6 } = read_state(&port_file).map_err(|e| RunError::Permanent(e, None))?;
-    let startup_err = |err: io::Error| {
-        if err.kind() == io::ErrorKind::PermissionDenied {
-            RunError::Permanent(err, None)
-        } else {
-            RunError::Transient(err)
-        }
+    let Ports { v4, v6 } = match read_state(&port_file) {
+        Ok(ports) => ports,
+        Err(e) => bail_perm!(e),
     };
-    let binds: Vec<_> =
-        net::binds(&local.home, v4, v6).await.map_err(startup_err)?.into_iter().map(net::free_port).collect();
-    let blocked = read_state(&core.paths.state.join("home-blocked.json")).map_err(|e| RunError::Permanent(e, None))?;
+    let binds: Vec<_> = match net::binds(&local.home, v4, v6).await {
+        Ok(binds) => binds.into_iter().map(net::free_port).collect(),
+        Err(e) => bail_startup!(e),
+    };
+    let blocked = match read_state(&core.paths.state.join("home-blocked.json")) {
+        Ok(blocked) => blocked,
+        Err(e) => bail_perm!(e),
+    };
     let alpns = &[CORE_ALPN, SHARED_CORE_ALPN];
     let endpoint = match net::endpoint(key.clone(), alpns, Some(&local.home), &binds).await {
+        Ok(ep) => ep,
         Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
-            let fallback = net::binds(&local.home, 0, 0).await.map_err(startup_err)?;
-            net::endpoint(key.clone(), alpns, Some(&local.home), &fallback).await.map_err(startup_err)?
+            let fallback = match net::binds(&local.home, 0, 0).await {
+                Ok(b) => b,
+                Err(e) => bail_startup!(e),
+            };
+            match net::endpoint(key.clone(), alpns, Some(&local.home), &fallback).await {
+                Ok(ep) => ep,
+                Err(e) => bail_startup!(e),
+            }
         }
-        other => other.map_err(startup_err)?,
+        Err(e) => bail_startup!(e),
     };
     let sockets = endpoint.bound_sockets();
     let port4 = sockets.iter().find(|addr| addr.is_ipv4()).map_or(0, SocketAddr::port);
     let port6 = sockets.iter().find(|addr| addr.is_ipv6()).map_or(0, SocketAddr::port);
     if (v4, v6) != (port4, port6) {
         let ports = Ports { v4: port4, v6: port6 };
-        write_atomic(&port_file, &serde_json::to_vec(&ports).map_err(|e| RunError::Permanent(e.into(), None))?)
-            .map_err(RunError::Transient)?;
+        let bytes = match serde_json::to_vec(&ports) {
+            Ok(bytes) => bytes,
+            Err(e) => bail_perm!(e.into()),
+        };
+        if let Err(e) = write_atomic(&port_file, &bytes) {
+            return Err(RunError::Transient(e, local.dirty.then(|| Box::new(local))));
+        }
     }
     let home = Arc::new(Home {
         addr: local.home.clone(),
@@ -848,15 +940,18 @@ async fn run(
         result = changes.changed() => Ok(result.is_ok()),
         _ = home.expiry(core) => Err(RunError::Permanent(removed_error(), None)),
         _ = net::watch_network(&home.endpoint) => unreachable!(),
-        _ = home.clone().accept(core.clone()) => Err(RunError::Transient(error("Home endpoint stopped accepting"))),
+        _ = home.clone().accept(core.clone()) => Err(RunError::Transient(error("Home endpoint stopped accepting"), None)),
     };
     *core.home.lock().unwrap() = None;
     core.lock().home_id = None;
     home.apply(core, Book::default(), Hints::default(), &local.seen_removed);
     home.endpoint.close().await;
+    let dirty = local.dirty.then(|| Box::new(local));
     match result {
-        Err(RunError::Permanent(err, None)) if local.dirty => Err(RunError::Permanent(err, Some(Box::new(local)))),
-        other => other,
+        Ok(true) => Ok(RunOutcome::Reload(dirty)),
+        Ok(false) => Ok(RunOutcome::Stop),
+        Err(RunError::Permanent(err, _)) => Err(RunError::Permanent(err, dirty)),
+        Err(RunError::Transient(err, _)) => Err(RunError::Transient(err, dirty)),
     }
 }
 

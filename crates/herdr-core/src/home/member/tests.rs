@@ -23,7 +23,7 @@ async fn wait_after_error_retries_transient_and_parks_permanent() {
     };
     let (tx, mut changes) = tokio::sync::watch::channel(());
     let mut backoff = Duration::from_millis(20);
-    let transient = || RunError::Transient(io::Error::new(io::ErrorKind::AddrNotAvailable, "no tailscale"));
+    let transient = || RunError::Transient(io::Error::new(io::ErrorKind::AddrNotAvailable, "no tailscale"), None);
     // Transient errors back off and double.
     assert!(
         wait_after_error(
@@ -35,13 +35,16 @@ async fn wait_after_error_retries_transient_and_parks_permanent() {
             Duration::from_millis(20)
         )
         .await
+        .0
     );
     assert_eq!(backoff, Duration::from_millis(40));
     // Network change wakes transient waits immediately and resets backoff.
     backoff = Duration::from_secs(30);
     let start = tokio::time::Instant::now();
     assert!(
-        wait_after_error(&paths, transient(), &mut backoff, &mut changes, || async {}, Duration::from_millis(20)).await
+        wait_after_error(&paths, transient(), &mut backoff, &mut changes, || async {}, Duration::from_millis(20))
+            .await
+            .0
     );
     assert!(start.elapsed() < Duration::from_secs(1));
     assert_eq!(backoff, Duration::from_secs(1));
@@ -66,7 +69,7 @@ async fn wait_after_error_retries_transient_and_parks_permanent() {
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert!(!waiter.is_finished(), "permanent error must park instead of retrying");
     tx.send_replace(());
-    assert!(waiter.await.unwrap());
+    assert!(waiter.await.unwrap().0);
 }
 
 #[test]
@@ -158,12 +161,16 @@ async fn failed_cache_write_keeps_dirty_and_retries_when_writable() {
     assert_eq!(reloaded.snapshot.unwrap().book.verify(home.key).unwrap().revision, 2);
     assert!(reloaded.seen_removed.contains(&peer_key));
 
-    // P1-5: a dirty own-removal receipt retries inside wait_after_error until durable on disk.
+    // P1-5 & Astra P2-2: a dirty own-removal receipt survives spurious `hc home reload` signals
+    // while persistence is failing, and retries inside wait_after_error until durable on disk.
     let receipt = book::Revocation::new(&home_key, member_key.public(), 3);
     local.revoked = Some(receipt);
     local.dirty = true;
-    // Temporarily hold join_lock so the first persistence attempts fail, then release it.
-    let held = store::join_lock(&paths).unwrap().unwrap();
+    // Block `join_lock` with a directory so `try_persist_local` fails immediately instead of
+    // waiting on flock, while `home-member.json` remains readable with the same enrollment.
+    let lock_path = paths.state.join("home-join.lock");
+    let _ = std::fs::remove_file(&lock_path);
+    std::fs::create_dir(&lock_path).unwrap();
     let (tx, mut changes) = tokio::sync::watch::channel(());
     let p_retry = Paths {
         socket: dir.join("core.sock"),
@@ -185,7 +192,13 @@ async fn failed_cache_write_keeps_dirty_and_retries_when_writable() {
         .await
     });
     tokio::time::sleep(Duration::from_millis(40)).await;
-    drop(held);
+    // Spurious `hc home reload` while disk still has the same enrollment must NOT discard `dirty`.
+    tx.send_replace(());
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(!waiter.is_finished(), "spurious reload must not discard dirty removal receipt");
+    let still_unflushed: Local = read_state::<Option<Local>>(&paths.state.join("home-member.json")).unwrap().unwrap();
+    assert!(still_unflushed.revoked.is_none());
+    std::fs::remove_dir(&lock_path).unwrap();
     // Give the retry loop time to flush the removal receipt to disk while staying parked.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
@@ -198,7 +211,65 @@ async fn failed_cache_write_keeps_dirty_and_retries_when_writable() {
     }
     assert!(!waiter.is_finished(), "removed device stays parked even after receipt is durable");
     tx.send_replace(());
-    assert!(waiter.await.unwrap());
+    assert!(waiter.await.unwrap().0);
+
+    // Astra P2-2: resolve_next_local keeps dirty in-memory state (e.g. a signed transport-address
+    // change) across reloads when disk still has the same enrollment, and switches when disk changes.
+    let mut moved = local.clone();
+    moved.revoked = None;
+    moved.home.server = book::Server::new("127.0.0.1".into(), 41901).unwrap();
+    moved.dirty = true;
+    let _ = std::fs::remove_file(&lock_path);
+    std::fs::create_dir(&lock_path).unwrap();
+    let kept = resolve_next_local(&paths, Some(Box::new(moved.clone()))).await.unwrap();
+    assert_eq!(
+        kept.home.server.to_string(),
+        moved.home.server.to_string(),
+        "dirty transport change must survive reload"
+    );
+    assert!(kept.dirty, "still dirty while persistence fails");
+    std::fs::remove_dir(&lock_path).unwrap();
+    let flushed = resolve_next_local(&paths, Some(Box::new(kept))).await.unwrap();
+    assert!(!flushed.dirty, "dirty transport change flushes once writable");
+    let on_disk: Local = read_state::<Option<Local>>(&paths.state.join("home-member.json")).unwrap().unwrap();
+    assert_eq!(on_disk.home.server.to_string(), moved.home.server.to_string());
+
+    // Genuine enrollment replacement wakes wait_after_error even while dirty is still unflushed.
+    let mut replaced = local.clone();
+    replaced.key = SecretKey::generate().to_bytes();
+    replaced.request_id = [9; 32];
+    replaced.revoked = None;
+    let (tx2, mut changes2) = tokio::sync::watch::channel(());
+    let p_retry2 = Paths {
+        socket: dir.join("core.sock"),
+        holder_socket: dir.join("holder.sock"),
+        state: dir.join("state"),
+        config: dir.join("config.toml"),
+    };
+    let dirty_again = Box::new(local.clone());
+    let waiter2 = tokio::spawn(async move {
+        let mut backoff = Duration::from_millis(10);
+        wait_after_error(
+            &p_retry2,
+            RunError::Permanent(removed_error(), Some(dirty_again)),
+            &mut backoff,
+            &mut changes2,
+            || async {},
+            Duration::from_secs(60),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    save_local(&paths.state.join("home-member.json"), &replaced).unwrap();
+    tx2.send_replace(());
+    let (keep_going, surviving) = waiter2.await.unwrap();
+    assert!(keep_going, "genuine enrollment replacement must wake wait_after_error");
+    assert!(surviving.is_none(), "old dirty receipt is dropped once replaced by new enrollment");
+    let switched = resolve_next_local(&paths, Some(Box::new(moved))).await.unwrap();
+    assert_eq!(switched.key, replaced.key, "resolve_next_local must switch to the new disk enrollment");
+
+    // Restore `local` (with revocation rev 3) before testing cached_revision.
+    save_local(&paths.state.join("home-member.json"), &local).unwrap();
 
     // P2-2: cached_revision uses the max of snapshot revision (2) and signed removal receipt revision (3).
     assert_eq!(cached_revision(&paths, &home).unwrap(), Some(3));
