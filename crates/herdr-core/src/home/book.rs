@@ -233,7 +233,7 @@ impl Invite {
                 qad: self.home.qad,
                 ca_sha256: self.home.ca_sha256,
                 key: self.home.key,
-                known: Vec::new(),
+                known: self.home.known.clone(),
                 relay_off: self.home.relay_off,
             },
             token: self.token.clone(),
@@ -603,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_invite_uses_hex_ca_omits_known_and_null_qad_and_decodes_legacy_array() {
+    fn compact_invite_uses_hex_ca_keeps_known_omits_null_qad_and_decodes_legacy_array() {
         let home = HomeAddr {
             server: Server::new("100.65.168.11".into(), 8443).unwrap(),
             qad: None,
@@ -618,18 +618,15 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&payload).unwrap();
         assert_eq!(json["home"]["ca_sha256"], "ab".repeat(32));
         assert!(json["home"].get("qad").is_none(), "null qad must be omitted: {json}");
-        assert!(json["home"].get("known").is_none(), "known must be omitted from invite: {json}");
+        assert_eq!(json["home"]["known"], serde_json::json!(["[fd7a:115c:a1e0::1]:8443"]));
 
         let decoded = Invite::decode(&compact).unwrap();
-        assert_eq!(decoded.home.ca_sha256, [0xab; 32]);
-        assert!(decoded.home.known.is_empty());
-        assert_eq!(decoded.home.qad, None);
-        assert!(decoded.home.relay_off);
+        assert!(decoded.home == home);
 
         // Legacy invite with 32-number ca_sha256 array, explicit qad: null, and known addresses still decodes.
         let legacy_json = serde_json::to_vec(&invite).unwrap();
         let legacy = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(&legacy_json));
-        assert!(compact.len() + 100 < legacy.len(), "compact={} legacy={}", compact.len(), legacy.len());
+        assert!(compact.len() + 70 < legacy.len(), "compact={} legacy={}", compact.len(), legacy.len());
         let decoded_legacy = Invite::decode(&legacy).unwrap();
         assert!(decoded_legacy.home == home);
         assert_eq!(decoded_legacy.token, invite.token);
