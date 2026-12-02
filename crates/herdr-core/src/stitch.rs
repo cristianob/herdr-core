@@ -248,6 +248,49 @@ impl Capture {
     }
 }
 
+/// Guarantees `st.stitching`, `gate.busy`, held viewer bytes, and viewer repaint
+/// are cleaned up even when a history read is cancelled mid-scroll.
+struct StitchGuard<'a> {
+    core: &'a Core,
+    id: u32,
+    disarmed: bool,
+}
+
+impl StitchGuard<'_> {
+    fn finish(mut self) -> Vec<u8> {
+        self.disarmed = true;
+        self.cleanup()
+    }
+
+    fn cleanup(&self) -> Vec<u8> {
+        let mut st = self.core.lock();
+        st.stitching.remove(&self.id);
+        let held = st.gates.entry(self.id).or_default().set_busy(false);
+        if let Some(link) = st.link(self.id) {
+            link.input(self.id, &held);
+        }
+        if st.screens.contains_key(&self.id) {
+            let paint = crate::viewers::first_paint(&st, self.id, 0);
+            let recovering = st.screens[&self.id].continuation().is_none();
+            for v in st.viewers.get_mut(&self.id).into_iter().flatten() {
+                v.recovering = recovering;
+                v.conn.with(|out| {
+                    out.data(v.channel, &paint);
+                });
+            }
+        }
+        held
+    }
+}
+
+impl Drop for StitchGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = self.cleanup();
+        }
+    }
+}
+
 impl Core {
     /// Reads a full-screen app's history by scrolling it with the mouse wheel,
     /// then scrolls it back. Only for an app on the alternate screen that takes
@@ -274,7 +317,7 @@ impl Core {
         // The input queue: no send, keys or note in between. A person's keys wait.
         let queue = self.lock().queues.entry(id).or_default().clone();
         let _turn = queue.lock().await;
-        {
+        let guard = {
             // Whatever went in while we queued (a send) may have changed that.
             let mut st = self.lock();
             if let Some(answer) = ready(&st).ok()? {
@@ -282,27 +325,14 @@ impl Core {
             }
             st.gates.entry(id).or_default().set_busy(true);
             st.stitching.insert(id);
-        }
+            StitchGuard { core: self, id, disarmed: false }
+        };
         let result = self.scroll_and_read(id, lines).await;
-        let mut st = self.lock();
-        st.stitching.remove(&id);
-        let held = st.gates.entry(id).or_default().set_busy(false);
-        if let Some(link) = st.link(id) {
-            link.input(id, &held);
-        }
-        if st.screens.contains_key(&id) {
-            let paint = crate::viewers::first_paint(&st, id, 0);
-            let recovering = st.screens[&id].continuation().is_none();
-            for v in st.viewers.get_mut(&id).into_iter().flatten() {
-                v.recovering = recovering;
-                v.conn.with(|out| {
-                    out.data(v.channel, &paint);
-                });
-            }
-        }
+        let held = guard.finish();
         let capture = result?;
         let answer = capture.answer(lines);
         if held.is_empty() {
+            let mut st = self.lock();
             let seq = st.output_seq.get(&id).copied().unwrap_or(0);
             st.stitched.insert(id, (seq, capture));
         }
@@ -824,5 +854,31 @@ mod tests {
         let mut history = previous.clone();
         assert_eq!(merge_up(&mut history, &previous, &page(&["b", "a", "b", "a", "b", "a"])), Merge::Unaligned);
         assert_eq!(history, previous);
+    }
+
+    #[test]
+    fn stitch_guard_clears_stitching_and_busy_gate_on_drop() {
+        let dir = crate::test_tmp().join(format!("hc-stitch-guard-{}", crate::platform::random_hex()));
+        let paths = crate::paths::Paths {
+            socket: dir.join("core.sock"),
+            holder_socket: dir.join("holder.sock"),
+            state: dir.join("state"),
+            config: dir.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, crate::api::CoreInfo { id: "0".repeat(32), name: "test".into() }).unwrap();
+        {
+            let mut st = core.lock();
+            st.gates.entry(1).or_default().set_busy(true);
+            st.stitching.insert(1);
+            assert!(st.gates.get_mut(&1).unwrap().viewer(b"held", true).is_empty());
+        }
+        {
+            let _guard = StitchGuard { core: &core, id: 1, disarmed: false };
+        }
+        let mut st = core.lock();
+        assert!(!st.stitching.contains(&1), "cancelled stitch must clear st.stitching");
+        assert_eq!(st.gates.entry(1).or_default().viewer(b"ok", true), b"ok");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

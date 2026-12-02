@@ -204,3 +204,16 @@ fn busy_guard_clears_busy_on_drop() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn detached_viewer_held_bytes_are_dropped_while_other_viewer_bytes_survive_in_order() {
+    let local = Arc::new(Conn::default());
+    let revoked = Arc::new(Conn::default());
+    let mut gate = Gate::default();
+    gate.set_busy(true);
+    assert!(gate.viewer_from(b"hi ", true, Some((&local, 1))).is_empty());
+    assert!(gate.viewer_from(b"evil", true, Some((&revoked, 2))).is_empty());
+    assert!(gate.viewer_from(b"there", true, Some((&local, 1))).is_empty());
+    gate.drop_viewer(&revoked, None);
+    assert_eq!(gate.set_busy(false), b"hi there");
+}

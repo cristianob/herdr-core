@@ -9,21 +9,27 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 /// Effective permissions for one local/remote member pair at connection admission.
-/// Any narrowing closes the pair's shared connection so all in-flight calls and
-/// queued deliveries cancel immediately and any still-allowed direction reconnects
-/// under the new policy.
+/// Any narrowing (or outbound-restriction flip) closes the pair's shared connection so
+/// in-flight calls cancel and any still-allowed direction reconnects under the new policy.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct PairPolicy {
     outgoing_allowed: bool,
     incoming_allowed: bool,
     remote_outbound_off: bool,
+    expires_at: Option<u64>,
 }
 
 impl PairPolicy {
-    fn narrowed(self, next: Self) -> bool {
+    fn requires_cut(self, next: Self) -> bool {
+        let expiry_tightened = match (self.expires_at, next.expires_at) {
+            (None, Some(_)) => true,
+            (Some(a), Some(b)) => b < a,
+            _ => false,
+        };
         (self.outgoing_allowed && !next.outgoing_allowed)
             || (self.incoming_allowed && !next.incoming_allowed)
-            || (!self.remote_outbound_off && next.remote_outbound_off)
+            || (self.remote_outbound_off != next.remote_outbound_off)
+            || expiry_tightened
     }
 }
 
@@ -47,12 +53,15 @@ pub(crate) struct Peer {
     home: Arc<Home>,
     outgoing: bool,
     remote_outbound_off: bool,
+    expires_at: Option<u64>,
     ended: Arc<watch::Sender<bool>>,
 }
 
 impl Peer {
     pub fn is_ended(&self) -> bool {
-        *self.ended.borrow() || self.conn.close_reason().is_some()
+        *self.ended.borrow()
+            || self.conn.close_reason().is_some()
+            || self.expires_at.is_some_and(|exp| crate::home::book::clock() >= exp)
     }
 
     pub fn trusted(&self) -> bool {
@@ -60,8 +69,9 @@ impl Peer {
         !self.is_ended() && view.trusts(self.home.endpoint.id(), self.conn.remote_id(), self.outgoing)
     }
 
-    /// Outbound restriction recorded when this peer line was admitted. Any narrowing
-    /// from `false -> true` closes the connection and marks this `Peer` ended.
+    /// Outbound restriction recorded when this peer line was admitted. Toggling
+    /// `outbound_off` in either direction closes the connection and reconnects
+    /// under the updated value.
     pub fn remote_outbound_off(&self) -> bool {
         self.remote_outbound_off
     }
@@ -109,6 +119,8 @@ impl View {
     }
 
     fn pair_policy(&self, me: EndpointId, key: EndpointId) -> PairPolicy {
+        let pair_expiry =
+            [me, key].into_iter().filter_map(|id| self.book.members.get(&id).and_then(|m| m.policy.expires_at)).min();
         PairPolicy {
             outgoing_allowed: allowed(&self.book, &self.blocked, &self.seen_removed, me, key, true),
             incoming_allowed: allowed(&self.book, &self.blocked, &self.seen_removed, me, key, false),
@@ -117,6 +129,7 @@ impl View {
                 .members
                 .get(&key)
                 .is_none_or(|m| m.policy.outbound_off || m.policy.expires_at.is_some()),
+            expires_at: pair_expiry,
         }
     }
 
@@ -128,21 +141,26 @@ impl View {
 
     pub(super) fn cut_lines(&mut self, me: EndpointId) {
         let (book, blocked, seen_removed) = (&self.book, &self.blocked, &self.seen_removed);
-        let pair = |key: EndpointId| PairPolicy {
-            outgoing_allowed: allowed(book, blocked, seen_removed, me, key, true),
-            incoming_allowed: allowed(book, blocked, seen_removed, me, key, false),
-            remote_outbound_off: book
-                .members
-                .get(&key)
-                .is_none_or(|m| m.policy.outbound_off || m.policy.expires_at.is_some()),
+        let pair = |key: EndpointId| {
+            let expires_at =
+                [me, key].into_iter().filter_map(|id| book.members.get(&id).and_then(|m| m.policy.expires_at)).min();
+            PairPolicy {
+                outgoing_allowed: allowed(book, blocked, seen_removed, me, key, true),
+                incoming_allowed: allowed(book, blocked, seen_removed, me, key, false),
+                remote_outbound_off: book
+                    .members
+                    .get(&key)
+                    .is_none_or(|m| m.policy.outbound_off || m.policy.expires_at.is_some()),
+                expires_at,
+            }
         };
         self.lines.retain_mut(|line| {
             let (Some(conn), Some(ended)) = (line.conn.upgrade(), line.ended.upgrade()) else { return false };
             let now = pair(conn.remote_id());
             let dir_ok = if line.outgoing { now.outgoing_allowed } else { now.incoming_allowed };
-            if !dir_ok || line.policy.narrowed(now) {
+            if !dir_ok || line.policy.requires_cut(now) {
                 ended.send_replace(true);
-                conn.close(2u32.into(), b"Home access narrowed");
+                conn.close(2u32.into(), b"Home access changed");
                 return false;
             }
             line.policy = now;
@@ -151,8 +169,8 @@ impl View {
         self.shared.retain(|key, shared| {
             let Some(conn) = shared.conn.upgrade() else { return false };
             let now = pair(*key);
-            if (!now.outgoing_allowed && !now.incoming_allowed) || shared.policy.narrowed(now) {
-                conn.close(2u32.into(), b"Home access narrowed");
+            if (!now.outgoing_allowed && !now.incoming_allowed) || shared.policy.requires_cut(now) {
+                conn.close(2u32.into(), b"Home access changed");
                 return false;
             }
             shared.policy = now;
@@ -188,7 +206,14 @@ impl Home {
         let ended = Arc::new(watch::channel(false).0);
         view.lines.retain(|line| line.ended.strong_count() != 0);
         view.lines.push(Line { conn: conn.weak_handle(), outgoing, policy, ended: Arc::downgrade(&ended) });
-        Ok(Peer { conn, home: self.clone(), outgoing, remote_outbound_off: policy.remote_outbound_off, ended })
+        Ok(Peer {
+            conn,
+            home: self.clone(),
+            outgoing,
+            remote_outbound_off: policy.remote_outbound_off,
+            expires_at: policy.expires_at,
+            ended,
+        })
     }
 
     pub(super) async fn share(&self, core: &Core, conn: &Connection, outgoing: bool) -> io::Result<bool> {
@@ -515,16 +540,33 @@ mod tests {
     }
 
     #[test]
-    fn pair_policy_narrowing_detects_outbound_off_inbound_and_direction_loss() {
-        let full = PairPolicy { outgoing_allowed: true, incoming_allowed: true, remote_outbound_off: false };
-        let remote_out_off = PairPolicy { outgoing_allowed: true, incoming_allowed: false, remote_outbound_off: true };
-        let local_out_off = PairPolicy { outgoing_allowed: false, incoming_allowed: true, remote_outbound_off: false };
-        let blocked = PairPolicy { outgoing_allowed: false, incoming_allowed: false, remote_outbound_off: true };
+    fn pair_policy_cut_triggers_on_narrowing_expiry_and_outbound_toggle() {
+        let full =
+            PairPolicy { outgoing_allowed: true, incoming_allowed: true, remote_outbound_off: false, expires_at: None };
+        let remote_out_off =
+            PairPolicy { outgoing_allowed: true, incoming_allowed: false, remote_outbound_off: true, expires_at: None };
+        let local_out_off = PairPolicy {
+            outgoing_allowed: false,
+            incoming_allowed: true,
+            remote_outbound_off: false,
+            expires_at: None,
+        };
+        let blocked = PairPolicy {
+            outgoing_allowed: false,
+            incoming_allowed: false,
+            remote_outbound_off: true,
+            expires_at: None,
+        };
+        let expiring = PairPolicy { expires_at: Some(1_900_000_000), ..full };
+        let earlier = PairPolicy { expires_at: Some(1_800_000_000), ..full };
 
-        assert!(full.narrowed(remote_out_off), "remote outbound off narrows the pair");
-        assert!(full.narrowed(local_out_off), "local outbound / remote inbound off narrows the pair");
-        assert!(full.narrowed(blocked), "blocking/expiry narrows the pair");
-        assert!(!remote_out_off.narrowed(full), "widening permissions does not narrow");
-        assert!(!full.narrowed(full), "unchanged permissions do not narrow");
+        assert!(full.requires_cut(remote_out_off), "remote outbound off cuts the pair");
+        assert!(remote_out_off.requires_cut(full), "widening outbound back on refreshes the connection");
+        assert!(full.requires_cut(local_out_off), "local outbound / remote inbound off cuts the pair");
+        assert!(full.requires_cut(blocked), "blocking/expiry cuts the pair");
+        assert!(full.requires_cut(expiring), "adding expiry cuts the pair");
+        assert!(expiring.requires_cut(earlier), "tightening expiry cuts the pair");
+        assert!(!local_out_off.requires_cut(full), "widening inbound without outbound toggle keeps connection");
+        assert!(!full.requires_cut(full), "unchanged permissions keep connection");
     }
 }

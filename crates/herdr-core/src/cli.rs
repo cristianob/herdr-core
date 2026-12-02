@@ -718,8 +718,12 @@ fn home_output(value: &Value, show_ssh_invite: bool, tty_size: Option<(u16, u16)
         let key = value["key"].as_str().unwrap_or("");
         let short = &key[..key.len().min(8)];
         return if value["temp"] == true {
-            let ttl = value["ttl"].as_u64().unwrap_or(0);
-            format!("Added sandbox {added} to Home (key {short}, expires in {ttl}s).")
+            let remaining = value["expires_at"]
+                .as_u64()
+                .map(|exp| exp.saturating_sub(crate::runtime::now_ms() / 1000))
+                .or_else(|| value["ttl"].as_u64())
+                .unwrap_or(0);
+            format!("Added sandbox {added} to Home (key {short}, expires in {remaining}s).")
         } else if value["outbound"] == "off" {
             format!("Added {added} to Home (key {short}, outbound off).")
         } else {

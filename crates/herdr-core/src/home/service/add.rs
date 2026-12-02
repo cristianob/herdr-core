@@ -231,20 +231,30 @@ struct MintedInvite {
     id: String,
 }
 
+fn inbound_args_for_mint(expected_inbound: &book::Inbound) -> Vec<String> {
+    match expected_inbound {
+        book::Inbound::Everyone => Vec::new(),
+        book::Inbound::Nobody => vec!["nobody".into()],
+        book::Inbound::Selected(keys) => keys.iter().map(ToString::to_string).collect(),
+    }
+}
+
 fn mint_invite(
     location: &Location,
     paths: &Paths,
     control: &HomeControl,
     args: &HomeAddArgs,
+    expected_inbound: &book::Inbound,
 ) -> io::Result<MintedInvite> {
     let explicit_outbound_off = !args.temp && matches!(args.outbound, Some(Outbound::Off));
+    let resolved_inbound = inbound_args_for_mint(expected_inbound);
     let reply = match control {
         HomeControl::Local => invoke_invite(
             location,
             InviteArgs {
                 temp: args.temp,
                 ttl: args.ttl,
-                inbound: args.inbound.clone(),
+                inbound: resolved_inbound,
                 outbound: args.outbound,
                 list: false,
                 cancel: None,
@@ -260,9 +270,9 @@ fn mint_invite(
                     cmd.push(format!("{secs}s"));
                 }
             }
-            if !args.inbound.is_empty() {
+            if !resolved_inbound.is_empty() {
                 cmd.push("--inbound".into());
-                cmd.push(args.inbound.join(","));
+                cmd.push(resolved_inbound.join(","));
             }
             if !args.temp
                 && let Some(outbound) = args.outbound
@@ -615,7 +625,7 @@ pub(super) fn run(location: &Location, args: HomeAddArgs) -> io::Result<Value> {
     // Verify Home support and explicit opt-in on the target BEFORE minting any invitation.
     machines::probe_home_ready(&paths, reach, args.session.as_deref()).map_err(|e| format_remote_err(&target, e))?;
 
-    let minted = mint_invite(location, &paths, &control, &args)?;
+    let minted = mint_invite(location, &paths, &control, &args, &expected_inbound)?;
     finish_add(location, &paths, &control, &args, &expected_inbound, &target, reach, &minted)
         .map_err(|e| error(machines::redact_invite_secret(&e.to_string(), &minted.token)))
 }
@@ -678,6 +688,9 @@ mod tests {
         });
         let expected_owner = resolve_expected_inbound_from_roster(&["owner".into()], &roster).unwrap();
         assert_eq!(expected_owner, book::Inbound::Selected(std::collections::BTreeSet::from([owner])));
+        assert_eq!(inbound_args_for_mint(&expected_owner), vec![owner.to_string()]);
+        assert_eq!(inbound_args_for_mint(&book::Inbound::Nobody), vec!["nobody".to_string()]);
+        assert!(inbound_args_for_mint(&book::Inbound::Everyone).is_empty());
         assert!(resolve_expected_inbound_from_roster(&["unknown".into()], &roster).is_err());
 
         let mut args = sample_args();
