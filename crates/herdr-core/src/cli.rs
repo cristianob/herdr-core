@@ -755,6 +755,21 @@ fn home_output(value: &Value, show_ssh_invite: bool, tty_size: Option<(u16, u16)
             n => format!("Cancelled {n} pending invitations."),
         };
     }
+    if let Some(used) = value["used"].as_bool() {
+        if used {
+            let name = value["member"]["name"].as_str().unwrap_or("?");
+            let key = value["key"].as_str().unwrap_or("");
+            let short = &key[..key.len().min(8)];
+            return format!("Invitation used by {name} (key {short}).");
+        }
+        return if value["missing"] == true {
+            "No matching invitation.".into()
+        } else if value["expired"] == true {
+            "Invitation is unused (expired).".into()
+        } else {
+            "Invitation is pending (unused).".into()
+        };
+    }
     if let Some(token) = value["token"].as_str() {
         let mut out = format!("Run 'hc join' on the other device and paste this code:\n  {token}");
         if show_ssh_invite {

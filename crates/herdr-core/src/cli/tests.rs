@@ -264,3 +264,16 @@ fn connect_counts_the_plain_lines_the_core_answers() {
         assert_eq!(plain_line(format!("{line}\n").as_bytes()), (answered, last), "{line}");
     }
 }
+
+#[test]
+fn home_output_formats_invite_status_without_colliding_with_access() {
+    let used = json!({
+        "used": true,
+        "key": "abcdef0123456789",
+        "member": {"name": "box1", "policy": {"inbound": "everyone", "outbound_off": true}}
+    });
+    assert_eq!(home_output(&used, false, None), "Invitation used by box1 (key abcdef01).");
+    assert_eq!(home_output(&json!({"used": false, "missing": true}), false, None), "No matching invitation.");
+    assert_eq!(home_output(&json!({"used": false, "expired": true}), false, None), "Invitation is unused (expired).");
+    assert_eq!(home_output(&json!({"used": false, "expired": false}), false, None), "Invitation is pending (unused).");
+}

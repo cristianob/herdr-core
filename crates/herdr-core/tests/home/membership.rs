@@ -563,6 +563,7 @@ fn home_add_enrolls_over_ssh_locally_and_from_remote_device_without_token_in_arg
     assert_eq!(added2["added"], "box2");
     assert_eq!(added2["temp"], true);
     assert_eq!(added2["ttl"], 3600);
+    assert!(added2["expires_at"].as_u64().is_some_and(|ts| ts > 0), "temp add must report real expires_at: {added2}");
     eventually(Duration::from_secs(8), || machine(&desk, "box2")["state"] == "connected");
     assert!(desk.hc(&["exec", "--on", "box2", "true"]).status.success());
 
@@ -775,4 +776,42 @@ fn remote_home_add_rejects_unredeemed_spoof_cancels_invite_and_detects_lost_repl
         lost_err.contains("already enrolled in Home as dropbox"),
         "remote Home add must detect lost SSH reply after redemption: {lost_err}"
     );
+
+    // 3. Astra P2-4: An older Home manager lacking `invite --status` fails BEFORE touching the
+    // target or minting any invite, with an explicit upgrade instruction.
+    let invite_called = home.0.root.join("old-manager-invite-called");
+    let old_bin = home_bin_dir.join("herdr-core");
+    std::fs::remove_file(&old_bin).unwrap();
+    std::fs::write(
+        &old_bin,
+        format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"--status\"*)\n\
+                 echo 'error: unexpected argument '\''--status'\'' found' >&2\n\
+                 exit 2\n\
+                 ;;\n\
+               *\"home invite\"*)\n\
+                 touch '{}'\n\
+                 exec '{}' \"$@\"\n\
+                 ;;\n\
+               *)\n\
+                 exec '{}' \"$@\"\n\
+                 ;;\n\
+             esac\n",
+            invite_called.display(),
+            home.0.bin.display(),
+            home.0.bin.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&old_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let old_out = desk.hc(&["--json", "home", "add", "never-touched", "--temp", "--ttl", "5m"]);
+    assert!(!old_out.status.success(), "older Home manager lacking invite --status must fail before minting");
+    let old_err = String::from_utf8_lossy(&old_out.stderr);
+    assert!(
+        old_err.contains("does not support enrollment verification") && old_err.contains("hc update"),
+        "expected upgrade hint for older Home manager, got: {old_err}"
+    );
+    assert!(!invite_called.exists(), "must not mint an invite on an older Home manager");
 }
