@@ -311,12 +311,12 @@ pub(super) struct RenderedQr {
 }
 
 /// Renders a QR code using Unicode half-block characters so two rows fit per
-/// terminal line. Uses black-on-bright-white ANSI cells when `color` is true so
-/// phone cameras scan reliably on both dark and light terminal themes.
-pub(super) fn render_qr(data: &str, color: bool) -> Option<RenderedQr> {
+/// terminal line, with a 4-module quiet zone and black-on-bright-white ANSI
+/// cells so phone cameras scan reliably on both dark and light terminal themes.
+pub(super) fn render_qr(data: &str) -> Option<RenderedQr> {
     let code = qrcode::QrCode::with_error_correction_level(data.as_bytes(), qrcode::EcLevel::L).ok()?;
     let width = code.width();
-    let margin = 2;
+    let margin = 4;
     let total = width + 2 * margin;
     let dark = |x: usize, y: usize| -> bool {
         x >= margin
@@ -328,32 +328,19 @@ pub(super) fn render_qr(data: &str, color: bool) -> Option<RenderedQr> {
     let mut lines = Vec::with_capacity(total.div_ceil(2));
     for y in (0..total).step_by(2) {
         let mut line = String::with_capacity(total * 3 + 16);
-        if color {
-            line.push_str("\x1b[30;107m");
-        }
+        line.push_str("\x1b[30;107m");
         for x in 0..total {
             let top = dark(x, y);
             let bot = y + 1 < total && dark(x, y + 1);
-            let ch = if color {
-                match (top, bot) {
-                    (true, true) => '█',
-                    (true, false) => '▀',
-                    (false, true) => '▄',
-                    (false, false) => ' ',
-                }
-            } else {
-                match (top, bot) {
-                    (true, true) => ' ',
-                    (true, false) => '▄',
-                    (false, true) => '▀',
-                    (false, false) => '█',
-                }
+            let ch = match (top, bot) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
             };
             line.push(ch);
         }
-        if color {
-            line.push_str("\x1b[0m");
-        }
+        line.push_str("\x1b[0m");
         lines.push(line);
     }
     let rows = lines.len();

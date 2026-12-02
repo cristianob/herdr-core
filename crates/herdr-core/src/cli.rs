@@ -721,7 +721,7 @@ fn home_output(value: &Value, show_ssh_invite: bool, tty_size: Option<(u16, u16)
             out.push_str(&format!("\n\nOr over SSH:\n  hc join {host}"));
         }
         if let Some((cols, rows)) = tty_size
-            && let Some(qr) = render_qr(token, std::env::var_os("NO_COLOR").is_none())
+            && let Some(qr) = render_qr(token)
         {
             let need_rows = qr.rows + 1;
             if usize::from(cols) >= qr.cols && usize::from(rows) >= need_rows {

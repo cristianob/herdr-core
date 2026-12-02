@@ -68,18 +68,19 @@ fn home_output_shows_member_names_access_online_and_linger_warning() {
     assert!(temp_invite.contains("hc join herdr-home/0:abc") && !temp_invite.contains("Or over SSH"));
     assert!(temp_invite.contains('▀') || temp_invite.contains('▄') || temp_invite.contains('█'));
 
-    let qr_color = render_qr("herdr-home/0:abc", true).unwrap();
-    let qr_plain = render_qr("herdr-home/0:abc", false).unwrap();
-    let color_lines: Vec<_> = qr_color.text.lines().collect();
-    let plain_lines: Vec<_> = qr_plain.text.lines().collect();
-    assert_eq!(color_lines.len(), plain_lines.len());
-    assert_eq!(qr_plain.rows, plain_lines.len());
-    // Quiet zone top row is all light: spaces in black-on-white ANSI, full blocks in inverted plain mode.
-    assert!(color_lines[0].starts_with("\x1b[30;107m ") && color_lines[0].ends_with("\x1b[0m"));
-    assert!(plain_lines[0].chars().all(|c| c == '█'));
-    let row_width = plain_lines[0].chars().count();
-    assert_eq!(qr_plain.cols, row_width);
-    assert!(plain_lines.iter().all(|l| l.chars().count() == row_width), "all QR rows must have equal width");
+    let qr = render_qr("herdr-home/0:abc").unwrap();
+    let lines: Vec<_> = qr.text.lines().collect();
+    assert_eq!(qr.rows, lines.len());
+    // 4-module quiet zone: top two half-block lines are all light spaces inside black-on-white ANSI.
+    for line in &lines[..2] {
+        let inner = line.strip_prefix("\x1b[30;107m").unwrap().strip_suffix("\x1b[0m").unwrap();
+        assert_eq!(inner.chars().count(), qr.cols);
+        assert!(inner.chars().all(|c| c == ' '));
+    }
+    assert!(lines.iter().all(|l| {
+        let inner = l.strip_prefix("\x1b[30;107m").unwrap().strip_suffix("\x1b[0m").unwrap();
+        inner.chars().count() == qr.cols
+    }));
 }
 
 #[test]
