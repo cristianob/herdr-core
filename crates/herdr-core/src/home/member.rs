@@ -1,27 +1,30 @@
-use super::book::{self, Book, Enroll, Hints, HomeAddr, Invite, Member, Snapshot, clock};
+use super::book::{self, Book, Hints, HomeAddr, Member, Snapshot, clock};
 use super::net::{self, CORE_ALPN, HOME_ALPN, SHARED_CORE_ALPN, error};
 use super::removed_error;
-use super::service::{self, Join};
+use super::service;
 use crate::machines::{Dialed, Machine};
-use crate::paths::{Paths, read_state, write_atomic, write_secret, write_secret_nosync};
+use crate::paths::{Paths, read_state, write_atomic};
 use crate::rpc::RpcError;
 use crate::runtime::Core;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, Watcher};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 mod links;
+mod store;
 #[cfg(test)]
 mod tests;
 pub(crate) use links::Peer;
+use store::{
+    Local, Ports, join_lock, load_hints, merge_hints, record_removed_keys, save_hints, save_local, try_persist_local,
+};
+pub(super) use store::{cached_revision, core_info, designate, has_key, home_host_info, join};
 
 const TARGET: &str = "home:";
 
@@ -40,345 +43,8 @@ pub(crate) fn identity_available(core: &Core, identity: &crate::api::CoreInfo) -
         && !crate::remote::ssh_peer_claims(&st, &identity.id)
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct Local {
-    home: HomeAddr,
-    key: [u8; 32],
-    request_id: [u8; 32],
-    snapshot: Option<Snapshot>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    revoked: Option<book::Revocation>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    seen_removed: BTreeSet<EndpointId>,
-    #[serde(skip)]
-    dirty: bool,
-}
-
-fn record_removed_keys(seen: &mut BTreeSet<EndpointId>, previous: &Book, next: &Book, self_key: EndpointId) {
-    for &key in previous.members.keys() {
-        if key != self_key && !next.members.contains_key(&key) {
-            seen.insert(key);
-        }
-    }
-}
-
-pub(super) fn cached_revision(paths: &Paths, addr: &HomeAddr) -> io::Result<Option<u64>> {
-    let file = paths.state.join("home-member.json");
-    let Some(local) = read_state::<Option<Local>>(&file)? else { return Ok(None) };
-    if !local.home.identity_matches(addr) {
-        return Ok(None);
-    }
-    let Some(snapshot) = &local.snapshot else { return Ok(None) };
-    Ok(Some(snapshot.book.verify(addr.key)?.revision))
-}
-
-pub(super) fn home_host_core_id(paths: &Paths) -> io::Result<Option<String>> {
-    let file = paths.state.join("home-member.json");
-    let Some(local) = read_state::<Option<Local>>(&file)? else { return Ok(None) };
-    if local.revoked.is_some() {
-        return Ok(None);
-    }
-    let Some(snapshot) = &local.snapshot else { return Ok(None) };
-    let book = snapshot.book.verify(local.home.key)?;
-    let Some(host_key) = book.host else { return Ok(None) };
-    Ok(book.members.get(&host_key).and_then(|m| m.core.as_ref()).map(|c| c.id.clone()))
-}
-
-#[derive(Default, Deserialize, Serialize)]
-struct Ports {
-    v4: u16,
-    v6: u16,
-}
-
 #[derive(Default)]
 pub(crate) struct Enrollment(Mutex<Option<tokio::sync::watch::Sender<()>>>);
-
-fn notify_core(paths: &Paths) -> io::Result<()> {
-    if let Ok(stream) = crate::platform::connect(&paths.socket) {
-        crate::client::call(&stream, "home.reload", json!({})).map_err(|e| error(e.message))?;
-    }
-    Ok(())
-}
-
-fn save_local(path: &Path, data: &Local) -> io::Result<()> {
-    write_secret(path, &serde_json::to_vec(data)?)
-}
-
-fn load_hints(paths: &Paths) -> Hints {
-    let path = paths.state.join("home-hints.json");
-    match read_state::<Hints>(&path) {
-        Ok(hints) => hints,
-        Err(err) => {
-            eprintln!("core: ignoring unreadable {}: {err}", path.display());
-            Hints::default()
-        }
-    }
-}
-
-fn save_hints(paths: &Paths, hints: &Hints) {
-    if let Ok(bytes) = serde_json::to_vec(hints)
-        && let Err(err) = write_secret_nosync(&paths.state.join("home-hints.json"), &bytes)
-    {
-        eprintln!("core: cannot cache Home hints: {err}");
-    }
-}
-
-async fn try_persist_local(paths: &Paths, local: &mut Local) -> bool {
-    match save_current(paths, local).await {
-        Ok(()) => {
-            local.dirty = false;
-            true
-        }
-        Err(err) => {
-            eprintln!("core: cannot save Home member list (will retry): {err}");
-            false
-        }
-    }
-}
-
-async fn save_current(paths: &Paths, data: &Local) -> io::Result<()> {
-    let _lock = loop {
-        if let Some(lock) = join_lock(paths)? {
-            break lock;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    };
-    let path = paths.state.join("home-member.json");
-    let current: Option<Local> = read_state(&path)?;
-    let Some(current) = current.filter(|current| current.key == data.key && current.request_id == data.request_id)
-    else {
-        return Err(error("Home enrollment changed on this core"));
-    };
-    if let (Some(next), Some(previous)) = (&data.snapshot, &current.snapshot) {
-        next.book.verify_update(data.home.key, &previous.book)?;
-    }
-    save_local(&path, data)
-}
-
-fn join_lock(paths: &Paths) -> io::Result<Option<std::fs::File>> {
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(paths.state.join("home-join.lock"))?;
-    Ok(crate::platform::try_lock(&lock).then_some(lock))
-}
-
-pub(super) fn core_info(paths: &Paths) -> io::Result<crate::api::CoreInfo> {
-    let stream = crate::client::connect_or_start(paths).map_err(|e| error(e.message))?;
-    let hello = crate::client::call(&stream, "hello", json!({})).map_err(|e| error(e.message))?;
-    if !hello["features"].as_array().is_some_and(|features| features.iter().any(|feature| feature == super::FEATURE)) {
-        return Err(error("Home is disabled on this core. Restart the core after enabling Home in its config."));
-    }
-    Ok(serde_json::from_value(hello["core"].clone())?)
-}
-
-fn is_live_local(local: &Local) -> bool {
-    if local.revoked.is_some() {
-        return false;
-    }
-    let Some(snapshot) = &local.snapshot else {
-        return false;
-    };
-    let Ok(book) = snapshot.book.verify(local.home.key) else {
-        return false;
-    };
-    let key = SecretKey::from_bytes(&local.key).public();
-    book.members.get(&key).is_some_and(|member| member.policy.live(clock()))
-}
-
-pub(super) fn has_key(paths: &Paths, addr: &HomeAddr, key: EndpointId) -> io::Result<bool> {
-    let file = paths.state.join("home-member.json");
-    Ok(matches!(
-        read_state::<Option<Local>>(&file)?,
-        Some(local)
-            if local.home.identity_matches(addr)
-                && local.revoked.is_none()
-                && SecretKey::from_bytes(&local.key).public() == key
-    ))
-}
-
-pub(super) fn designate(
-    paths: &Paths,
-    addr: &HomeAddr,
-    info: crate::api::CoreInfo,
-    record: impl FnOnce(Member) -> io::Result<Snapshot>,
-) -> io::Result<()> {
-    paths.create_dirs()?;
-    let _lock = join_lock(paths)?.ok_or_else(|| error("another join is running"))?;
-    let file = paths.state.join("home-member.json");
-    let mut local = match read_state::<Option<Local>>(&file)? {
-        Some(local) if local.home.identity_matches(addr) && local.revoked.is_none() => local,
-        Some(local) if is_live_local(&local) => {
-            return Err(error("this session already joined another Home; run `hc home leave` first"));
-        }
-        _ => Local {
-            key: SecretKey::generate().to_bytes(),
-            request_id: book::hash(addr.key.as_bytes()),
-            home: addr.clone(),
-            snapshot: None,
-            revoked: None,
-            seen_removed: BTreeSet::new(),
-            dirty: false,
-        },
-    };
-    let key = SecretKey::from_bytes(&local.key).public();
-    let member = Member { key, name: info.name.clone(), core: Some(info), policy: Default::default() };
-    let mut snapshot = record(member)?;
-    let cached_hints = load_hints(paths);
-    if let Some(previous) = local.snapshot {
-        let prev_book = previous.book.verify(addr.key)?;
-        let book = snapshot.book.verify_update(addr.key, &previous.book)?;
-        record_removed_keys(&mut local.seen_removed, &prev_book, &book, key);
-        let active_addr = book.home.as_ref().unwrap_or(addr);
-        merge_hints(&mut snapshot.hints, &cached_hints, &book, active_addr, key);
-    }
-    save_hints(paths, &snapshot.hints);
-    snapshot.hints.clear();
-    local.home = addr.clone();
-    local.snapshot = Some(snapshot);
-    save_local(&file, &local)?;
-    drop(_lock);
-    notify_core(paths)
-}
-
-pub(super) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Value> {
-    paths.create_dirs()?;
-    let _lock = join_lock(paths)?.ok_or_else(|| error("another join is running"))?;
-    let file = paths.state.join("home-member.json");
-    let previous: Option<Local> = read_state(&file)?;
-    let request_id = book::hash(invite.token.as_bytes());
-    let mut enrolled = None;
-    let mut local = match previous {
-        Some(local) if local.request_id == request_id && local.home.identity_matches(&invite.home) => local,
-        Some(local) if local.snapshot.is_some() && local.revoked.is_none() => {
-            let book = local.snapshot.as_ref().unwrap().book.verify(local.home.key)?;
-            let old_key = SecretKey::from_bytes(&local.key);
-            if let Some(member) = book.members.get(&old_key.public()).filter(|m| m.policy.live(clock())) {
-                if local.home.identity_matches(&invite.home) {
-                    let removed_on_home = service::runtime()?
-                        .block_on(service::removed(&invite.home, &old_key))
-                        .ok()
-                        .flatten()
-                        .is_some_and(|receipt| receipt.verify(local.home.key, old_key.public(), book.revision).is_ok());
-                    if removed_on_home {
-                        Local {
-                            home: invite.home.clone(),
-                            key: SecretKey::generate().to_bytes(),
-                            request_id,
-                            snapshot: None,
-                            revoked: None,
-                            seen_removed: BTreeSet::new(),
-                            dirty: false,
-                        }
-                    } else if local.home.server == invite.home.server {
-                        return Err(error(
-                            "this session already joined this Home; run `hc home leave` first to replace it",
-                        ));
-                    } else {
-                        enrolled = Some(member.clone());
-                        local
-                    }
-                } else {
-                    return Err(error("this session already joined another Home; run `hc home leave` first"));
-                }
-            } else {
-                Local {
-                    home: invite.home.clone(),
-                    key: SecretKey::generate().to_bytes(),
-                    request_id,
-                    snapshot: None,
-                    revoked: None,
-                    seen_removed: BTreeSet::new(),
-                    dirty: false,
-                }
-            }
-        }
-        _ => Local {
-            home: invite.home.clone(),
-            key: SecretKey::generate().to_bytes(),
-            request_id,
-            snapshot: None,
-            revoked: None,
-            seen_removed: BTreeSet::new(),
-            dirty: false,
-        },
-    };
-    let key = SecretKey::from_bytes(&local.key);
-    let core = if args.client { None } else { Some(core_info(paths)?) };
-    let name = args.name.or_else(|| core.as_ref().map(|info| info.name.clone())).unwrap_or_else(|| "client".into());
-    crate::addr::check_name(&name).map_err(|e| error(e.message))?;
-    if let Some(snapshot) = &local.snapshot
-        && enrolled.is_none()
-    {
-        if local.revoked.is_some() {
-            return Err(removed_error());
-        }
-        let book = snapshot.book.verify(local.home.key)?;
-        let member =
-            book.members.get(&key.public()).filter(|member| member.policy.live(clock())).ok_or_else(removed_error)?;
-        return Ok(json!({"joined": member.name, "key": member.key}));
-    }
-    let addr = invite.home.clone();
-    if local.snapshot.is_none() {
-        save_local(&file, &local)?;
-    }
-    if enrolled
-        .as_ref()
-        .is_some_and(|member| member.core.as_ref().map(|info| &info.id) != core.as_ref().map(|info| &info.id))
-    {
-        return Err(error("Home enrollment does not belong to this session"));
-    }
-    let member = enrolled.unwrap_or(Member { key: key.public(), name, core, policy: Default::default() });
-    let request = Enroll::new(invite, member, &key)?;
-    let mut snapshot = service::runtime()?.block_on(service::enroll(&addr, request))?;
-    let cached_hints = load_hints(paths);
-    let book = if let Some(previous) = &local.snapshot {
-        let prev_book = previous.book.verify(addr.key)?;
-        let book = snapshot.book.verify_update(addr.key, &previous.book)?;
-        record_removed_keys(&mut local.seen_removed, &prev_book, &book, key.public());
-        let active_addr = book.home.as_ref().unwrap_or(&addr);
-        merge_hints(&mut snapshot.hints, &cached_hints, &book, active_addr, key.public());
-        book
-    } else {
-        let book = snapshot.book.verify(addr.key)?;
-        let active_addr = book.home.as_ref().unwrap_or(&addr);
-        merge_hints(&mut snapshot.hints, &Hints::default(), &book, active_addr, key.public());
-        book
-    };
-    let member = book.members.get(&key.public()).ok_or_else(|| error("Home did not enroll this key"))?;
-    save_hints(paths, &snapshot.hints);
-    snapshot.hints.clear();
-    local.home = book.home.filter(|home| home.identity_matches(&addr)).unwrap_or(addr);
-    local.request_id = request_id;
-    local.snapshot = Some(snapshot);
-    save_local(&file, &local)?;
-    drop(_lock);
-    if !args.client {
-        notify_core(paths)?;
-    }
-    Ok(json!({"joined": member.name, "key": member.key}))
-}
-
-fn merge_hints(hints: &mut Hints, previous: &Hints, book: &Book, home: &HomeAddr, me: EndpointId) {
-    let now = clock();
-    let can_dial = |key: &EndpointId| book.allows(me, *key, now);
-    hints.retain(|key, addrs| {
-        if !can_dial(key) {
-            return false;
-        }
-        addrs.retain(|addr| home.valid_hint(*addr));
-        !addrs.is_empty()
-    });
-    for (key, addresses) in previous {
-        if can_dial(key) {
-            let valid: Vec<SocketAddr> = addresses.iter().copied().filter(|addr| home.valid_hint(*addr)).collect();
-            if !valid.is_empty() {
-                hints.entry(*key).or_insert(valid);
-            }
-        }
-    }
-}
 
 pub(crate) struct Home {
     addr: HomeAddr,
@@ -620,11 +286,17 @@ impl Home {
             let mut persist_retry = tokio::time::interval(Duration::from_secs(2));
             persist_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                let message = tokio::select! {
-                    msg = book::read(&mut rx, book::MAX_BOOK) => msg?,
-                    _ = persist_retry.tick(), if local.dirty => {
-                        try_persist_local(&core.paths, local).await;
-                        continue;
+                // Pin the framed read across dirty-cache retry ticks so partial reads are never cancelled mid-frame.
+                let message = {
+                    let read = book::read(&mut rx, book::MAX_BOOK);
+                    tokio::pin!(read);
+                    loop {
+                        tokio::select! {
+                            msg = &mut read => break msg?,
+                            _ = persist_retry.tick(), if local.dirty => {
+                                try_persist_local(&core.paths, local).await;
+                            }
+                        }
                     }
                 };
                 match message {
@@ -819,25 +491,41 @@ impl Home {
 }
 
 enum RunError {
-    Permanent(io::Error),
+    Permanent(io::Error, Option<Box<Local>>),
     Transient(io::Error),
 }
 
 async fn wait_after_error<N, NFut>(
+    paths: &Paths,
     err: RunError,
     backoff: &mut Duration,
     changes: &mut tokio::sync::watch::Receiver<()>,
     net_change: N,
+    retry_every: Duration,
 ) -> bool
 where
     N: FnOnce() -> NFut,
     NFut: Future<Output = ()>,
 {
     match err {
-        RunError::Permanent(err) => {
+        RunError::Permanent(err, mut dirty) => {
             eprintln!("core: Home unavailable: {err}");
             *backoff = Duration::from_secs(1);
-            changes.changed().await.is_ok()
+            let mut retry = tokio::time::interval(retry_every);
+            retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            retry.tick().await;
+            loop {
+                tokio::select! {
+                    result = changes.changed() => return result.is_ok(),
+                    _ = retry.tick(), if dirty.as_ref().is_some_and(|l| l.dirty) => {
+                        if let Some(local) = dirty.as_mut()
+                            && try_persist_local(paths, local).await
+                        {
+                            dirty = None;
+                        }
+                    }
+                }
+            }
         }
         RunError::Transient(err) => {
             eprintln!("core: Home startup failed (retrying in {}s): {err}", backoff.as_secs());
@@ -1033,10 +721,17 @@ pub(crate) fn reload(core: &Arc<Core>) -> io::Result<()> {
                     Ok(true) => backoff = Duration::from_secs(1),
                     Ok(false) => return,
                     Err(err) => {
-                        let keep_going = wait_after_error(err, &mut backoff, &mut changes, || async {
-                            net::wait_network_change().await;
-                            tokio::time::sleep(Duration::from_millis(250)).await;
-                        })
+                        let keep_going = wait_after_error(
+                            &core.paths,
+                            err,
+                            &mut backoff,
+                            &mut changes,
+                            || async {
+                                net::wait_network_change().await;
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            },
+                            Duration::from_secs(2),
+                        )
                         .await;
                         if !keep_going {
                             return;
@@ -1064,25 +759,29 @@ async fn run(
 ) -> Result<bool, RunError> {
     let key = SecretKey::from_bytes(&local.key);
     let snapshot = local.snapshot.as_ref().unwrap();
-    let book = snapshot.book.verify(local.home.key).map_err(RunError::Permanent)?;
+    let book = snapshot.book.verify(local.home.key).map_err(|e| RunError::Permanent(e, None))?;
     if let Some(receipt) = &local.revoked {
-        receipt.verify(local.home.key, key.public(), book.revision).map_err(RunError::Permanent)?;
-        return Err(RunError::Permanent(removed_error()));
+        receipt.verify(local.home.key, key.public(), book.revision).map_err(|e| RunError::Permanent(e, None))?;
+        return Err(RunError::Permanent(removed_error(), None));
     }
     let Some(member) = book.members.get(&key.public()).filter(|member| member.policy.live(clock())) else {
-        return Err(RunError::Permanent(removed_error()));
+        return Err(RunError::Permanent(removed_error(), None));
     };
     if member.core.as_ref().is_none_or(|info| info.id != core.info.id) {
-        return Err(RunError::Permanent(error("Home enrollment does not belong to this core")));
+        return Err(RunError::Permanent(error("Home enrollment does not belong to this core"), None));
     }
     let port_file = core.paths.state.join("home-udp.json");
-    let Ports { v4, v6 } = read_state(&port_file).map_err(RunError::Permanent)?;
+    let Ports { v4, v6 } = read_state(&port_file).map_err(|e| RunError::Permanent(e, None))?;
     let startup_err = |err: io::Error| {
-        if err.kind() == io::ErrorKind::PermissionDenied { RunError::Permanent(err) } else { RunError::Transient(err) }
+        if err.kind() == io::ErrorKind::PermissionDenied {
+            RunError::Permanent(err, None)
+        } else {
+            RunError::Transient(err)
+        }
     };
     let binds: Vec<_> =
         net::binds(&local.home, v4, v6).await.map_err(startup_err)?.into_iter().map(net::free_port).collect();
-    let blocked = read_state(&core.paths.state.join("home-blocked.json")).map_err(RunError::Permanent)?;
+    let blocked = read_state(&core.paths.state.join("home-blocked.json")).map_err(|e| RunError::Permanent(e, None))?;
     let alpns = &[CORE_ALPN, SHARED_CORE_ALPN];
     let endpoint = match net::endpoint(key.clone(), alpns, Some(&local.home), &binds).await {
         Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
@@ -1096,7 +795,7 @@ async fn run(
     let port6 = sockets.iter().find(|addr| addr.is_ipv6()).map_or(0, SocketAddr::port);
     if (v4, v6) != (port4, port6) {
         let ports = Ports { v4: port4, v6: port6 };
-        write_atomic(&port_file, &serde_json::to_vec(&ports).map_err(|e| RunError::Permanent(e.into()))?)
+        write_atomic(&port_file, &serde_json::to_vec(&ports).map_err(|e| RunError::Permanent(e.into(), None))?)
             .map_err(RunError::Transient)?;
     }
     let home = Arc::new(Home {
@@ -1119,7 +818,7 @@ async fn run(
         loop {
             let result = home.control(core, &mut local, &mut backoff).await;
             if result.as_ref().is_err_and(super::was_removed) {
-                return Err(RunError::Permanent(result.unwrap_err()));
+                return Err(RunError::Permanent(result.unwrap_err(), None));
             }
             if !local.home.same_transport(&home.addr) {
                 return Ok(true);
@@ -1127,8 +826,8 @@ async fn run(
             if result.is_err()
                 && let Ok(Some(receipt)) = service::removed(&local.home, &key).await
             {
-                home.record_removal(core, &mut local, receipt).await.map_err(RunError::Permanent)?;
-                return Err(RunError::Permanent(removed_error()));
+                home.record_removal(core, &mut local, receipt).await.map_err(|e| RunError::Permanent(e, None))?;
+                return Err(RunError::Permanent(removed_error(), None));
             }
             if local.dirty {
                 try_persist_local(&core.paths, &mut local).await;
@@ -1140,7 +839,7 @@ async fn run(
     let result = tokio::select! {
         result = follow => result,
         result = changes.changed() => Ok(result.is_ok()),
-        _ = home.expiry(core) => Err(RunError::Permanent(removed_error())),
+        _ = home.expiry(core) => Err(RunError::Permanent(removed_error(), None)),
         _ = net::watch_network(&home.endpoint) => unreachable!(),
         _ = home.clone().accept(core.clone()) => Err(RunError::Transient(error("Home endpoint stopped accepting"))),
     };
@@ -1148,7 +847,10 @@ async fn run(
     core.lock().home_id = None;
     home.apply(core, Book::default(), Hints::default(), &local.seen_removed);
     home.endpoint.close().await;
-    result
+    match result {
+        Err(RunError::Permanent(err, None)) if local.dirty => Err(RunError::Permanent(err, Some(Box::new(local)))),
+        other => other,
+    }
 }
 
 fn tailscale_unreachable(name: &str, hints: &[SocketAddr]) -> String {

@@ -50,7 +50,8 @@ fn resolve_home_control(location: &Location, paths: &Paths) -> io::Result<HomeCo
     if manage(location, json!({"method": "status"})).is_ok() {
         return Ok(HomeControl::Local);
     }
-    if let Some(host_core_id) = super::super::member::home_host_core_id(paths)? {
+    if let Some(host) = super::super::member::home_host_info(paths)? {
+        let host_core_id = host.host_core_id;
         let stream = crate::client::connect_or_start(paths).map_err(|e| error(e.message))?;
         let listed = crate::client::call(&stream, "machine.list", json!({})).map_err(|e| error(e.message))?;
         if let Some(name) = listed["machines"]

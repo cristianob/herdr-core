@@ -395,7 +395,17 @@ impl SignedBook {
     }
 
     pub fn verify(&self, key: EndpointId) -> io::Result<Book> {
+        #[derive(Deserialize)]
+        struct Header {
+            #[serde(default)]
+            version: u64,
+        }
         key.verify(&[BOOK_DOMAIN, self.payload.as_bytes()].concat(), &self.signature).map_err(error)?;
+        if let Ok(header) = serde_json::from_str::<Header>(&self.payload)
+            && header.version > 0
+        {
+            return Err(error(VERSION_MISMATCH));
+        }
         let book: Book = serde_json::from_str(&self.payload)?;
         if book.version > 0 {
             return Err(error(VERSION_MISMATCH));
@@ -448,6 +458,10 @@ impl Revocation {
     pub fn new(home: &SecretKey, key: EndpointId, revision: u64) -> Self {
         let signature = home.sign(&Self::message(home.public(), key, revision));
         Self { key, revision, signature }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     fn message(home: EndpointId, key: EndpointId, revision: u64) -> Vec<u8> {
@@ -784,5 +798,13 @@ mod tests {
         let future = Book { version: 1, revision: 1, ..Book::default() };
         let signed = SignedBook::new(&future, &home_key).unwrap();
         assert_eq!(signed.verify(home_key.public()).err().expect("future book rejected").to_string(), VERSION_MISMATCH);
+        // P3-2: future-version book with incompatible schema still returns VERSION_MISMATCH instead of JSON parse error.
+        let future_schema_payload = r#"{"version":2,"revision":5,"members":["breaking-list-schema"]}"#.to_string();
+        let future_sig = home_key.sign(&[BOOK_DOMAIN, future_schema_payload.as_bytes()].concat());
+        let future_signed = SignedBook { payload: future_schema_payload, signature: future_sig };
+        assert_eq!(
+            future_signed.verify(home_key.public()).err().expect("future schema book rejected").to_string(),
+            VERSION_MISMATCH
+        );
     }
 }

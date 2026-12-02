@@ -496,12 +496,18 @@ async fn serve(location: Location, startup_failure: &Path) -> io::Result<()> {
     }
     let path = location.state.join("home.json");
     let mut state: State = serde_json::from_slice(&std::fs::read(&path)?)?;
-    if let Ok(paths) = Paths::from_env()
-        && let Ok(Some(cached)) = super::member::cached_revision(&paths, &state.addr)
+    let paths = Paths::from_env()
+        .map_err(|e| error(format!("cannot locate member cache for rollback check: {}", e.message)))?;
+    let cached = super::member::cached_revision(&paths, &state.addr).map_err(|e| {
+        error(format!(
+            "cannot verify this device's cached Home membership for rollback check: {e} (fix or remove home-member.json, or remove home.json and create a fresh Home)"
+        ))
+    })?;
+    if let Some(cached) = cached
         && state.book.revision < cached
     {
         return Err(error(
-            "Home state is older than this device's cached member list; refusing to start a restored backup (remove home.json and create a fresh Home instead)",
+            "Home state is older than this device's cached member list; refusing to start a restored backup (run `hc home leave` on this device, remove home.json, and create a fresh Home instead)",
         ));
     }
     if state.sync_host() {
