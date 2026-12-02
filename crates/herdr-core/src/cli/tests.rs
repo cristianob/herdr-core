@@ -71,12 +71,11 @@ fn home_output_shows_member_names_access_online_and_linger_warning() {
     let qr = render_qr("herdr-home/0:abc").unwrap();
     let lines: Vec<_> = qr.text.lines().collect();
     assert_eq!(qr.rows, lines.len());
-    // 4-module quiet zone: top two half-block lines are all light spaces inside black-on-white ANSI.
-    for line in &lines[..2] {
-        let inner = line.strip_prefix("\x1b[30;107m").unwrap().strip_suffix("\x1b[0m").unwrap();
-        assert_eq!(inner.chars().count(), qr.cols);
-        assert!(inner.chars().all(|c| c == ' '));
-    }
+    // 2-module quiet zone: top half-block line is all light spaces inside black-on-white ANSI.
+    let top = lines[0].strip_prefix("\x1b[30;107m").unwrap().strip_suffix("\x1b[0m").unwrap();
+    assert_eq!(top.chars().count(), qr.cols);
+    assert!(top.chars().all(|c| c == ' '));
+    assert!(lines[1].contains('█') || lines[1].contains('▀') || lines[1].contains('▄'));
     assert!(lines.iter().all(|l| {
         let inner = l.strip_prefix("\x1b[30;107m").unwrap().strip_suffix("\x1b[0m").unwrap();
         inner.chars().count() == qr.cols
