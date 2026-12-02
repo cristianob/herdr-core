@@ -498,9 +498,57 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
 }
 
 async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcError> {
+    terminal_send_inner(core, p, None).await
+}
+
+/// Callback `terminal.send` from a remote machine. When `force_tag` is `Some`
+/// (outbound-off member), delivery requires the parent to be a live, unblocked
+/// agent not currently at a shell prompt, refuses `force`, and always wraps the
+/// text in `<hc from="...">` server-side regardless of the parent's `notes` setting.
+pub(crate) async fn terminal_send_from_machine(
+    core: &Arc<Core>,
+    params: serde_json::Value,
+    force_tag: Option<&str>,
+) -> Result<serde_json::Value, RpcError> {
+    let p: SendParams = serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    if p.force {
+        return Err(RpcError::new("denied", "remote callbacks cannot use --force", ""));
+    }
+    let call = Call { core, conn: None, plain: None };
+    let res = terminal_send_inner(&call, p, force_tag).await?;
+    serde_json::to_value(res).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+async fn terminal_send_inner(core: Ctx<'_>, p: SendParams, force_tag: Option<&str>) -> Result<SendResult, RpcError> {
     let timeout = wait_timeout(core, p.timeout)?; // checked before anything is typed
     let id = resolve(core, &p.terminal)?;
-    let text = core.tagged(p.caller.as_deref(), id, &p.text, false);
+    if force_tag.is_some() {
+        let allowed = {
+            let st = core.lock();
+            match st.reg.terminals.get(&id) {
+                Some(t) if !t.is_live() => Err(RpcError::new("finished", "terminal has already finished", "")),
+                Some(t) if crate::notes::can_take_note(t) => Ok(()),
+                Some(_) => Err(RpcError::new(
+                    "denied",
+                    "outbound-off machines can only send reports to a live, unblocked parent agent",
+                    "",
+                )),
+                None => Err(RpcError::new("not_found", format!("no terminal {}", p.terminal), "")),
+            }
+        };
+        allowed?;
+        if core.at_shell(id).await {
+            return Err(RpcError::new(
+                "denied",
+                "outbound-off machines cannot send into a parent sitting at a shell prompt",
+                "",
+            ));
+        }
+    }
+    let text = match force_tag {
+        Some(tag) => format!("<hc from=\"{tag}\">{}</hc>", p.text),
+        None => core.tagged(p.caller.as_deref(), id, &p.text, false),
+    };
     let sent = core.send(id, &text, p.force, p.only_if.map(|w| word(&w)).as_deref()).await?;
     if let Some(child) = p.caller.as_deref().and_then(crate::terminals::parse_id) {
         let mut st = core.lock();

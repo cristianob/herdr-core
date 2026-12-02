@@ -5,6 +5,7 @@ mod common;
 
 mod lifecycle;
 mod membership;
+mod security;
 mod transport;
 
 pub(crate) use common::{Session, framed::Viewer};

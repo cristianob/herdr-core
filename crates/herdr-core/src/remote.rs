@@ -41,6 +41,7 @@ pub(crate) use peers::{forget_home_peers, load_peers};
 pub use route::*;
 use route::{deadline_for, line, line_lost, localize_in, map_addresses};
 use run::forward_once;
+pub(crate) use run::grant_key;
 #[cfg(test)]
 use viewers::automatic_input;
 use viewers::{RESIZE_LOST, negotiate_resize, reattach};
@@ -432,6 +433,7 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
     let heard = wire::Heard::default();
     let mut stdout = heard.watch(&mut d.stdout);
     let mut inflight = crate::server::Inflight::default();
+    let call_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CALLBACK_TASKS));
     let closed = crate::home::peer_closed(d.home.as_ref());
     tokio::pin!(closed);
     loop {
@@ -470,10 +472,22 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
                         inflight.cancel(Some(&id));
                     }
                     Some(_) => {
+                        let Ok(permit) = call_slots.clone().try_acquire_owned() else {
+                            if let Some(id) = message.get("id") {
+                                line.message(&crate::rpc::response(
+                                    id.clone(),
+                                    Err(RpcError::new("busy", "too many concurrent callback requests", "")),
+                                ));
+                            }
+                            continue;
+                        };
+                        let restricted = d.home.as_ref().is_some_and(crate::home::Peer::remote_outbound_off);
+                        let grant = d.home.as_ref().map_or_else(|| m.id.clone(), crate::home::Peer::grant_key);
                         let home = d.home.as_ref().map(crate::home::Peer::closed);
                         let (core, m, line) = (core.clone(), m.clone(), line.clone());
                         inflight.spawn(message, |message| async move {
-                            let work = from_machine(core, m, line, message);
+                            let _permit = permit;
+                            let work = from_machine(core, m, line, message, grant, restricted);
                             if let Some(home) = home {
                                 tokio::select! { biased; () = home => {}, () = work => {} }
                             } else {
@@ -485,7 +499,9 @@ async fn hold(core: &Arc<Core>, m: &Machine, mut d: crate::machines::Dialed) {
             }
             (0, _) => {}
             (there, wire::DATA) if lock(&line.mirror).1 == Some(there) => {
-                mirror_events(core, m, &line, &payload);
+                if !mirror_events(core, m, &line, &payload) {
+                    break;
+                }
                 let _ = line.frames.send(wire::encode(there, wire::CREDIT, &(payload.len() as u32).to_le_bytes()));
             }
             (there, wire::DATA) => {
@@ -561,16 +577,31 @@ fn lost_notice(machine: &str, cols: u64) -> String {
     format!("\x18\r\x1b[0m\x1b[2K{text}")
 }
 
+const MAX_MIRROR_TERMINALS: usize = 1024;
+const MAX_MIRROR_LINE_BYTES: usize = 1024 * 1024;
+const MAX_CALLBACK_TASKS: usize = 16;
+const MAX_AFAR_NOTES_PER_PARENT: usize = 32;
+
 /// A machine's terminals now (after a connect, or after it says we missed
 /// some): subscribers here hear what appeared, changed or went.
 fn mirror_replace(core: &Core, m: &Machine, terminals: Vec<Value>) {
     let mut st = core.lock();
     let Some(name) = st.machines.iter().find(|current| current.id == m.id).map(|m| m.name.clone()) else { return };
-    let fresh: std::collections::BTreeMap<String, Value> = terminals
-        .into_iter()
-        .map(|t| localize_in(core, &st, &name, &[], t))
-        .map(|t| (t["address"].as_str().unwrap_or_default().to_string(), t))
-        .collect();
+    let mut fresh = std::collections::BTreeMap::new();
+    for t in terminals {
+        if fresh.len() >= MAX_MIRROR_TERMINALS {
+            break;
+        }
+        // Only bare local terminal IDs from this peer; never accept a `/`-qualified
+        // address that could localize to this core or a third machine.
+        let Some(raw) = t["address"].as_str().filter(|a| crate::terminals::parse_id(a).is_some()) else {
+            continue;
+        };
+        let address = format!("{name}/{raw}");
+        let mut t = localize_in(core, &st, &name, &[], t);
+        t["address"] = address.clone().into();
+        fresh.insert(address, t);
+    }
     let old = st.mirrors.remove(&m.id).unwrap_or_default();
     for (address, record) in old.iter().filter(|(a, _)| !fresh.contains_key(*a)) {
         core.deliver(&mut st, "removed", address, json!({}), record, Some(record));
@@ -603,9 +634,14 @@ pub fn rename_mirror(core: &Core, st: &mut State, id: &str, old: &str, new: &str
 }
 
 /// Event lines from a machine: applied to its mirror, passed on as seen from here.
-fn mirror_events(core: &Core, m: &Machine, line: &Line, payload: &[u8]) {
+/// Returns `false` if the peer exceeded the line buffer limit so the line is closed.
+fn mirror_events(core: &Core, m: &Machine, line: &Line, payload: &[u8]) -> bool {
     let lines: Vec<Vec<u8>> = {
         let mut mirror = lock(&line.mirror);
+        if mirror.2.len().saturating_add(payload.len()) > MAX_MIRROR_LINE_BYTES {
+            mirror.2.clear();
+            return false;
+        }
         mirror.2.extend_from_slice(payload);
         let whole = mirror.2.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
         let done: Vec<u8> = mirror.2.drain(..whole).collect();
@@ -622,40 +658,52 @@ fn mirror_events(core: &Core, m: &Machine, line: &Line, payload: &[u8]) {
             _ => {}
         }
     }
+    true
 }
 
 fn mirror_event(core: &Core, m: &Machine, p: Value) {
     let mut st = core.lock();
     let Some(name) = st.machines.iter().find(|current| current.id == m.id).map(|m| m.name.clone()) else { return };
-    let p = localize_in(core, &st, &name, &[], p);
-    let (kind, address, data) =
-        (p["type"].as_str().unwrap_or_default(), p["terminal"].as_str().unwrap_or_default(), p["data"].clone());
+    let kind = p["type"].as_str().unwrap_or_default().to_owned();
     if kind == "doc" {
         // Only this machine, not docs it in turn watches on a third core.
         if p.get("machine").is_none() {
+            let data = p["data"].clone();
             let doc = data["name"].as_str().unwrap_or_default().to_string();
             core.doc_event(&mut st, &doc, data, Some(&name));
         }
         return;
     }
+    // Reject spoofed `/`-containing addresses before localization: a peer may
+    // only report events for its own bare `tN` terminals.
+    let Some(raw) = p["terminal"].as_str().filter(|a| crate::terminals::parse_id(a).is_some()) else {
+        return;
+    };
+    let address = format!("{name}/{raw}");
+    let p = localize_in(core, &st, &name, &[], p);
+    let mut data = p["data"].clone();
     let mirror = st.mirrors.entry(m.id.clone()).or_default();
-    let (record, was) = match kind {
+    let (record, was) = match kind.as_str() {
         "created" | "restarted" => {
-            mirror.insert(address.into(), data.clone());
+            if !mirror.contains_key(&address) && mirror.len() >= MAX_MIRROR_TERMINALS {
+                return;
+            }
+            data["address"] = address.clone().into();
+            mirror.insert(address.clone(), data.clone());
             (data.clone(), None)
         }
-        "removed" => match mirror.remove(address) {
+        "removed" => match mirror.remove(&address) {
             Some(record) => (record.clone(), Some(record)),
             None => return,
         },
         _ => {
-            let Some(record) = mirror.get_mut(address) else { return };
+            let Some(record) = mirror.get_mut(&address) else { return };
             let was = record.clone();
-            apply(record, kind, &data);
+            apply(record, &kind, &data);
             (record.clone(), Some(was))
         }
     };
-    core.deliver(&mut st, kind, address, data, &record, was.as_ref());
+    core.deliver(&mut st, &kind, &address, data, &record, was.as_ref());
 }
 
 /// An event's change, applied to a terminal record (see schema/README.md).
@@ -692,35 +740,67 @@ const CALLS_BACK: &[&str] = &["terminal.send", "terminal.get", "terminal.read", 
 
 /// A call or a note from a machine we dialed. It reaches only terminals here
 /// that started work there: adding a machine gives it no say over the rest.
-async fn from_machine(core: Arc<Core>, m: Machine, line: Arc<Line>, message: Value) {
+/// When `restricted` (outbound off on a Home member), only tagged `terminal.send`
+/// to a live unblocked parent agent and bounded framed `notes` are allowed.
+async fn from_machine(core: Arc<Core>, m: Machine, line: Arc<Line>, message: Value, grant: String, restricted: bool) {
     let method = message["method"].as_str().unwrap_or_default();
     let mut params = message["params"].clone();
     let key = if method == "notes" { "parent" } else { "terminal" };
     let parent = params[key].as_str().and_then(|t| {
         let st = core.lock();
         let id = st.reg.resolve(crate::addr::local(t, &core.info.id, &core.info.name).ok()?).ok()?;
-        st.reg.terminals.get(&id).filter(|t| t.afar.contains(&m.id)).map(|_| id)
+        st.reg.terminals.get(&id).filter(|t| t.afar.contains(&grant)).map(|_| id)
     });
     if method == "notes" {
         if let (Some(id), Some(text)) = (parent, params["text"].as_str()) {
-            core.lock().afar_notes.entry(id).or_default().push(text.into());
-            let _ = core.jobs.send(crate::notes::Job::Notes(id));
+            let clean = crate::notes::sanitize_afar_note(&m.name, text, restricted);
+            let mut st = core.lock();
+            let queue = st.afar_notes.entry(id).or_default();
+            if queue.len() < MAX_AFAR_NOTES_PER_PARENT {
+                queue.push(clean);
+                drop(st);
+                let _ = core.jobs.send(crate::notes::Job::Notes(id));
+            }
         }
         return;
     }
-    let result = match parent.filter(|_| CALLS_BACK.contains(&method)) {
+    let allowed = if restricted { method == "terminal.send" } else { CALLS_BACK.contains(&method) };
+    let result = match parent.filter(|_| allowed) {
         None => Err(RpcError::new(
             "denied",
-            format!("{} may only reach the terminals here that started its own", m.name),
+            if restricted {
+                format!("{} has outbound off and can only send reports to its parent agent", m.name)
+            } else {
+                format!("{} may only reach the terminals here that started its own", m.name)
+            },
             "",
         )),
         Some(id) => {
             params["terminal"] = crate::terminals::address(id).into();
-            if let Some(caller) = params["caller"].as_str() {
-                params["caller"] = format!("{}/{caller}", m.name).into();
+            if method == "terminal.wait" && !params["children"].is_null() {
+                Err(RpcError::new("denied", "remote callbacks cannot wait on children", ""))
+            } else if method == "terminal.send" {
+                let raw_caller = params["caller"].as_str().map(str::to_owned);
+                let tag = match raw_caller.as_deref().filter(|c| crate::terminals::parse_id(c).is_some()) {
+                    Some(c) => format!("{}/{c}", m.name),
+                    None => m.name.clone(),
+                };
+                if restricted {
+                    params["caller"] = tag.clone().into();
+                    crate::api::terminal_send_from_machine(&core, params, Some(&tag)).await
+                } else {
+                    if let Some(caller) = raw_caller {
+                        params["caller"] = format!("{}/{caller}", m.name).into();
+                    }
+                    crate::api::terminal_send_from_machine(&core, params, None).await
+                }
+            } else {
+                if let Some(caller) = params["caller"].as_str() {
+                    params["caller"] = format!("{}/{caller}", m.name).into();
+                }
+                let call = crate::api::Call { core: &core, conn: None, plain: None };
+                crate::api::dispatch(&call, method, params).await
             }
-            let call = crate::api::Call { core: &core, conn: None, plain: None };
-            crate::api::dispatch(&call, method, params).await
         }
     };
     if let Some(id) = message.get("id") {

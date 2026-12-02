@@ -779,7 +779,7 @@ fn home_output(value: &Value, show_ssh_invite: bool, tty_size: Option<(u16, u16)
         return out;
     }
     if let Some(name) = value["member"]["name"].as_str() {
-        let outbound = if value["policy"]["outbound_off"] == true { "off" } else { "on" };
+        let outbound = if value["policy"]["outbound_off"] == true { "off (parent-agent reports only)" } else { "on" };
         let inbound = format_inbound(&value["policy"], value.get("inbound_names"));
         return format!("{name} can receive connections from {inbound}. Outbound access is {outbound}.");
     }

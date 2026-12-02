@@ -139,9 +139,14 @@ pub(super) async fn wait_children_everywhere(
 ) -> Result<WaitResult, RpcError> {
     let (parent, _) = children_of(core, p)?;
     let afar: Vec<crate::machines::Machine> = {
+        let home_id = core.home.lock().unwrap().as_ref().map(|h| h.id());
         let st = core.lock();
         let ids = parent.and_then(|id| st.reg.terminals.get(&id)).map(|t| t.afar.clone()).unwrap_or_default();
-        st.machines.iter().filter(|m| ids.contains(&m.id)).cloned().collect()
+        st.machines
+            .iter()
+            .filter(|m| crate::remote::grant_key(home_id, m).is_some_and(|k| ids.contains(&k)))
+            .cloned()
+            .collect()
     };
     let Some(parent) = parent.filter(|_| !afar.is_empty()) else {
         return wait_children(core, p, mode, timeout, false).await;

@@ -32,6 +32,18 @@ impl Peer {
         self.while_trusted(|| ()).is_some()
     }
 
+    pub fn remote_outbound_off(&self) -> bool {
+        let view = self.home.view.lock().unwrap();
+        view.book
+            .members
+            .get(&self.conn.remote_id())
+            .is_none_or(|m| m.policy.outbound_off || m.policy.expires_at.is_some())
+    }
+
+    pub fn grant_key(&self) -> String {
+        format!("home:{}:{}", self.home.addr.key, self.conn.remote_id())
+    }
+
     pub fn while_trusted<T>(&self, work: impl FnOnce() -> T) -> Option<T> {
         let view = self.home.view.lock().unwrap();
         (!*self.ended.borrow()
@@ -168,6 +180,10 @@ impl Home {
         if identity.id == core.info.id {
             conn.close(2u32.into(), b"Home core identity matches this core");
             return Err(denied("Home core identity matches this core".into()));
+        }
+        if core.lock().peers.get(&identity.id).is_some_and(|p| !p.home) {
+            conn.close(2u32.into(), b"Home core identity collides with an SSH peer");
+            return Err(denied("Home core identity collides with an SSH peer".into()));
         }
         if let Some(previous) = view.shared_conn(key) {
             // Both sides use the same tie-break if their permission updates cross.

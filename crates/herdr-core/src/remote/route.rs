@@ -15,7 +15,11 @@ use tokio::sync::mpsc;
 pub fn peer_joined(core: &Arc<Core>, conn: &Arc<Conn>, hello: &Value) -> bool {
     let (Some(id), Some(name)) = (hello["core"]["id"].as_str(), hello["core"]["name"].as_str()) else { return true };
     let mut st = core.lock();
-    if conn.home && (id == core.info.id || st.machines.iter().any(|machine| machine.id == id && !machine.is_home())) {
+    if conn.home
+        && (id == core.info.id
+            || st.machines.iter().any(|machine| machine.id == id && !machine.is_home())
+            || st.peers.get(id).is_some_and(|peer| !peer.home))
+    {
         return false;
     }
     let (frames, mut out) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -103,8 +107,15 @@ pub fn tell_peer(core: &Core, st: &mut State, parent: &str, notes: &[String]) {
 /// asked to die with it (once the line is back, if it is down).
 pub fn orphaned_afar(core: &Core, st: &mut State, parent: u32) {
     let afar = st.reg.terminals.get(&parent).map(|t| t.afar.clone()).unwrap_or_default();
+    let home_id = core.home.lock().unwrap().as_ref().map(|h| h.id());
     let message = json!({"jsonrpc": "2.0", "method": "$/orphaned", "params": {"parent": format!("{}/{}", core.info.id, crate::terminals::address(parent))}});
-    for id in afar {
+    let targets: Vec<String> = st
+        .machines
+        .iter()
+        .filter(|m| crate::remote::grant_key(home_id, m).is_some_and(|k| afar.contains(&k)))
+        .map(|m| m.id.clone())
+        .collect();
+    for id in targets {
         match st.lines.get(&id) {
             Some(LineState::Connected(line)) => line.message(&message),
             _ => st.machine_outbox.entry(id).or_default().push(message.clone()),

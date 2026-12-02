@@ -51,11 +51,28 @@ fn last_lines(text: &str) -> Vec<String> {
     lines
 }
 
-/// A parent can take a note: a live agent not on a dialog (typing could answer
-/// it), with a program to type into. A working agent takes typed text as a
-/// message, like any steer.
-fn can_take_note(t: &Terminal) -> bool {
-    t.is_live() && t.reported && !blocked(t) && t.check_program().is_ok()
+/// A parent can take a note: a live agent with current status, not on a dialog
+/// (typing could answer it), with a program to type into. Never relies on the
+/// sticky `reported` flag, which stays true after an agent exits back to a shell.
+pub(crate) fn can_take_note(t: &Terminal) -> bool {
+    t.is_live() && t.status.is_some() && !blocked(t) && t.check_program().is_ok()
+}
+
+/// Bounds and strips non-whitespace control characters from an incoming remote
+/// note, wrapping it server-side when `force_wrap` is set (outbound-off peers).
+pub(crate) fn sanitize_afar_note(machine: &str, text: &str, force_wrap: bool) -> String {
+    const MAX_BYTES: usize = 4096;
+    let mut clean = String::new();
+    for ch in text.chars() {
+        if ch.is_control() && ch != '\n' && ch != '\t' {
+            continue;
+        }
+        if clean.len() + ch.len_utf8() > MAX_BYTES {
+            break;
+        }
+        clean.push(ch);
+    }
+    if force_wrap { format!("<hc from=\"{machine}\">{clean}</hc>") } else { clean }
 }
 
 /// `t7 reviewer`: address, then name or template.
@@ -258,6 +275,10 @@ impl Core {
 
     /// One batch of notes, built at typing time so stale news is dropped.
     async fn type_note(&self, parent: u32) -> Result<bool, RpcError> {
+        if self.at_shell(parent).await {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            return Err(RpcError::new("busy", "the parent is at a shell", ""));
+        }
         let quiet = crate::config::delivery(&self.paths.config).notes_quiet.unwrap_or_else(crate::input::quiet);
         // Notes from other machines were decided there: type them as they are.
         let afar = self.lock().afar_notes.remove(&parent).unwrap_or_default();
@@ -354,9 +375,20 @@ mod tests {
     fn a_kept_parent_without_a_program_takes_no_note_until_it_has_one() {
         let mut r = Registry::default();
         let id = r.create(NewTerminal { argv: vec!["x".into()], keep: true, ..Default::default() }, 0).unwrap();
+        let idle = crate::status::Status {
+            state: "idle".into(),
+            kind: None,
+            progress: None,
+            app: String::new(),
+            title: String::new(),
+            msg: String::new(),
+        };
         let t = r.terminals.get_mut(&id).unwrap();
         t.reported = true;
         t.pid = Some(42);
+        // Sticky `reported` without a live status (agent exited back to shell) must NOT take notes.
+        assert!(!can_take_note(t));
+        t.status = Some(idle.clone());
         assert!(can_take_note(t));
         for reason in ["signaled", "spawn_pending"] {
             t.pid = None;
@@ -366,8 +398,10 @@ mod tests {
         t.pid = Some(43);
         t.reason = None;
         t.reported = false; // a fresh shell, as recovery leaves it
+        t.status = None;
         assert!(!can_take_note(t));
         t.reported = true;
+        t.status = Some(idle);
         assert!(can_take_note(t), "its new program reported");
     }
 }

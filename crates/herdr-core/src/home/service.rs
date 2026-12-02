@@ -69,7 +69,7 @@ pub enum HomeCmd {
         /// Who can open terminals here: everyone, nobody, or comma-separated members.
         #[arg(long, value_delimiter = ',')]
         inbound: Vec<String>,
-        /// Whether this member can open terminals on other machines.
+        /// Whether this member can open, read, or control terminals on other machines (when off, helpers started on it can only send reports to their parent agent).
         #[arg(long)]
         outbound: Option<Outbound>,
     },
@@ -85,7 +85,7 @@ pub enum HomeCmd {
 
 #[derive(Args, Default, Serialize, Deserialize)]
 pub struct InviteArgs {
-    /// Enroll a sandbox that cannot open terminals on other machines.
+    /// Enroll a temporary sandbox (outbound off: helpers here can only report to their parent agent).
     #[arg(long, requires = "ttl")]
     temp: bool,
     /// Sandbox lifetime from joining, e.g. 30m or 4h.

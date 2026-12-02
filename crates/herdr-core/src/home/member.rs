@@ -32,7 +32,10 @@ pub(crate) fn colliding_ssh_machine(core: &Core, id: &str) -> Option<String> {
 }
 
 pub(crate) fn identity_available(core: &Core, identity: &crate::api::CoreInfo) -> bool {
-    identity.id != core.info.id && colliding_ssh_machine(core, &identity.id).is_none()
+    let st = core.lock();
+    identity.id != core.info.id
+        && !st.machines.iter().any(|m| !m.is_home() && m.id == identity.id)
+        && st.peers.get(&identity.id).is_none_or(|p| p.home)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -344,6 +347,10 @@ fn allowed(book: &Book, blocked: &BTreeSet<EndpointId>, me: EndpointId, peer: En
 }
 
 impl Home {
+    pub(crate) fn id(&self) -> EndpointId {
+        self.addr.key
+    }
+
     pub(crate) fn has_core(&self, id: &str) -> bool {
         let view = self.view.lock().unwrap();
         let own = self.endpoint.id();

@@ -167,11 +167,21 @@ fn shell_root(root: &Foreground) -> bool {
     }
     let program =
         if root.name.is_empty() { root.argv.first().map(String::as_str).unwrap_or_default() } else { &root.name };
-    let name = program.rsplit('/').next().unwrap_or(program);
-    matches!(name, "sh" | "bash" | "zsh" | "fish" | "nu" | "dash" | "ksh" | "tcsh")
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let lower = name.to_ascii_lowercase();
+    let base = lower.strip_suffix(".exe").unwrap_or(&lower);
+    matches!(base, "sh" | "bash" | "zsh" | "fish" | "nu" | "dash" | "ksh" | "tcsh" | "pwsh" | "powershell" | "cmd")
 }
 
 impl Core {
+    /// Live synchronous check of whether terminal `id` is currently sitting at an
+    /// interactive shell prompt (eliminates the foreground poll window before typing).
+    pub(crate) async fn at_shell(&self, id: u32) -> bool {
+        let pgid = self.foreground(id).await;
+        let Some(now) = (pgid > 0).then(|| about(pgid)).flatten() else { return false };
+        shell_root(&now)
+    }
+
     /// Keeps every live terminal's `foreground` current, with an event on each change.
     pub async fn watch_foreground(self: Arc<Self>) {
         let ms = std::env::var("HC_FOREGROUND_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(500);

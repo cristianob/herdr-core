@@ -584,3 +584,198 @@ fn frames_on_a_local_channel_do_not_wait_for_the_state_lock_when_another_channel
     drop(core);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection() {
+    let root = crate::test_tmp().join(format!("hc-sec-p1-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    // Even with notes = false in config, outbound-off sends MUST still be wrapped server-side.
+    std::fs::write(&paths.config, "notes = false\n").unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let home_id = iroh::SecretKey::generate().public();
+    let key1 = iroh::SecretKey::generate().public();
+    let key2 = iroh::SecretKey::generate().public();
+    let sandbox: Machine = serde_json::from_value(json!({
+        "name": "sandbox", "target": format!("home:{key1}"), "id": "sb-core", "host": "home", "version": "test"
+    }))
+    .unwrap();
+    let impostor: Machine = serde_json::from_value(json!({
+        "name": "sandbox2", "target": format!("home:{key2}"), "id": "sb-core", "host": "home", "version": "test"
+    }))
+    .unwrap();
+    core.lock().machines.push(sandbox.clone());
+
+    let parent_id = core
+        .lock()
+        .reg
+        .create(crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0)
+        .unwrap();
+    let grant1 = grant_key(Some(home_id), &sandbox).unwrap();
+    let grant2 = grant_key(Some(home_id), &impostor).unwrap();
+    assert_ne!(grant1, grant2, "C5: Home grant keys must bind to member key, not bare core id");
+    assert_ne!(grant1, sandbox.id);
+    // Insert grant1 (plus a legacy bare core-id grant that must not authorize a Home line).
+    {
+        let mut st = core.lock();
+        let t = st.reg.terminals.get_mut(&parent_id).unwrap();
+        t.afar.insert(grant1.clone());
+        t.afar.insert(sandbox.id.clone());
+        t.pid = Some(999999);
+    }
+
+    let (frames, mut rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    let call_reply = |rx: &mut mpsc::UnboundedReceiver<Vec<u8>>| -> Value {
+        let frame = rx.try_recv().expect("reply frame");
+        serde_json::from_slice(&frame[wire::HEADER..]).unwrap()
+    };
+
+    // 1. Restricted peer: read, get, wait, and send --force are denied.
+    for (id, method, params) in [
+        (1, "terminal.read", json!({"terminal": "t1"})),
+        (2, "terminal.get", json!({"terminal": "t1"})),
+        (3, "terminal.wait", json!({"terminal": "t1", "timeout": 1})),
+        (4, "terminal.send", json!({"terminal": "t1", "text": "x", "force": true})),
+    ] {
+        from_machine(
+            core.clone(),
+            sandbox.clone(),
+            line.clone(),
+            json!({"id": id, "method": method, "params": params}),
+            grant1.clone(),
+            true,
+        )
+        .await;
+        let reply = call_reply(&mut rx);
+        assert_eq!(reply["error"]["data"]["kind"], "denied", "{method}: {reply}");
+    }
+
+    // 2. C5: Different key reusing retired core id (even with bare core id in t.afar) is denied.
+    from_machine(
+        core.clone(),
+        impostor.clone(),
+        line.clone(),
+        json!({"id": 5, "method": "terminal.get", "params": {"terminal": "t1"}}),
+        grant2,
+        false,
+    )
+    .await;
+    assert_eq!(call_reply(&mut rx)["error"]["data"]["kind"], "denied");
+
+    // 3. Unrestricted callback still denies wait --children and send --force (defense in depth).
+    from_machine(
+        core.clone(),
+        sandbox.clone(),
+        line.clone(),
+        json!({"id": 6, "method": "terminal.wait", "params": {"terminal": "t1", "children": "all", "timeout": 1}}),
+        grant1.clone(),
+        false,
+    )
+    .await;
+    assert_eq!(call_reply(&mut rx)["error"]["data"]["kind"], "denied");
+    from_machine(
+        core.clone(),
+        sandbox.clone(),
+        line.clone(),
+        json!({"id": 7, "method": "terminal.send", "params": {"terminal": "t1", "text": "y", "force": true}}),
+        grant1.clone(),
+        false,
+    )
+    .await;
+    assert_eq!(call_reply(&mut rx)["error"]["data"]["kind"], "denied");
+
+    // 4. Restricted send denied when parent is plain shell, returned shell (reported=true, status=None), or blocked.
+    for (reported, state) in [(false, None), (true, None), (true, Some("blocked"))] {
+        {
+            let mut st = core.lock();
+            let t = st.reg.terminals.get_mut(&parent_id).unwrap();
+            t.reported = reported;
+            t.status = state.map(|s| crate::status::Status {
+                state: s.into(),
+                kind: None,
+                progress: None,
+                app: String::new(),
+                title: String::new(),
+                msg: String::new(),
+            });
+        }
+        from_machine(
+            core.clone(),
+            sandbox.clone(),
+            line.clone(),
+            json!({"id": 8, "method": "terminal.send", "params": {"terminal": "t1", "text": "hi"}}),
+            grant1.clone(),
+            true,
+        )
+        .await;
+        assert_eq!(call_reply(&mut rx)["error"]["data"]["kind"], "denied", "reported={reported} state={state:?}");
+    }
+
+    // 5. Restricted notes: caps length, strips control chars, wraps server-side, caps queue at 32.
+    for i in 0..40 {
+        let noisy = format!("msg-{i}\x1b[31m{}", "a".repeat(5000));
+        from_machine(
+            core.clone(),
+            sandbox.clone(),
+            line.clone(),
+            json!({"method": "notes", "params": {"parent": "t1", "text": noisy}}),
+            grant1.clone(),
+            true,
+        )
+        .await;
+    }
+    {
+        let st = core.lock();
+        let notes = &st.afar_notes[&parent_id];
+        assert_eq!(notes.len(), MAX_AFAR_NOTES_PER_PARENT);
+        assert!(notes[0].starts_with("<hc from=\"sandbox\">msg-0[31m"));
+        assert!(notes[0].ends_with("</hc>"));
+        assert!(!notes[0].contains('\x1b'));
+        assert!(notes[0].len() <= 4096 + 40);
+    }
+
+    // 6. C3: mirror_event & mirror_replace reject spoofed `/`-containing addresses and cap line buffer.
+    mirror_replace(
+        &core,
+        &sandbox,
+        vec![
+            json!({"address": "here/t1", "state": "live"}),
+            json!({"address": "other/t2", "state": "live"}),
+            json!({"address": "t3", "state": "live"}),
+        ],
+    );
+    {
+        let st = core.lock();
+        let m = &st.mirrors[&sandbox.id];
+        assert_eq!(m.len(), 1);
+        assert!(m.contains_key("sandbox/t3"));
+    }
+    mirror_event(
+        &core,
+        &sandbox,
+        json!({"type": "created", "terminal": "here/t1", "data": {"address": "here/t1", "state": "live"}}),
+    );
+    assert!(!core.lock().mirrors[&sandbox.id].contains_key("t1"));
+    assert!(!core.lock().mirrors[&sandbox.id].contains_key("here/t1"));
+    let huge = vec![b'x'; MAX_MIRROR_LINE_BYTES + 1];
+    assert!(!mirror_events(&core, &sandbox, &line, &huge), "C3: oversized newline-free mirror buffer must close line");
+
+    // 7. C13: Home peer cannot take over an existing non-Home SSH peer's reverse route.
+    let ssh_conn = Arc::new(Conn::default());
+    let mut home_conn_inner = Conn::default();
+    home_conn_inner.home = true;
+    let home_conn = Arc::new(home_conn_inner);
+    let peer_hello = json!({"core": {"id": "ssh-peer-1", "name": "box"}, "calls_you": "here"});
+    assert!(peer_joined(&core, &ssh_conn, &peer_hello));
+    assert!(!peer_joined(&core, &home_conn, &peer_hello), "C13: Home peer must not hijack an SSH peer route");
+    assert!(!core.lock().peers["ssh-peer-1"].home);
+
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
