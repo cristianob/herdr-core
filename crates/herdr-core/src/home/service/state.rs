@@ -952,9 +952,7 @@ impl State {
         let frame_len = serde_json::to_vec(&Control::Book(Snapshot { book: signed, hints: Hints::new() }))?.len();
         // Permission withdrawals/narrowings are permitted all the way up to the 512 KiB wire limit;
         // growth (enrollments & widening edits) stays under MAX_SIGNED_BOOK to preserve headroom.
-        if (restriction && frame_len <= book::MAX_BOOK)
-            || (next_len <= book::MAX_SIGNED_BOOK && frame_len <= book::MAX_BOOK)
-        {
+        if (next_len <= book::MAX_SIGNED_BOOK || restriction) && frame_len <= book::MAX_BOOK {
             return Ok(None);
         }
         if let Some(prev) = previous {
