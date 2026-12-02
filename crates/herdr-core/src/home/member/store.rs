@@ -96,19 +96,30 @@ pub(super) fn save_local(path: &Path, data: &Local) -> io::Result<()> {
     write_secret(path, &serde_json::to_vec(data)?)
 }
 
+const HINTS_CACHE_VERSION: u32 = 2;
+
+#[derive(Default, Serialize, Deserialize)]
+struct CachedHints {
+    version: u32,
+    hints: Hints,
+}
+
 pub(super) fn load_hints(paths: &Paths) -> Hints {
     let path = paths.state.join("home-hints.json");
-    match read_state::<Hints>(&path) {
-        Ok(hints) => hints,
-        Err(err) => {
-            eprintln!("core: ignoring unreadable {}: {err}", path.display());
+    match read_state::<Option<CachedHints>>(&path) {
+        Ok(None) => Hints::default(),
+        Ok(Some(cached)) if cached.version == HINTS_CACHE_VERSION => cached.hints,
+        Ok(Some(_)) | Err(_) => {
+            // Discard legacy unversioned (pre-observation-check) or unreadable hint caches once.
+            let _ = std::fs::remove_file(&path);
             Hints::default()
         }
     }
 }
 
 pub(super) fn save_hints(paths: &Paths, hints: &Hints) {
-    if let Ok(bytes) = serde_json::to_vec(hints)
+    let cached = CachedHints { version: HINTS_CACHE_VERSION, hints: hints.clone() };
+    if let Ok(bytes) = serde_json::to_vec(&cached)
         && let Err(err) = write_secret_nosync(&paths.state.join("home-hints.json"), &bytes)
     {
         eprintln!("core: cannot cache Home hints: {err}");
@@ -358,9 +369,6 @@ pub(in crate::home) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Re
 pub(super) fn merge_hints(hints: &mut Hints, previous: &Hints, book: &Book, home: &HomeAddr, me: EndpointId) {
     let now = clock();
     let can_dial = |key: &EndpointId| book.allows(me, *key, now);
-    let home_is_public = !home.relay_off
-        && !home.loopback()
-        && !home.server.host.parse::<std::net::IpAddr>().is_ok_and(crate::home::net::is_private_or_tailnet);
     hints.retain(|key, addrs| {
         if !can_dial(key) {
             return false;
@@ -370,13 +378,7 @@ pub(super) fn merge_hints(hints: &mut Hints, previous: &Hints, book: &Book, home
     });
     for (key, addresses) in previous {
         if can_dial(key) {
-            let valid: Vec<SocketAddr> = addresses
-                .iter()
-                .copied()
-                .filter(|addr| {
-                    home.valid_hint(*addr) && (!home_is_public || !crate::home::net::is_private_or_tailnet(addr.ip()))
-                })
-                .collect();
+            let valid: Vec<SocketAddr> = addresses.iter().copied().filter(|addr| home.valid_hint(*addr)).collect();
             if !valid.is_empty() {
                 hints.entry(*key).or_insert(valid);
             }

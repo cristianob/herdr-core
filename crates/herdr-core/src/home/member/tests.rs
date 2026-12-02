@@ -279,3 +279,55 @@ async fn failed_cache_write_keeps_dirty_and_retries_when_writable() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn legacy_unversioned_hint_cache_is_discarded_once_while_v2_cache_is_preserved() {
+    let dir = crate::test_tmp().join(format!("hc-hints-v2-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: dir.join("core.sock"),
+        holder_socket: dir.join("holder.sock"),
+        state: dir.join("state"),
+        config: dir.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let home_key = SecretKey::generate();
+    let me = SecretKey::generate().public();
+    let peer = SecretKey::generate().public();
+    let home = HomeAddr {
+        server: book::Server::new("home.example.com".into(), 443).unwrap(),
+        qad: None,
+        ca_sha256: [1; 32],
+        key: home_key.public(),
+        known: Vec::new(),
+        relay_off: false,
+    };
+    let hints_file = paths.state.join("home-hints.json");
+
+    // Pre-upgrade bare `{ "<peer>": ["10.0.0.5:41900"] }` cache is discarded once on load.
+    let legacy = serde_json::json!({ peer.to_string(): ["10.0.0.5:41900"] });
+    std::fs::write(&hints_file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert!(load_hints(&paths).is_empty(), "legacy unversioned hint cache must be discarded");
+    assert!(!hints_file.exists(), "legacy hint cache file must be removed once");
+
+    // Version-2 hints saved after observation-checked updates are preserved across restarts.
+    let verified: Hints = BTreeMap::from([(peer, vec!["10.0.0.5:41900".parse().unwrap()])]);
+    save_hints(&paths, &verified);
+    let loaded = load_hints(&paths);
+    assert_eq!(loaded, verified, "v2 hint cache must preserve subsequently verified hints");
+    let mk = |key, name: &str| Member {
+        key,
+        name: name.into(),
+        core: Some(crate::api::CoreInfo { id: format!("{name:0<32}"), name: name.into() }),
+        policy: Default::default(),
+    };
+    let book = Book {
+        revision: 1,
+        members: BTreeMap::from([(me, mk(me, "me")), (peer, mk(peer, "peer"))]),
+        ..Book::default()
+    };
+    let mut initial = Hints::default();
+    merge_hints(&mut initial, &loaded, &book, &home, me);
+    assert_eq!(initial, verified);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

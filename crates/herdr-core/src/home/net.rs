@@ -166,14 +166,6 @@ pub(super) fn tailnet(ip: IpAddr) -> bool {
     }
 }
 
-/// Whether `ip` is a private LAN/ULA or Tailscale address (not a globally routable public IP).
-pub(super) fn is_private_or_tailnet(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => v4.is_private() || tailnet(IpAddr::V4(v4)),
-        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
-    }
-}
-
 fn parse_tailscale_status(bytes: &[u8]) -> Option<Vec<IpAddr>> {
     let status: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let ips: Vec<IpAddr> = status["Self"]["TailscaleIPs"]

@@ -905,9 +905,9 @@ async fn run(
         control_connected: AtomicBool::new(false),
         instance: SecretKey::generate().to_bytes(),
     });
-    let mut initial_hints = load_hints(&core.paths);
+    let mut initial_hints = Hints::default();
     let active_addr = book.home.as_ref().unwrap_or(&local.home);
-    merge_hints(&mut initial_hints, &Hints::default(), &book, active_addr, key.public());
+    merge_hints(&mut initial_hints, &load_hints(&core.paths), &book, active_addr, key.public());
     *core.home.lock().unwrap() = Some(home.clone());
     core.lock().home_id = Some(home.id());
     *retry_backoff = Duration::from_secs(1);

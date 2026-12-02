@@ -312,15 +312,15 @@ fn a_sandbox_accepts_only_selected_members_and_expires_with_home_offline() {
             return false;
         };
         let hints: Value = serde_json::from_slice(&bytes).unwrap_or_default();
-        hints.get(box_joined["key"].as_str().unwrap()).is_some()
+        hints["hints"].get(box_joined["key"].as_str().unwrap()).is_some()
     });
-    let box_hints = load(&box_core, "state/herdr-core/test/home-hints.json");
+    let box_hints = load(&box_core, "state/herdr-core/test/home-hints.json")["hints"].clone();
     assert!(
         box_hints.get(phone_joined["key"].as_str().unwrap()).is_none()
             && box_hints.get(desk_joined["key"].as_str().unwrap()).is_none(),
         "outbound-off sandbox must not receive peer hints: {box_hints}"
     );
-    let phone_hints = load(&phone, "state/herdr-core/test/home-hints.json");
+    let phone_hints = load(&phone, "state/herdr-core/test/home-hints.json")["hints"].clone();
     assert!(
         phone_hints.get(box_joined["key"].as_str().unwrap()).is_none(),
         "phone got unreachable sandbox hint: {phone_hints}"
@@ -351,7 +351,7 @@ fn local_block_survives_restart_and_can_be_cleared_offline() {
                 return false;
             };
             let hints: Value = serde_json::from_slice(&bytes).unwrap_or_default();
-            hints[joined["key"].as_str().unwrap()].as_array().is_some_and(|addrs| !addrs.is_empty())
+            hints["hints"][joined["key"].as_str().unwrap()].as_array().is_some_and(|addrs| !addrs.is_empty())
         })
     });
     home.0.json(&["home", "stop"]);

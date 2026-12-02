@@ -17,7 +17,7 @@ fn cores_attach_from_cached_direct_hints_and_lose_access_on_removal() {
     eventually(Duration::from_secs(8), || {
         let Ok(bytes) = std::fs::read(a_state.join("home-hints.json")) else { return false };
         let cache: Value = serde_json::from_slice(&bytes).unwrap_or_default();
-        cache[key].as_array().is_some_and(|hints| !hints.is_empty())
+        cache["hints"][key].as_array().is_some_and(|hints| !hints.is_empty())
     });
     let port = std::fs::read(b_state.join("home-udp.json")).unwrap();
     home.0.json(&["home", "stop"]);
@@ -337,7 +337,7 @@ fn relay_off_unreachable_message_and_instant_inbound_shared_connection() {
             return false;
         };
         let cache: Value = serde_json::from_slice(&bytes).unwrap_or_default();
-        cache[desk_key].as_array().is_some_and(|addrs| !addrs.is_empty())
+        cache["hints"][desk_key].as_array().is_some_and(|addrs| !addrs.is_empty())
     });
 
     // Simulate one-way reachability: stop Home & mac, clear desk's hint for mac so desk can't dial mac.
