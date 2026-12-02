@@ -75,6 +75,18 @@ pub(super) fn cached_revision(paths: &Paths, addr: &HomeAddr) -> io::Result<Opti
     Ok(Some(snapshot.book.verify(addr.key)?.revision))
 }
 
+pub(super) fn home_host_core_id(paths: &Paths) -> io::Result<Option<String>> {
+    let file = paths.state.join("home-member.json");
+    let Some(local) = read_state::<Option<Local>>(&file)? else { return Ok(None) };
+    if local.revoked.is_some() {
+        return Ok(None);
+    }
+    let Some(snapshot) = &local.snapshot else { return Ok(None) };
+    let book = snapshot.book.verify(local.home.key)?;
+    let Some(host_key) = book.host else { return Ok(None) };
+    Ok(book.members.get(&host_key).and_then(|m| m.core.as_ref()).map(|c| c.id.clone()))
+}
+
 #[derive(Default, Deserialize, Serialize)]
 struct Ports {
     v4: u16,

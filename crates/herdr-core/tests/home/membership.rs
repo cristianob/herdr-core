@@ -506,3 +506,73 @@ fn join_supports_code_arg_ssh_target_and_tty_enter_prompt() {
     assert!(home_log.contains("enrolled late (client"), "{home_log}");
     assert!(!home_log.contains(&fresh_token), "home.log must never contain invite tokens");
 }
+
+#[test]
+fn home_add_enrolls_over_ssh_locally_and_from_remote_device_without_token_in_argv() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut home = Home::new();
+    // Place herdr-core in the isolated Home host's ~/.local/bin so remote `home add` via machine.exec finds it.
+    let home_bin_dir = home.0.root.join(".local/bin");
+    std::fs::create_dir_all(&home_bin_dir).unwrap();
+    std::os::unix::fs::symlink(&home.0.bin, home_bin_dir.join("herdr-core")).unwrap();
+
+    let box1 = enabled_session();
+    let box2 = enabled_session();
+    let box3 = enabled_session();
+    let mut desk = enabled_session();
+    join(&desk, &home.invite(), &["--name", "desk"]);
+    let home_host_id = home.0.json(&["server", "status"])["core"]["id"].as_str().unwrap().to_owned();
+    eventually(Duration::from_secs(8), || {
+        desk.json(&["machine", "ls"])["machines"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|m| m["id"] == home_host_id && m["state"] == "connected")
+    });
+
+    // Wrap fake_ssh to log every SSH invocation's argv so we prove the invite token never travels in argv.
+    let argv_log = home.0.root.join("ssh-argv.log");
+    let wrap_ssh = |local: &Session, hosts: &[(&str, &Session)]| -> (String, String) {
+        let (_, real_ssh) = common::fake_ssh(local, hosts);
+        let wrapper = local.root.join("logged-ssh");
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n", argv_log.display(), real_ssh),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ("HC_SSH".into(), wrapper.display().to_string())
+    };
+
+    // 1. Local `hc home add` on the Home host with --outbound off.
+    home.0.env.push(wrap_ssh(&home.0, &[("box1", &box1)]));
+    let added1 = home.0.json(&["home", "add", "box1", "--name", "box1", "--outbound", "off"]);
+    assert_eq!(added1["added"], "box1");
+    assert_eq!(added1["outbound"], "off");
+    eventually(Duration::from_secs(8), || machine(&desk, "box1")["state"] == "connected");
+    let ls = home.0.json(&["home", "ls"]);
+    let m1 = ls["members"].as_array().unwrap().iter().find(|m| m["name"] == "box1").unwrap();
+    assert_eq!(m1["policy"]["outbound_off"], true);
+
+    // 2. Remote `hc home add` from `desk` (no local Home on desk) adding a --temp sandbox with --inbound desk.
+    desk.env.push(wrap_ssh(&desk, &[("box2", &box2)]));
+    let added2 = desk.json(&["home", "add", "box2", "--name", "box2", "--temp", "--ttl", "1h", "--inbound", "desk"]);
+    assert_eq!(added2["added"], "box2");
+    assert_eq!(added2["temp"], true);
+    assert_eq!(added2["ttl"], 3600);
+    eventually(Duration::from_secs(8), || machine(&desk, "box2")["state"] == "connected");
+    assert!(desk.hc(&["exec", "--on", "box2", "true"]).status.success());
+
+    // 3. `--via` support on `hc home add`.
+    let (_, box3_ssh) = common::fake_ssh(&home.0, &[("box3", &box3)]);
+    let via_cmd = format!("{box3_ssh} box3");
+    let added3 = home.0.json(&["home", "add", "--via", &via_cmd, "--name", "box3"]);
+    assert_eq!(added3["added"], "box3");
+    eventually(Duration::from_secs(8), || machine(&desk, "box3")["state"] == "connected");
+
+    // Invite tokens must NEVER appear in any SSH command-line arguments.
+    let logged = std::fs::read_to_string(&argv_log).unwrap();
+    assert!(!logged.is_empty());
+    assert!(!logged.contains("herdr-home/0:"), "invite token leaked into ssh argv:\n{logged}");
+}

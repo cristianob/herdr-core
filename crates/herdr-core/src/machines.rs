@@ -324,6 +324,128 @@ fn parse_ssh_invite_output(host: &str, stdout: &str) -> std::io::Result<String> 
     Err(std::io::Error::other(format!("{host}: unexpected reply from hc home invite")))
 }
 
+/// Checks whether `hc` is installed on a remote target over SSH or `--via`.
+/// Returns `hc_missing` when `hc` is not installed there so callers can prompt/install.
+pub fn probe_hc(paths: &crate::paths::Paths, to: Reach<'_>, session: Option<&str>) -> Result<(), RpcError> {
+    check_target(to)?;
+    if let Some(s) = session {
+        check_name(s)?;
+    }
+    let unix_cmd = format!(
+        "sh -c 'p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; \
+         [ -x \"$p\" ] || p=$(command -v hc) || p=$HOME/.local/bin/hc; \
+         [ -x \"$p\" ] || {{ echo \"{NOT_HERE}\" >&2; exit 127; }}'"
+    );
+    let win_cmd = format!(
+        "cmd /d /c \"if exist {WINDOWS_HC} (exit /b 0) else (where herdr-core >nul 2>nul || (echo {NOT_HERE} 1>&2 & exit /b 127))\""
+    );
+    let windows = is_windows(to.target);
+    let out = run_raw(paths, to, if windows { &win_cmd } else { &unix_cmd }, b"")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let out = if !out.status.success() && !windows && looks_like_windows_shell_error(out.status.code(), &stderr) {
+        let win = run_raw(paths, to, &win_cmd, b"")?;
+        let win_err = String::from_utf8_lossy(&win.stderr);
+        if (win.status.success() || win_err.contains(NOT_HERE)) && !is_windows(to.target) {
+            WINDOWS.lock().unwrap_or_else(|p| p.into_inner()).push(to.target.to_string());
+        }
+        win
+    } else {
+        out
+    };
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.code() == Some(127) || stderr.contains(NOT_HERE) {
+        return Err(RpcError::new(
+            "hc_missing",
+            format!("hc is not installed on {}", to.target),
+            "pass --install or run in a terminal to copy this hc there",
+        ));
+    }
+    if wants_login(&stderr) {
+        return Err(RpcError::new(
+            "needs_login",
+            format!("{} wants a login typed by a person (a password or a code)", to.target),
+            "run this command in a terminal",
+        ));
+    }
+    let why = stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("the connection closed");
+    Err(unreachable(to, why.trim()))
+}
+
+/// Runs `hc --json join` on a remote target over SSH or `--via`, passing the invite
+/// token strictly via stdin (never argv or environment).
+pub fn join_over_ssh(
+    paths: &crate::paths::Paths,
+    to: Reach<'_>,
+    session: Option<&str>,
+    name: Option<&str>,
+    token: &str,
+) -> Result<Value, RpcError> {
+    check_target(to)?;
+    if let Some(s) = session {
+        check_name(s)?;
+    }
+    if let Some(n) = name {
+        check_name(n)?;
+    }
+    let unix_session = session.map(|s| format!("HC_SESSION={s} ")).unwrap_or_default();
+    let win_session = session.map(|s| format!(" --session {s}")).unwrap_or_default();
+    let name_flag = name.map(|n| format!(" --name {n}")).unwrap_or_default();
+    let unix_cmd = format!(
+        "sh -c 'p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; \
+         [ -x \"$p\" ] || p=$(command -v hc) || p=$HOME/.local/bin/hc; \
+         [ -x \"$p\" ] || {{ echo \"{NOT_HERE}\" >&2; exit 127; }}; \
+         {unix_session}exec \"$p\" --json join{name_flag}'"
+    );
+    let win_cmd = format!(
+        "cmd /d /c \"if exist {WINDOWS_HC} ({WINDOWS_HC} --json join{win_session}{name_flag}) \
+         else (herdr-core --json join{win_session}{name_flag})\""
+    );
+    let input = format!("{token}\n");
+    let windows = is_windows(to.target);
+    let out = run_raw(paths, to, if windows { &win_cmd } else { &unix_cmd }, input.as_bytes())?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let out = if !out.status.success() && !windows && looks_like_windows_shell_error(out.status.code(), &stderr) {
+        let win = run_raw(paths, to, &win_cmd, input.as_bytes())?;
+        if win.status.success() && !is_windows(to.target) {
+            WINDOWS.lock().unwrap_or_else(|p| p.into_inner()).push(to.target.to_string());
+        }
+        win
+    } else {
+        out
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() == Some(127) || stderr.contains(NOT_HERE) {
+            return Err(RpcError::new(
+                "hc_missing",
+                format!("hc is not installed on {}", to.target),
+                "pass --install or run in a terminal to copy this hc there",
+            ));
+        }
+        for line in stderr.lines().rev() {
+            if let Ok(val) = serde_json::from_str::<Value>(line.trim())
+                && let Some(err) = val.get("error")
+            {
+                return Err(RpcError::from_json(err));
+            }
+        }
+        let why = stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("hc join failed");
+        return Err(RpcError::new("home", format!("{}: {}", to.target, why.trim()), ""));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines().rev() {
+        if let Ok(val) = serde_json::from_str::<Value>(line.trim())
+            && val["joined"].is_string()
+        {
+            return Ok(val);
+        }
+    }
+    Err(RpcError::new("home", format!("{}: unexpected reply from hc join", to.target), ""))
+}
+
 fn format_ssh_invite_error(host: &str, code: Option<i32>, stderr: &str) -> String {
     let trimmed = stderr.trim();
     if code == Some(255) {

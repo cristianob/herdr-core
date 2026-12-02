@@ -12,11 +12,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod add;
 mod https;
 mod state;
 #[cfg(test)]
 mod tests;
 
+pub use add::HomeAddArgs;
 use state::{HINT_FLUSH_INTERVAL, Shared, State, inbound_names, kick_removed};
 
 const START_ERROR: &str = "HC_HOME_START_ERROR";
@@ -86,6 +88,8 @@ pub enum HomeCmd {
     Serve,
     /// Print a one-use invitation that expires in ten minutes.
     Invite(InviteArgs),
+    /// Add a machine to your whole Home over SSH (machine add = only this computer; home add = your whole Home; --temp = sandbox).
+    Add(HomeAddArgs),
     /// List enrolled devices.
     Ls,
     /// Remove a device and close its relay connections.
@@ -241,6 +245,7 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
         }
         HomeCmd::Ls => manage(&location, json!({"method": "ls"})),
         HomeCmd::Invite(args) => manage(&location, json!({"method": "invite", "args": args})),
+        HomeCmd::Add(args) => add::run(&location, args),
         HomeCmd::Rm { member } => manage(&location, json!({"method": "rm", "member": member})),
         HomeCmd::Access { member, inbound, outbound } => {
             manage(&location, json!({"method": "access", "member": member, "inbound": inbound, "outbound": outbound}))

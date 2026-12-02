@@ -5,7 +5,7 @@ use crate::api::{MachineAddParams, MachineParams, MachineRenameParams};
 
 #[derive(Subcommand)]
 pub(super) enum MachineCmd {
-    /// Add a machine you reach with ssh: hc machine add vps.
+    /// Add a machine to this computer only over ssh: hc machine add vps (machine add = only this computer; home add = your whole Home; --temp = sandbox).
     Add(MachineAddParams),
     /// List the machines added here.
     Ls,

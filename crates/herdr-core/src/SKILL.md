@@ -212,6 +212,7 @@ not applicable) and `logout_linger_user`, also in hello and server.status.
 
 `hc machine ls` lists configured machines; see
 `hc machine --help` to configure SSH or `--via <cmd>` connections.
+Scope: `machine add` = only this computer; `home add` = your whole Home; `--temp` = sandbox.
 Without `--name`, SSH machines use the first host label (IPs stay whole),
 shortened to 32 characters with `-2`, `-3`, etc. added if the name is taken
 or looks like a terminal id (`t14` becomes `t14-2`).
