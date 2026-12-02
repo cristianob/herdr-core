@@ -18,14 +18,14 @@ A status of blocked can prevent a normal send, but it is not an access boundary 
 ## Who can connect
 
 On Unix, core listens on a local Unix socket, not a public TCP port.
-It creates its state and socket directories with mode 0700 and tightens existing state directories back to 0700 (refusing symlinks).
+It creates its state and socket directories with mode 0700 without altering an existing shared core state directory (where OSC 7577 resume disables itself); Home tightens its state and socket directories back to 0700 and refuses symlinks.
 Keep custom socket paths in directories only your account can enter.
 There is no separate API password or per-client permission check.
 Other programs running as your account are part of the trust boundary.
 
 On Windows, core uses named pipes. Their access rules allow the current account and SYSTEM.
 The integrity label prevents a lower-integrity process from controlling an elevated core.
-State directories install a protected owner-only DACL (SYSTEM and the current account, without inherited permissions).
+Newly created state directories and Home directories install a protected owner-only DACL (SYSTEM and the current account, without inherited permissions).
 
 Do not expose the socket or forward the raw API to people you would not trust with a shell on that machine.
 

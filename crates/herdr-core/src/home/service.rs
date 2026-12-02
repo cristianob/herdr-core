@@ -292,8 +292,8 @@ fn init(location: &Location, file: &Path, opts: InitOpts) -> io::Result<Value> {
     if qad_port == Some(0) {
         return Err(error("the UDP port must be nonzero"));
     }
-    platform::private_dir(&location.state)?;
-    platform::private_dir(location.socket.parent().expect("socket has a parent"))?;
+    platform::tighten_private_dir(&location.state)?;
+    platform::tighten_private_dir(location.socket.parent().expect("socket has a parent"))?;
     let _init = lock_file(location.state.join("init.lock"))?;
     let (mut state, server, qad_port, relay_off, fresh) = match std::fs::read(file) {
         Ok(bytes) => {
@@ -488,8 +488,8 @@ fn manage(location: &Location, request: Value) -> io::Result<Value> {
 async fn serve(location: Location, startup_failure: &Path) -> io::Result<()> {
     platform::raise_nofile_limit();
     let interactive_init = std::env::var_os(START_ERROR).is_some();
-    platform::private_dir(&location.state)?;
-    platform::private_dir(location.socket.parent().expect("socket has a parent"))?;
+    platform::tighten_private_dir(&location.state)?;
+    platform::tighten_private_dir(location.socket.parent().expect("socket has a parent"))?;
     let _running = lock_file(location.state.join("home.lock"))?;
     if platform::connect(&location.socket).is_ok() {
         return Err(error("another Home is already listening on this socket"));

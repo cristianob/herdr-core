@@ -434,10 +434,6 @@ pub(crate) fn open_secret_temp(path: &Path) -> io::Result<File> {
 }
 
 pub fn private_dir(path: &Path) -> io::Result<()> {
-    use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
-    use windows_sys::Win32::Security::{
-        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
-    };
     if path.as_os_str().to_string_lossy().starts_with(r"\\.\pipe") {
         return Ok(());
     }
@@ -455,6 +451,22 @@ pub fn private_dir(path: &Path) -> io::Result<()> {
                 return Err(err);
             }
         }
+    }
+    Ok(())
+}
+
+pub fn tighten_private_dir(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    if path.as_os_str().to_string_lossy().starts_with(r"\\.\pipe") {
+        return Ok(());
+    }
+    private_dir(path)?;
+    let sa = dir_security()?;
+    let name = wide(path.as_os_str());
+    unsafe {
         let mut present: BOOL = 0;
         let mut defaulted: BOOL = 0;
         let mut dacl: *mut ACL = null_mut();

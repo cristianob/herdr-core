@@ -170,8 +170,14 @@ pub(crate) fn open_secret_temp(path: &Path) -> io::Result<File> {
     open_state_temp(path)
 }
 
-/// A directory only this user can enter.
+/// A directory only this user can enter (creates with 0700 without altering an existing dir's mode).
 pub fn private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
+}
+
+/// A directory only this user can enter, tightening an existing directory back to 0700 and refusing symlinks.
+pub fn tighten_private_dir(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
@@ -302,19 +308,19 @@ mod nofile_tests {
     }
 
     #[test]
-    fn private_dir_tightens_existing_dir_and_refuses_symlink() {
+    fn tighten_private_dir_tightens_existing_dir_and_refuses_symlink() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let root = std::env::temp_dir().join(format!("herdr-private-dir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let loose = root.join("state");
         std::fs::create_dir_all(&loose).unwrap();
         std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
-        private_dir(&loose).unwrap();
+        tighten_private_dir(&loose).unwrap();
         assert_eq!(std::fs::symlink_metadata(&loose).unwrap().mode() & 0o7777, 0o700);
 
         let link = root.join("link");
         std::os::unix::fs::symlink(&loose, &link).unwrap();
-        assert!(private_dir(&link).is_err());
+        assert!(tighten_private_dir(&link).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
