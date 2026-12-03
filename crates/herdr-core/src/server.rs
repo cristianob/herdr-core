@@ -656,27 +656,6 @@ async fn handle(
             }),
             None => Err(RpcError::new("denied", "Home reload requires the local control socket", "")),
         },
-        _ if method == "home.exec" => match plain {
-            Some(_) => match crate::home::require_enabled(core.home_enrollment.is_some()) {
-                Err(err) => Err(err),
-                Ok(()) => {
-                    let key = params["key"]
-                        .as_str()
-                        .and_then(|s| s.parse().ok())
-                        .ok_or_else(|| RpcError::invalid_params("missing or invalid Home member key"));
-                    let argv: Result<Vec<String>, RpcError> = serde_json::from_value(params["argv"].clone())
-                        .map_err(|e| RpcError::invalid_params(e.to_string()));
-                    match (key, argv, core.home()) {
-                        (Ok(key), Ok(argv), Some(home)) => home.exec_member(key, argv).await,
-                        (Err(e), _, _) | (_, Err(e), _) => Err(e),
-                        (_, _, None) => {
-                            Err(RpcError::new("unavailable", "this core is not connected to a Home", "hc join"))
-                        }
-                    }
-                }
-            },
-            None => Err(RpcError::new("denied", "Home management requires the local control socket", "")),
-        },
         Ok(Some(_)) if home => Err(RpcError::new("denied", "a Home line can only reach this core", "")),
         _ if home && (method == "hello" || (method.starts_with("machine.") && method != "machine.exec")) => {
             Err(RpcError::new("denied", "this method is unavailable over a Home line", ""))

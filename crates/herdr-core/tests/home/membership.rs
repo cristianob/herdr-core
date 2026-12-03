@@ -664,8 +664,8 @@ fn home_add_enrolls_over_ssh_locally_and_from_remote_device_without_token_in_arg
     assert!(!box2.hc(&["--json", "home", "ls"]).status.success(), "outbound-off member must not manage Home");
     assert!(!box2.hc(&["--json", "home", "invite"]).status.success());
 
-    // 6. SSH shadowing the Home host keeps SSH precedence while managing verbs still route
-    // to the Home host by its authenticated Home key (and respect live Home access changes).
+    // 6. One path per machine: with the Home host also an SSH entry here, SSH wins for
+    // everything to that machine — including managing verbs (`hc home ls`, `invite`, `access`).
     let shadowed = enabled_session();
     let (_, home_ssh) = common::fake_ssh(&shadowed, &[("ssh-home", &home.0)]);
     let via_home = format!("{home_ssh} ssh-home");
@@ -682,11 +682,16 @@ fn home_add_enrolls_over_ssh_locally_and_from_remote_device_without_token_in_arg
     assert!(shadowed_inv["token"].as_str().unwrap().starts_with("herdr-home/0:"), "{shadowed_inv}");
     let shadowed_access = shadowed.json(&["home", "access", "box1", "--outbound", "off"]);
     assert_eq!(shadowed_access["policy"]["outbound_off"], true, "{shadowed_access}");
-    // Revoking Home access to the Home host denies managing verbs even though SSH stays connected.
+    // Revoking Home inbound access to the Home host denies members using Home (`desk`), while
+    // `shadowed` still reaches the Home host over its SSH entry until that SSH entry is removed.
     let host_key = home.0.json(&["home", "status"])["key"].as_str().unwrap().to_owned();
     home.0.json(&["home", "access", &host_key, "--inbound", "nobody"]);
-    eventually(Duration::from_secs(6), || !shadowed.hc(&["--json", "home", "ls"]).status.success());
+    eventually(Duration::from_secs(6), || !desk.hc(&["--json", "home", "ls"]).status.success());
+    let still_over_ssh = shadowed.json(&["home", "ls"]);
+    assert!(still_over_ssh["members"].as_array().is_some_and(|m| !m.is_empty()), "{still_over_ssh}");
     assert_eq!(machine(&shadowed, "ssh-home")["state"], "connected");
+    shadowed.json(&["machine", "rm", "ssh-home"]);
+    eventually(Duration::from_secs(6), || !shadowed.hc(&["--json", "home", "ls"]).status.success());
 }
 
 #[test]

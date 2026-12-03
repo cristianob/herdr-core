@@ -13,7 +13,6 @@ use std::time::Duration;
 
 pub(crate) const CORE_ALPN: &[u8] = b"herdr-core/0";
 pub(crate) const SHARED_CORE_ALPN: &[u8] = b"herdr-core/1";
-pub(crate) const EXEC_ALPN: &[u8] = b"herdr-home-exec/0";
 pub(crate) const HOME_ALPN: &[u8] = b"herdr-home/0";
 
 mod resolver;
