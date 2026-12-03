@@ -333,10 +333,11 @@ impl Shared {
         if args.temp != args.ttl.is_some() || args.ttl == Some(0) {
             return Err(error("give --temp and --ttl together"));
         }
-        if args.temp && matches!(args.outbound, Some(Outbound::On)) {
-            return Err(error("sandboxes cannot open terminals on other machines"));
-        }
-        let outbound_off = args.ttl.is_some() || matches!(args.outbound, Some(Outbound::Off));
+        let outbound_off = match args.outbound {
+            Some(Outbound::On) => false,
+            Some(Outbound::Off) => true,
+            None => args.temp,
+        };
         let token = format!("{}{}", platform::random_hex(), platform::random_hex());
         let hash = token_hash(&token);
         let mut state = self.lock();
@@ -371,7 +372,7 @@ impl Shared {
                     "id": &hash[..hash.len().min(8)],
                     "expires_in_secs": r.deadline.saturating_sub(now),
                     "temp": r.ttl.is_some(),
-                    "outbound_off": r.outbound_off || r.ttl.is_some(),
+                    "outbound_off": r.outbound_off,
                     "inbound": r.inbound,
                 });
                 if let Some(ttl) = r.ttl {
@@ -515,7 +516,7 @@ impl Shared {
         let now = clock();
         member.policy = Policy {
             expires_at: redemption.ttl.map(|ttl| now.saturating_add(ttl)),
-            outbound_off: redemption.ttl.is_some() || redemption.outbound_off,
+            outbound_off: redemption.outbound_off,
             inbound: redemption.inbound.clone(),
         };
         let member_key = member.key;
@@ -652,9 +653,6 @@ impl Shared {
             policy.inbound = inbound;
         }
         if let Some(outbound) = outbound {
-            if policy.expires_at.is_some() && matches!(outbound, Outbound::On) {
-                return Err(error("sandboxes cannot open terminals on other machines"));
-            }
             policy.outbound_off = matches!(outbound, Outbound::Off);
         }
         let mut warning = None;

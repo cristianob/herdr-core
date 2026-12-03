@@ -148,10 +148,15 @@ pub(super) async fn endpoint(
         None => builder.relay_mode(RelayMode::Disabled),
     };
     let v4 = binds.iter().any(SocketAddr::is_ipv4);
-    for bind in binds {
+    let first_v4 = binds.iter().position(SocketAddr::is_ipv4);
+    let first_v6 = binds.iter().position(SocketAddr::is_ipv6);
+    // Register non-default binds before the default per family: iroh rejects any
+    // bind added after a default route of the same family.
+    for (idx, bind) in binds.iter().enumerate().rev() {
         let optional_ipv6 = v4 && bind.is_ipv6();
-        builder =
-            builder.bind_addr_with_opts(*bind, BindOpts::default().set_is_required(!optional_ipv6)).map_err(error)?;
+        let default_route = Some(idx) == if bind.is_ipv4() { first_v4 } else { first_v6 };
+        let opts = BindOpts::default().set_is_required(!optional_ipv6).set_is_default_route(default_route);
+        builder = builder.bind_addr_with_opts(*bind, opts).map_err(error)?;
     }
     builder.bind().await.map_err(|err| match err {
         BindError::Sockets { source, .. } => source,
@@ -166,61 +171,13 @@ pub(super) fn tailnet(ip: IpAddr) -> bool {
     }
 }
 
-fn parse_tailscale_status(bytes: &[u8]) -> Option<Vec<IpAddr>> {
-    let status: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let ips: Vec<IpAddr> = status["Self"]["TailscaleIPs"]
-        .as_array()?
-        .iter()
-        .filter_map(|v| v.as_str()?.parse::<IpAddr>().ok())
-        .filter(|ip| tailnet(*ip))
-        .collect();
-    (!ips.is_empty()).then_some(ips)
-}
-
-async fn tailscale_ips() -> Option<Vec<IpAddr>> {
-    #[cfg(target_os = "macos")]
-    const CANDIDATES: &[&str] = &[
-        "tailscale",
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-        "/opt/homebrew/bin/tailscale",
-        "/usr/local/bin/tailscale",
-    ];
-    #[cfg(not(target_os = "macos"))]
-    const CANDIDATES: &[&str] = &["tailscale"];
-
-    for program in CANDIDATES {
-        let mut cmd = tokio::process::Command::new(program);
-        cmd.args(["status", "--json"]).stdin(std::process::Stdio::null()).kill_on_drop(true);
-        match tokio::time::timeout(Duration::from_secs(2), cmd.output()).await {
-            Ok(Ok(out)) => {
-                if let Some(ips) = out.status.success().then(|| parse_tailscale_status(&out.stdout)).flatten() {
-                    return Some(ips);
-                }
-                return None;
-            }
-            Ok(Err(err)) if err.kind() == io::ErrorKind::NotFound => continue,
-            _ => return None,
-        }
+/// Private addresses reachable on a local network or tailnet (RFC 1918 LAN,
+/// RFC 6598 tailnet/CGNAT, and IPv6 ULA including Tailscale).
+pub(super) fn is_private_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_private() || tailnet(IpAddr::V4(v4)),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
     }
-    None
-}
-
-fn pick_v4_v6(ips: impl IntoIterator<Item = IpAddr>) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
-    let mut v4 = None;
-    let mut v6 = None;
-    for ip in ips {
-        match ip {
-            IpAddr::V4(ip) if v4.is_none() => v4 = Some(ip),
-            IpAddr::V6(ip) if v6.is_none() => v6 = Some(ip),
-            _ => {}
-        }
-    }
-    (v4, v6)
-}
-
-fn is_tailscale_interface(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with("tailscale") || lower.starts_with("ts")
 }
 
 fn usable(ip: IpAddr) -> bool {
@@ -228,7 +185,7 @@ fn usable(ip: IpAddr) -> bool {
         && !ip.is_loopback()
         && !ip.is_multicast()
         && match ip {
-            IpAddr::V4(ip) => !ip.is_link_local(),
+            IpAddr::V4(ip) => !ip.is_link_local() && !ip.is_broadcast(),
             IpAddr::V6(ip) => !ip.is_unicast_link_local(),
         }
 }
@@ -237,25 +194,47 @@ fn interface_ips(state: &netwatch::interfaces::State) -> impl Iterator<Item = Ip
     state.interfaces.values().filter(|iface| iface.is_up()).flat_map(|iface| iface.addrs().map(|net| net.addr()))
 }
 
+fn host_interface_ips(state: &netwatch::interfaces::State) -> impl Iterator<Item = IpAddr> + '_ {
+    state
+        .interfaces
+        .iter()
+        .filter(|(name, iface)| {
+            iface.is_up() && !["docker", "br-", "veth"].iter().any(|prefix| name.starts_with(prefix))
+        })
+        .flat_map(|(_, iface)| iface.addrs().map(|net| net.addr()))
+}
+
+fn rank_private_ip(ip: IpAddr) -> (u8, IpAddr) {
+    let ip = ip.to_canonical();
+    let tier = match ip {
+        IpAddr::V4(_) if tailnet(ip) => 0,
+        IpAddr::V4(_) => 1,
+        IpAddr::V6(_) if tailnet(ip) => 2,
+        IpAddr::V6(_) => 3,
+    };
+    (tier, ip)
+}
+
+/// Active private (tailnet and LAN) addresses on this machine, preferring tailnet
+/// IPv4, LAN IPv4, tailnet IPv6, then LAN ULA IPv6.
+pub(super) async fn private_ips() -> Vec<IpAddr> {
+    let state = netwatch::interfaces::State::new().await;
+    let mut ips: Vec<IpAddr> =
+        host_interface_ips(&state).map(|ip| ip.to_canonical()).filter(|ip| usable(*ip) && is_private_ip(*ip)).collect();
+    ips.sort_by_key(|ip| rank_private_ip(*ip));
+    ips.dedup();
+    ips
+}
+
 pub(super) async fn known_servers(primary: &Server, relay_off: bool) -> Vec<Server> {
     if primary.loopback() {
         return Vec::new();
     }
-    let ips: BTreeSet<IpAddr> = if relay_off {
-        // Ask tailscaled instead of guessing RFC 6598 CGNAT ranges on arbitrary interfaces.
-        let Some(ts_ips) = tailscale_ips().await else { return Vec::new() };
-        ts_ips.into_iter().filter(|ip| usable(*ip)).collect()
+    let ips: Vec<IpAddr> = if relay_off {
+        private_ips().await
     } else {
         let state = netwatch::interfaces::State::new().await;
-        state
-            .interfaces
-            .iter()
-            .filter(|(name, iface)| {
-                iface.is_up() && !["docker", "br-", "veth"].iter().any(|prefix| name.starts_with(prefix))
-            })
-            .flat_map(|(_, iface)| iface.addrs().map(|net| net.addr()))
-            .filter(|ip| usable(*ip))
-            .collect()
+        host_interface_ips(&state).filter(|ip| usable(*ip)).collect::<BTreeSet<_>>().into_iter().collect()
     };
     ips.into_iter()
         .filter_map(|ip| Server::new(ip.to_string(), primary.port).ok())
@@ -264,107 +243,32 @@ pub(super) async fn known_servers(primary: &Server, relay_off: bool) -> Vec<Serv
         .collect()
 }
 
-fn validate_relay_off_bind(
-    explicit: Option<IpAddr>,
-    ts_ips: Option<&[IpAddr]>,
-    active_ips: &[IpAddr],
-) -> io::Result<(Option<Ipv4Addr>, Option<Ipv6Addr>)> {
-    let explicit = explicit.map(|ip| ip.to_canonical());
-    if let Some(ts_ips) = ts_ips {
-        if let Some(explicit) = explicit
-            && !ts_ips.iter().any(|ip| ip.to_canonical() == explicit)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                format!("explicit relay-off address {explicit} is not one of this machine's Tailscale addresses"),
-            ));
-        }
-        return Ok(pick_v4_v6(ts_ips.iter().copied()));
-    }
-    if let Some(explicit) = explicit {
-        if !tailnet(explicit) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "explicit relay-off address {explicit} is not a Tailscale address (expected 100.64.0.0/10 or fd7a:115c:a1e0::/48)"
-                ),
-            ));
-        }
-        if !active_ips.iter().any(|ip| ip.to_canonical() == explicit) {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                format!("explicit relay-off address {explicit} is not assigned to any active interface"),
-            ));
-        }
-        return Ok(pick_v4_v6([explicit]));
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AddrNotAvailable,
-        "cannot query Tailscale via `tailscale status --json`; pass --ip <tailscale-ip> explicitly so CGNAT interfaces are not guessed",
-    ))
-}
-
-/// Bind addresses for the Home service itself. When `--relay-off` is set on a non-loopback
-/// Home, asks `tailscaled` for real Tailscale IPs; if `tailscaled` cannot be queried, requires
-/// an explicit tailnet `--ip` present on a local interface so non-Tailscale interfaces are not bound.
+/// Bind addresses for the Home service itself. Private Homes bind only this
+/// machine's private (LAN and tailnet) addresses (or loopback when offline);
+/// public Homes bind all interfaces.
 pub(super) async fn binds_for_home(home: &HomeAddr, v4: u16, v6: u16) -> io::Result<Vec<SocketAddr>> {
-    if !home.relay_off || home.loopback() {
-        return binds(home, v4, v6).await;
-    }
-    let explicit = home.server.host.parse::<IpAddr>().ok();
-    let ts_ips = tailscale_ips().await;
-    let active_ips = if ts_ips.is_none() && explicit.is_some() {
-        let state = netwatch::interfaces::State::new().await;
-        interface_ips(&state).collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    let (ip4, ip6) = validate_relay_off_bind(explicit, ts_ips.as_deref(), &active_ips)?;
-    Ok(ip4
-        .map(|ip| SocketAddr::new(ip.into(), v4))
-        .into_iter()
-        .chain(ip6.map(|ip| SocketAddr::new(ip.into(), v6)))
-        .collect())
+    binds(home, v4, v6).await
 }
 
 pub(super) async fn binds(home: &HomeAddr, v4: u16, v6: u16) -> io::Result<Vec<SocketAddr>> {
-    let (ip4, ip6) = if home.loopback() {
-        (Some(Ipv4Addr::LOCALHOST), Some(Ipv6Addr::LOCALHOST))
-    } else if home.relay_off {
-        let (ip4, ip6) = if let Some(ts_ips) = tailscale_ips().await {
-            pick_v4_v6(ts_ips)
-        } else {
-            // Without tailscaled CLI, only trust named tailscale interfaces or Tailscale's unique ULA prefix
-            // (never arbitrary RFC 6598 100.64/10 CGNAT addresses).
-            let state = netwatch::interfaces::State::new().await;
-            let verified = state
-                .interfaces
-                .iter()
-                .filter(|(_, iface)| iface.is_up())
-                .flat_map(|(name, iface)| {
-                    let ts_iface = is_tailscale_interface(name);
-                    iface.addrs().map(move |net| (ts_iface, net.addr()))
-                })
-                .filter(|&(ts_iface, ip)| tailnet(ip) && (ts_iface || ip.is_ipv6()))
-                .map(|(_, ip)| ip)
-                .collect::<BTreeSet<_>>();
-            pick_v4_v6(verified)
-        };
-        if ip4.is_none() && ip6.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "relay-off Home needs an active Tailscale address (`tailscale status --json` or a tailscale interface)",
-            ));
+    if home.loopback() {
+        return Ok(vec![
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), v4),
+            SocketAddr::new(Ipv6Addr::LOCALHOST.into(), v6),
+        ]);
+    }
+    if home.relay_off {
+        let addrs: Vec<SocketAddr> =
+            private_ips().await.into_iter().map(|ip| SocketAddr::new(ip, if ip.is_ipv4() { v4 } else { v6 })).collect();
+        if !addrs.is_empty() {
+            return Ok(addrs);
         }
-        (ip4, ip6)
-    } else {
-        (Some(Ipv4Addr::UNSPECIFIED), Some(Ipv6Addr::UNSPECIFIED))
-    };
-    Ok(ip4
-        .map(|ip| SocketAddr::new(ip.into(), v4))
-        .into_iter()
-        .chain(ip6.map(|ip| SocketAddr::new(ip.into(), v6)))
-        .collect())
+        return Ok(vec![
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), v4),
+            SocketAddr::new(Ipv6Addr::LOCALHOST.into(), v6),
+        ]);
+    }
+    Ok(vec![SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), v4), SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), v6)])
 }
 
 pub(super) fn free_port(mut addr: SocketAddr) -> SocketAddr {
@@ -471,41 +375,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_tailscale_status_extracts_verified_tailnet_ips() {
-        let json = br#"{"Self":{"TailscaleIPs":["100.65.10.2","fd7a:115c:a1e0::42","192.168.1.5"]}}"#;
-        let ips = parse_tailscale_status(json).unwrap();
+    fn private_ip_classification_covers_lan_and_tailnet_and_excludes_public() {
+        for addr in ["10.0.0.5", "172.16.4.2", "192.168.1.10", "100.65.10.2", "fd7a:115c:a1e0::42", "fd12:3456::1"] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(is_private_ip(ip), "{addr} should be private");
+        }
+        for addr in ["1.1.1.1", "203.0.113.10", "2001:db8::1", "127.0.0.1", "::1"] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(!is_private_ip(ip), "{addr} must not be classified as private LAN/tailnet");
+        }
+        let mut ranked: Vec<IpAddr> =
+            ["fd12::1", "192.168.1.5", "fd7a:115c:a1e0::1", "100.65.10.2"].iter().map(|s| s.parse().unwrap()).collect();
+        ranked.sort_by_key(|ip| rank_private_ip(*ip));
         assert_eq!(
-            ips,
-            vec!["100.65.10.2".parse::<IpAddr>().unwrap(), "fd7a:115c:a1e0::42".parse::<IpAddr>().unwrap()]
-        );
-        assert!(parse_tailscale_status(br#"{"Self":{"TailscaleIPs":["192.168.1.5"]}}"#).is_none());
-        assert!(parse_tailscale_status(b"not json").is_none());
-    }
-
-    #[test]
-    fn relay_off_bind_rejects_non_tailnet_explicit_ips_and_validates_against_tailscaled() {
-        let lan: IpAddr = "192.168.1.5".parse().unwrap();
-        let public: IpAddr = "203.0.113.10".parse().unwrap();
-        let ts4: IpAddr = "100.65.10.2".parse().unwrap();
-        let ts4_other: IpAddr = "100.65.10.9".parse().unwrap();
-        let ts6: IpAddr = "fd7a:115c:a1e0::42".parse().unwrap();
-
-        assert!(validate_relay_off_bind(Some(lan), None, &[lan]).is_err());
-        assert!(validate_relay_off_bind(Some(public), None, &[public]).is_err());
-        assert!(validate_relay_off_bind(Some(ts4), None, &[lan]).is_err());
-        assert_eq!(
-            validate_relay_off_bind(Some(ts4), None, &[ts4]).unwrap(),
-            (Some("100.65.10.2".parse().unwrap()), None)
-        );
-        assert_eq!(
-            validate_relay_off_bind(Some(ts6), None, &[ts6]).unwrap(),
-            (None, Some("fd7a:115c:a1e0::42".parse().unwrap()))
-        );
-        assert!(validate_relay_off_bind(Some(lan), Some(&[ts4, ts6]), &[]).is_err());
-        assert!(validate_relay_off_bind(Some(ts4_other), Some(&[ts4, ts6]), &[]).is_err());
-        assert_eq!(
-            validate_relay_off_bind(Some(ts4), Some(&[ts4, ts6]), &[]).unwrap(),
-            (Some("100.65.10.2".parse().unwrap()), Some("fd7a:115c:a1e0::42".parse().unwrap()))
+            ranked,
+            vec![
+                "100.65.10.2".parse::<IpAddr>().unwrap(),
+                "192.168.1.5".parse::<IpAddr>().unwrap(),
+                "fd7a:115c:a1e0::1".parse::<IpAddr>().unwrap(),
+                "fd12::1".parse::<IpAddr>().unwrap(),
+            ]
         );
     }
 }

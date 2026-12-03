@@ -39,18 +39,20 @@ pub(crate) struct Home(pub(crate) Session);
 
 impl Home {
     pub(crate) fn new() -> Self {
-        Self::start("--ip", "127.0.0.1", None)
+        Self::start("--ip", "127.0.0.1")
     }
 
-    pub(crate) fn start(host_flag: &str, host: &str, qad: Option<u16>) -> Self {
+    pub(crate) fn start(host_flag: &str, host: &str) -> Self {
         let home = Self(enabled_session());
         let port = free_port();
-        let mut args = vec!["home", "init", host_flag, host, "--port", &port];
-        let qad = qad.map(|port| port.to_string());
-        if let Some(qad) = &qad {
-            args.extend(["--qad-port", qad]);
-        }
-        home.0.json(&args);
+        home.0.json(&["home", "init", host_flag, host, "--port", &port]);
+        home
+    }
+
+    pub(crate) fn start_private() -> Self {
+        let home = Self(enabled_session());
+        let port = free_port();
+        home.0.json(&["home", "init", "--port", &port]);
         home
     }
 
@@ -74,7 +76,13 @@ impl Drop for Home {
 }
 
 pub(crate) fn free_port() -> String {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string()
+    loop {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port.to_string();
+        }
+    }
 }
 
 pub(crate) fn load(session: &Session, file: &str) -> Value {
@@ -95,6 +103,41 @@ pub(crate) fn join(session: &Session, token: &str, args: &[&str]) -> Value {
     let raw = session.hc_input(&[&["join"][..], args].concat(), token.as_bytes());
     assert!(raw.status.success(), "{}", String::from_utf8_lossy(&raw.stderr));
     serde_json::from_slice(&raw.stdout).unwrap()
+}
+
+pub(crate) fn session_paths(session: &Session) -> herdr_core::paths::Paths {
+    herdr_core::paths::Paths {
+        socket: session.socket(),
+        holder_socket: session.root.join("run/herdr-core/test.holder.sock"),
+        state: session.root.join("state/herdr-core/test"),
+        config: session.root.join("config/herdr-core/config.toml"),
+    }
+}
+
+pub(crate) fn try_join_client(session: &Session, token: &str, name: Option<&str>) -> std::io::Result<Value> {
+    let paths = session_paths(session);
+    let token = token.to_owned();
+    let name = name.map(str::to_owned);
+    std::thread::spawn(move || herdr_core::home::join_client(&paths, &token, name.as_deref())).join().unwrap()
+}
+
+pub(crate) fn join_client(session: &Session, token: &str, name: Option<&str>) -> Value {
+    try_join_client(session, token, name).unwrap()
+}
+
+pub(crate) fn home_socket_status(session: &Session) -> Value {
+    use std::io::{Read, Write};
+    let mut stream =
+        std::os::unix::net::UnixStream::connect(session.root.join("run/herdr-core/home/test.sock")).unwrap();
+    let req = serde_json::to_vec(&json!({"method": "status"})).unwrap();
+    stream.write_all(&(req.len() as u32).to_be_bytes()).unwrap();
+    stream.write_all(&req).unwrap();
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len).unwrap();
+    let mut buf = vec![0u8; u32::from_be_bytes(len) as usize];
+    stream.read_exact(&mut buf).unwrap();
+    let reply: Value = serde_json::from_slice(&buf).unwrap();
+    reply["result"].clone()
 }
 
 pub(crate) fn eventually(within: Duration, mut check: impl FnMut() -> bool) {

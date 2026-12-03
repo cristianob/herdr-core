@@ -811,8 +811,8 @@ const CALLS_BACK: &[&str] = &["terminal.send", "terminal.get", "terminal.read", 
 /// A call or a note from a machine we dialed. It reaches only terminals here
 /// that started work there: adding a machine gives it no say over the rest.
 /// When `restricted` (outbound off on a Home member), only `terminal.send` to
-/// its parent terminal (without `--force` or `--wait`) and automatic child
-/// `notes` are allowed; everything else is refused.
+/// its parent terminal (without `--force`) and automatic child `notes` are
+/// allowed; everything else is refused.
 async fn from_machine(
     core: Arc<Core>,
     m: Machine,
@@ -869,8 +869,6 @@ async fn from_machine(
                 Err(RpcError::new("denied", "remote callbacks cannot wait on children", ""))
             } else if method == "terminal.send" && params["force"] == true {
                 Err(RpcError::new("denied", "remote callbacks cannot use --force", ""))
-            } else if restricted && params["wait"] == true {
-                Err(RpcError::new("denied", "outbound-off machines cannot use --wait", ""))
             } else {
                 if let Some(caller) = params["caller"].as_str() {
                     params["caller"] = format!("{}/{caller}", m.name).into();

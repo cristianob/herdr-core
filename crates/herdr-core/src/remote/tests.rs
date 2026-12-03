@@ -693,7 +693,7 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
     .await;
     assert_eq!(call_reply(&mut rx)["error"]["data"]["kind"], "denied");
 
-    // 4. Outbound-off refuses --force, --wait, and any non-parent terminal id on terminal.send.
+    // 4. Outbound-off refuses --force and any non-parent terminal id on terminal.send, but allows --wait.
     from_machine(
         core.clone(),
         sandbox.clone(),
@@ -710,13 +710,14 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
         core.clone(),
         sandbox.clone(),
         line.clone(),
-        json!({"id": 9, "method": "terminal.send", "params": {"terminal": "t1", "caller": "t1", "text": "hi", "wait": true}}),
+        json!({"id": 9, "method": "terminal.send", "params": {"terminal": "t1", "caller": "t1", "text": "hi", "wait": true, "timeout": 0.05}}),
         grant1.clone(),
         true,
         None,
     )
     .await;
-    assert_eq!(call_reply(&mut rx)["error"]["data"]["kind"], "denied");
+    let wait_reply = call_reply(&mut rx);
+    assert!(wait_reply.get("result").is_some(), "outbound-off send --wait to parent must be allowed: {wait_reply}");
 
     let other_id = {
         let mut st = core.lock();

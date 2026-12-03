@@ -1,12 +1,12 @@
 # Herdr Home protocol
 
 The listener uses HTTPS over IPv4 and IPv6. `POST /join` enrolls an invited key.
-The relay serves the iroh WebSocket at `/relay`. An optional separate UDP
-port serves iroh QUIC address discovery. Clients can work with TCP 443 alone.
-On Windows, loopback QAD uses IPv4. Omit the QAD port for a Windows Home
-advertised as `[::1]` until the transport supports IPv6 loopback QAD there.
-With the relay disabled, clients reach Home control over UDP on its HTTPS port
-and connect directly to members over tailnet addresses.
+Public Homes (initialized with an explicit IP or hostname) run the iroh
+WebSocket relay at `/relay` and serve iroh QUIC address discovery over UDP on
+the same port (omitted on Windows for `[::1]` loopback). Private Homes (the
+default with no address flags) run without a relay: clients reach Home control
+over UDP on its HTTPS port and connect directly to members over private (LAN
+and tailnet) addresses.
 
 ## Enrollment
 
@@ -75,11 +75,11 @@ Inbound is `"everyone"`, `"nobody"`, or `{"selected":[<member keys>]}`,
 with everyone as the default; unknown future variants deserialize fail-closed
 as `"nobody"`. Require both sides' permission when opening
 a connection. End access at expiry even without a control connection.
-When `outbound_off` is set (including temporary sandboxes), reverse callbacks
-on a parent's line may only `terminal.send` to the parent terminal that started
-work on that member (without `--force` or `--wait`), plus automatic child notes;
-any other terminal ID or method (`read`, `get`, `wait`, `keys`, `exec`, etc.) is
-refused.
+When `outbound_off` is set (the default for temporary invites, overridable to
+outbound on), reverse callbacks on a parent's line may only `terminal.send` to
+the parent terminal that started work on that member (without force), plus
+automatic child notes; any other terminal ID or method (`read`, `get`, `wait`,
+`keys`, `exec`, etc.) is refused.
 
 Removal delivers a message with a `revoked` field before control
 closes with QUIC application code 2. After the control connection fails, a member can send

@@ -22,7 +22,7 @@ mod store;
 mod tests;
 pub(crate) use links::Peer;
 use store::{Local, Ports, join_lock, load_hints, merge_hints, record_removed_keys, save_hints, try_persist_local};
-pub(super) use store::{cached_revision, core_info, designate, has_key, home_host_info, join};
+pub(super) use store::{cached_revision, core_info, designate, has_key, home_host_info, join, join_client};
 
 const TARGET: &str = "home:";
 

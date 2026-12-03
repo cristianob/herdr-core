@@ -328,7 +328,7 @@ Other machines
 Usage: hc machine [OPTIONS] <COMMAND>
 
 Commands:
-  add     Add a machine to this computer only over ssh: hc machine add vps (machine add = only this computer; home add = your whole Home; --temp = sandbox)
+  add     Add a machine you reach with ssh: hc machine add vps
   ls      List the machines added here
   login   Log in again (a password or code) after the machine says it needs one. On Windows: reconnect once its SSH keys work
   update  Copy this hc there and restart hc there (its terminals keep running)
@@ -344,7 +344,7 @@ Options:
 ## hc machine add
 
 ```text
-Add a machine to this computer only over ssh: hc machine add vps (machine add = only this computer; home add = your whole Home; --temp = sandbox)
+Add a machine you reach with ssh: hc machine add vps
 
 Usage: hc machine add [OPTIONS] [TARGET]
 

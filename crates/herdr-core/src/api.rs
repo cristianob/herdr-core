@@ -46,9 +46,26 @@ pub(crate) use run::{child_env, not_stopping, tail, terminal_env, terminal_ident
 pub use types::*;
 use waiting::*;
 
-/// The whole API as an OpenRPC document, generated from the method table.
+/// The default API as an OpenRPC document (Home hidden until enabled).
 pub fn openrpc() -> serde_json::Value {
-    let (methods, defs) = discover();
+    openrpc_for(false)
+}
+
+pub fn openrpc_for(home_enabled: bool) -> serde_json::Value {
+    let (mut methods, mut defs) = discover();
+    if !home_enabled {
+        methods.retain(|m| !m["name"].as_str().is_some_and(|name| name.starts_with("home.")));
+        defs.retain(|name, _| !name.starts_with("Home"));
+        if let Some(mv) = defs.get_mut("MachineView") {
+            if let Some(props) = mv.get_mut("properties").and_then(serde_json::Value::as_object_mut) {
+                props.remove("home");
+                props.remove("shadows_home");
+            }
+            if let Some(req) = mv.get_mut("required").and_then(serde_json::Value::as_array_mut) {
+                req.retain(|v| !matches!(v.as_str(), Some("home" | "shadows_home")));
+            }
+        }
+    }
     crate::rpc::openrpc(methods, defs, &version(), GENERATION)
 }
 
@@ -221,7 +238,11 @@ async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, RpcError> {
         version: version(),
         core: core.info.clone(),
         framed: p.framed,
-        methods: METHOD_NAMES.iter().map(|m| m.to_string()).collect(),
+        methods: METHOD_NAMES
+            .iter()
+            .filter(|m| core.home_enrollment.is_some() || !m.starts_with("home."))
+            .map(|m| m.to_string())
+            .collect(),
         features: features(core.core).into_iter().map(String::from).collect(),
         login_session: core.login_session,
         keeps_running_after_logout,
@@ -828,6 +849,6 @@ async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, Rpc
     Ok(RemoveResult { removed: gone.name })
 }
 
-async fn rpc_discover(_: Ctx<'_>, _: Empty) -> Result<serde_json::Value, RpcError> {
-    Ok(openrpc())
+async fn rpc_discover(core: Ctx<'_>, _: Empty) -> Result<serde_json::Value, RpcError> {
+    Ok(openrpc_for(core.home_enrollment.is_some()))
 }

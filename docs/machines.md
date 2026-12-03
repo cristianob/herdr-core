@@ -19,7 +19,7 @@ This reports logout protection, not survival across a reboot.
 
 ## Add a machine over SSH
 
-`hc machine add` connects a machine to this computer only (machine add = only this computer; home add = your whole Home; --temp = sandbox).
+`hc machine add` connects a machine over SSH.
 
 Use the same target you would give SSH, including a Host from your SSH config:
 

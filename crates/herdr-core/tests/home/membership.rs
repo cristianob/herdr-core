@@ -30,20 +30,23 @@ fn joins_are_key_bound_and_use_the_pinned_ca() {
     let flipped = format!("{}{}", if ca_hex.starts_with('0') { '1' } else { '0' }, &ca_hex[1..]);
     forged["home"]["ca_sha256"] = flipped.into();
     let forged = format!("herdr-home/0:{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&forged).unwrap()));
-    let rejected = wrong.hc_input(&["join", "--client"], forged.as_bytes());
-    assert!(!rejected.status.success(), "accepted wrong CA pin");
+    assert!(
+        !wrong.hc_input(&["join", "--client"], forged.as_bytes()).status.success(),
+        "--client must be removed from CLI"
+    );
+    assert!(try_join_client(&wrong, &forged, None).is_err(), "accepted wrong CA pin");
     assert_eq!(home.0.json(&["home", "ls"])["members"].as_array().unwrap().len(), 1);
 
     let a = enabled_session();
-    let first = join(&a, &token, &["--client", "--name", "phone"]);
+    let first = join_client(&a, &token, Some("phone"));
     let file = a.root.join("state/herdr-core/test/home-member.json");
     let mut local: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     // Reproduce the local state after the server committed and its response was lost.
     local["snapshot"] = Value::Null;
     herdr_core::paths::write_atomic(&file, &serde_json::to_vec(&local).unwrap()).unwrap();
-    let retry = join(&a, &token, &["--client", "--name", "new-name"]);
+    let retry = join_client(&a, &token, Some("new-name"));
     assert_eq!(retry, first);
-    assert!(!wrong.hc_input(&["join", "--client", "--name", "another"], token.as_bytes()).status.success());
+    assert!(try_join_client(&wrong, &token, Some("another")).is_err());
     let members = home.0.json(&["home", "ls"]);
     assert_eq!(members["members"].as_array().unwrap().len(), 2);
     assert!(
@@ -134,7 +137,7 @@ fn leaving_and_rejoining_the_same_home_uses_signed_self_removal() {
     let phone = enabled_session();
     join(&desk, &home.invite(), &["--name", "desk"]);
     let first = join(&boat, &home.invite(), &["--name", "boat"]);
-    let first_phone = join(&phone, &home.invite(), &["--client", "--name", "phone"]);
+    let first_phone = join_client(&phone, &home.invite(), Some("phone"));
     eventually(Duration::from_secs(8), || machine(&desk, "boat")["state"] == "connected");
 
     // Online leave removes both core and --client entries on the Home immediately and revokes their keys.
@@ -156,7 +159,7 @@ fn leaving_and_rejoining_the_same_home_uses_signed_self_removal() {
     // Rejoining with fresh invites works for both core and --client.
     let second = join(&boat, &home.invite(), &["--name", "boat"]);
     assert_ne!(second["key"], first["key"]);
-    let second_phone = join(&phone, &home.invite(), &["--client", "--name", "phone"]);
+    let second_phone = join_client(&phone, &home.invite(), Some("phone"));
     assert_ne!(second_phone["key"], first_phone["key"]);
     eventually(Duration::from_secs(8), || {
         boat.json(&["home", "status"])["control"] == "connected" && machine(&desk, "boat")["state"] == "connected"
@@ -213,11 +216,11 @@ fn a_fresh_invite_cannot_evict_another_member_by_claiming_its_core_id() {
 #[test]
 fn offline_removed_client_and_stopped_core_can_rejoin_without_deleting_files() {
     let home = Home::new();
-    // Case 1: coreless --client removed on Home, then re-invited.
+    // Case 1: coreless client removed on Home, then re-invited.
     let phone = enabled_session();
-    let first_phone = join(&phone, &home.invite(), &["--client", "--name", "phone"]);
+    let first_phone = join_client(&phone, &home.invite(), Some("phone"));
     home.0.json(&["home", "rm", "phone"]);
-    let second_phone = join(&phone, &home.invite(), &["--client", "--name", "phone"]);
+    let second_phone = join_client(&phone, &home.invite(), Some("phone"));
     assert_ne!(first_phone["key"], second_phone["key"]);
 
     // Case 2: stopped core removed on Home, then re-invited while still stopped.
@@ -300,12 +303,33 @@ fn a_sandbox_accepts_only_selected_members_and_expires_with_home_offline() {
     let box_core = enabled_session();
     let desk_joined = join(&desk, &home.invite(), &["--name", "desk"]);
     let phone_joined = join(&phone, &home.invite(), &["--name", "phone"]);
-    let token = home.invite_with(&["--temp", "--ttl", "8s", "--inbound", "desk"]);
+    let token = home.invite_with(&["--temp", "--ttl", "10s", "--inbound", "desk"]);
     let box_joined = join(&box_core, &token, &["--name", "box"]);
-    assert!(!home.0.hc(&["home", "access", "box", "--outbound", "on"]).status.success());
-    eventually(Duration::from_secs(4), || machine(&desk, "box")["state"] == "connected");
+    // `--temp` defaults to outbound off, but outbound can be turned on (outbound decides, expiry only expires).
+    let widened = home.0.json(&["home", "access", "box", "--outbound", "on"]);
+    assert_eq!(widened["policy"]["outbound_off"], false, "{widened}");
+    eventually(Duration::from_secs(5), || {
+        machine(&box_core, "desk")["state"] == "connected"
+            && box_core.hc(&["exec", "--on", "desk", "true"]).status.success()
+    });
+    // Also verify `--temp --outbound on` works directly on `invite` and still expires at TTL.
+    let worker = enabled_session();
+    let worker_token = home.invite_with(&["--temp", "--ttl", "3s", "--outbound", "on"]);
+    join(&worker, &worker_token, &["--name", "worker"]);
+    eventually(Duration::from_secs(5), || {
+        machine(&worker, "desk")["state"] == "connected"
+            && worker.hc(&["exec", "--on", "desk", "true"]).status.success()
+    });
+    eventually(Duration::from_secs(6), || {
+        home.0.json(&["home", "ls"])["members"].as_array().unwrap().iter().all(|m| m["name"] != "worker")
+    });
+
+    // Turn box back to outbound off and verify outbound-off isolation and offline expiry.
+    home.0.json(&["home", "access", "box", "--outbound", "off"]);
+    eventually(Duration::from_secs(5), || {
+        machine(&desk, "box")["state"] == "connected" && box_core.json(&["machine", "ls"])["machines"] == json!([])
+    });
     assert!(machine(&phone, "box").is_null());
-    assert_eq!(box_core.json(&["machine", "ls"])["machines"], json!([]));
     // Hints are scoped strictly to peers the recipient may dial and stored separately from home-member.json.
     eventually(Duration::from_secs(5), || {
         let Ok(bytes) = std::fs::read(desk.root.join("state/herdr-core/test/home-hints.json")) else {
@@ -314,12 +338,14 @@ fn a_sandbox_accepts_only_selected_members_and_expires_with_home_offline() {
         let hints: Value = serde_json::from_slice(&bytes).unwrap_or_default();
         hints["hints"].get(box_joined["key"].as_str().unwrap()).is_some()
     });
-    let box_hints = load(&box_core, "state/herdr-core/test/home-hints.json")["hints"].clone();
-    assert!(
-        box_hints.get(phone_joined["key"].as_str().unwrap()).is_none()
-            && box_hints.get(desk_joined["key"].as_str().unwrap()).is_none(),
-        "outbound-off sandbox must not receive peer hints: {box_hints}"
-    );
+    eventually(Duration::from_secs(5), || {
+        let Ok(bytes) = std::fs::read(box_core.root.join("state/herdr-core/test/home-hints.json")) else {
+            return true;
+        };
+        let hints = serde_json::from_slice::<Value>(&bytes).unwrap_or_default()["hints"].clone();
+        hints.get(phone_joined["key"].as_str().unwrap()).is_none()
+            && hints.get(desk_joined["key"].as_str().unwrap()).is_none()
+    });
     let phone_hints = load(&phone, "state/herdr-core/test/home-hints.json")["hints"].clone();
     assert!(
         phone_hints.get(box_joined["key"].as_str().unwrap()).is_none(),
@@ -495,12 +521,11 @@ fn join_supports_code_arg_ssh_target_and_tty_enter_prompt() {
     // Cancelled invite token cannot enroll.
     let stale_token = piped_json["token"].as_str().unwrap();
     let late = enabled_session();
-    let denied = late.hc(&["join", stale_token, "--client", "--name", "late"]);
-    assert!(!denied.status.success(), "cancelled invite must be rejected");
+    assert!(try_join_client(&late, stale_token, Some("late")).is_err(), "cancelled invite must be rejected");
 
     // A fresh join records in `home ls` recent_joins and logs without the secret token.
     let fresh_token = home.invite();
-    join(&late, &fresh_token, &["--client", "--name", "late"]);
+    join_client(&late, &fresh_token, Some("late"));
     let ls = home.0.json(&["home", "ls"]);
     let recent = ls["recent_joins"].as_array().unwrap();
     assert!(recent.iter().any(|r| r["name"] == "late" && r["kind"] == "client"), "{ls}");
@@ -578,6 +603,66 @@ fn home_add_enrolls_over_ssh_locally_and_from_remote_device_without_token_in_arg
     let logged = std::fs::read_to_string(&argv_log).unwrap();
     assert!(!logged.is_empty());
     assert!(!logged.contains("herdr-home/0:"), "invite token leaked into ssh argv:\n{logged}");
+
+    // 4. Removed `--install` and `--session` flags on `hc home add` are rejected, while missing `hc`
+    // on the target is installed automatically without needing `--install`.
+    for removed in [&["home", "add", "box1", "--install"][..], &["home", "add", "box1", "--session", "other"][..]] {
+        assert!(!home.0.hc(removed).status.success(), "{removed:?} must be rejected");
+    }
+    let bare = enabled_session();
+    let bare_ssh = home.0.root.join("bare-target-ssh");
+    let br = bare.root.display();
+    std::fs::write(
+        &bare_ssh,
+        format!(
+            "#!/bin/sh\nshift\nexec env -i HOME={br} PATH=/usr/bin:/bin HC_SESSION=test HC_SETTLE_MS=0 \
+             XDG_RUNTIME_DIR={br}/run XDG_STATE_HOME={br}/state XDG_CONFIG_HOME={br}/config sh -c \"$*\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bare_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let via_bare = format!("{} bare", bare_ssh.display());
+    let added_bare = home.0.json(&[
+        "home",
+        "add",
+        "--via",
+        &via_bare,
+        "--name",
+        "bare",
+        "--temp",
+        "--ttl",
+        "1h",
+        "--outbound",
+        "on",
+    ]);
+    assert_eq!(added_bare["added"], "bare");
+    assert_eq!(added_bare["temp"], true);
+    assert_eq!(added_bare["outbound"], "on");
+    assert!(bare.root.join(".local/bin/herdr-core").is_file(), "hc home add must install missing hc automatically");
+
+    // 5. Managing verbs (`ls`, `invite`, `access`, `rm`) work remotely from `desk` (allowed on Home core),
+    // with the same output as on Home, and fail from a device not allowed on Home's core.
+    let remote_ls = desk.json(&["home", "ls"]);
+    let local_ls = home.0.json(&["home", "ls"]);
+    assert_eq!(
+        remote_ls["members"].as_array().unwrap().len(),
+        local_ls["members"].as_array().unwrap().len(),
+        "remote ls must match local ls"
+    );
+    let remote_inv = desk.json(&["home", "invite", "--temp", "--ttl", "5m", "--outbound", "on"]);
+    assert!(remote_inv["token"].as_str().unwrap().starts_with("herdr-home/0:"), "{remote_inv}");
+    let remote_inv_list = desk.json(&["home", "invite", "--list"]);
+    let inv_id = remote_inv_list["invites"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(desk.json(&["home", "invite", "--cancel", &inv_id])["cancelled"], 1);
+    let remote_access = desk.json(&["home", "access", "box1", "--outbound", "on"]);
+    assert_eq!(remote_access["policy"]["outbound_off"], false, "{remote_access}");
+    let remote_rm = desk.json(&["home", "rm", "box3"]);
+    assert!(remote_rm["removed"].is_string(), "{remote_rm}");
+    assert!(home.0.json(&["home", "ls"])["members"].as_array().unwrap().iter().all(|m| m["name"] != "box3"));
+
+    // Outbound-off sandbox (`box2`) cannot manage Home remotely.
+    assert!(!box2.hc(&["--json", "home", "ls"]).status.success(), "outbound-off member must not manage Home");
+    assert!(!box2.hc(&["--json", "home", "invite"]).status.success());
 }
 
 #[test]

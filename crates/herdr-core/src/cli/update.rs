@@ -145,7 +145,7 @@ pub(super) fn update(paths: &Paths, from: &std::path::Path, force: bool) -> Resu
     };
     let status = if dest != exe {
         let out = std::process::Command::new(&dest)
-            .args(["--json", "server", "start"])
+            .args(["--json", "server", "restart"])
             .stdin(std::process::Stdio::null())
             .output()
             .map_err(|e| RpcError::internal(e.to_string()))?;

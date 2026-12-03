@@ -249,6 +249,14 @@ pub(in crate::home) fn designate(
 }
 
 pub(in crate::home) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Result<Value> {
+    join_inner(paths, args.name, false, invite)
+}
+
+pub(in crate::home) fn join_client(paths: &Paths, name: Option<String>, invite: Invite) -> io::Result<Value> {
+    join_inner(paths, name, true, invite)
+}
+
+fn join_inner(paths: &Paths, name: Option<String>, client: bool, invite: Invite) -> io::Result<Value> {
     paths.create_dirs()?;
     let _lock = join_lock(paths)?.ok_or_else(|| error("another join is running"))?;
     let file = paths.state.join("home-member.json");
@@ -311,8 +319,8 @@ pub(in crate::home) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Re
         },
     };
     let key = SecretKey::from_bytes(&local.key);
-    let core = if args.client { None } else { Some(core_info(paths)?) };
-    let name = args.name.or_else(|| core.as_ref().map(|info| info.name.clone())).unwrap_or_else(|| "client".into());
+    let core = if client { None } else { Some(core_info(paths)?) };
+    let name = name.or_else(|| core.as_ref().map(|info| info.name.clone())).unwrap_or_else(|| "client".into());
     crate::addr::check_name(&name).map_err(|e| error(e.message))?;
     if let Some(snapshot) = &local.snapshot
         && enrolled.is_none()
@@ -360,7 +368,7 @@ pub(in crate::home) fn join(paths: &Paths, args: Join, invite: Invite) -> io::Re
     local.snapshot = Some(snapshot);
     save_local(&file, &local)?;
     drop(_lock);
-    if !args.client {
+    if !client {
         notify_core(paths)?;
     }
     Ok(json!({"joined": member.name, "key": member.key}))

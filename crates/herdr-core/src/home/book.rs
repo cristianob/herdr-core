@@ -128,7 +128,7 @@ impl HomeAddr {
 
     pub fn allows_ip(&self, ip: IpAddr) -> bool {
         let ip = ip.to_canonical();
-        !self.relay_off || super::net::tailnet(ip) || (self.loopback() && ip.is_loopback())
+        !self.relay_off || super::net::is_private_ip(ip) || (self.loopback() && ip.is_loopback())
     }
 
     pub fn valid_hint(&self, addr: SocketAddr) -> bool {
@@ -369,7 +369,6 @@ impl Book {
             && source.policy.live(now)
             && target.policy.live(now)
             && !source.policy.outbound_off
-            && source.policy.expires_at.is_none()
             && match &target.policy.inbound {
                 Inbound::Everyone => true,
                 Inbound::Selected(keys) => keys.contains(&from),

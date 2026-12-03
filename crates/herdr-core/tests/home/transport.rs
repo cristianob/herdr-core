@@ -72,15 +72,12 @@ async fn coreless_client_attaches_over_the_relay_with_no_ip_transport() {
     use herdr_core::wire;
     use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, endpoint::presets};
 
-    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let qad_port = udp.local_addr().unwrap().port();
-    drop(udp);
-    let home = Home::start("--host", "localhost", Some(qad_port));
+    let home = Home::start("--host", "localhost");
     let server = enabled_session();
     let server_key: EndpointId =
         join(&server, &home.invite(), &["--name", "desk"])["key"].as_str().unwrap().parse().unwrap();
     let client = enabled_session();
-    let joined = join(&client, &home.invite(), &["--client"]);
+    let joined = join_client(&client, &home.invite(), None);
     let state = |session: &Session, file: &str| -> Value {
         serde_json::from_slice(&std::fs::read(session.root.join("state/herdr-core/test").join(file)).unwrap()).unwrap()
     };
@@ -253,7 +250,7 @@ fn a_home_core_cannot_claim_an_existing_ssh_machine() {
 
 #[test]
 fn an_ipv6_home_and_a_member_with_an_occupied_saved_port_still_connect() {
-    let home = Home::start("--ip", "::1", None);
+    let home = Home::start("--ip", "::1");
     let desk = enabled_session();
     let boat = enabled_session();
     let udp = std::net::UdpSocket::bind("[::1]:0").unwrap();
@@ -279,7 +276,7 @@ async fn removing_a_member_closes_lines_even_while_it_is_dialing() {
     let client = enabled_session();
     let desk_key: EndpointId =
         join(&desk, &home.invite(), &["--name", "desk"])["key"].as_str().unwrap().parse().unwrap();
-    let client_key = join(&client, &home.invite(), &["--client"])["key"].as_str().unwrap().to_owned();
+    let client_key = join_client(&client, &home.invite(), Some("client"))["key"].as_str().unwrap().to_owned();
     eventually(Duration::from_secs(5), || {
         load(&desk, "state/herdr-core/test/home-member.json")["snapshot"]["book"]["payload"]
             .as_str()
@@ -320,9 +317,8 @@ async fn removing_a_member_closes_lines_even_while_it_is_dialing() {
 
 #[test]
 fn relay_off_unreachable_message_and_instant_inbound_shared_connection() {
-    let home = Home(enabled_session());
-    let port = free_port();
-    home.0.json(&["home", "init", "--ip", "127.0.0.1", "--port", &port, "--relay-off"]);
+    let home = Home::start_private();
+    assert_eq!(home.state()["addr"]["relay_off"], true);
     let desk = enabled_session();
     let mac = enabled_session();
     let desk_joined = join(&desk, &home.invite(), &["--name", "desk"]);

@@ -17,13 +17,7 @@ pub struct HomeAddArgs {
     /// Name other Home members will see (default: the target's core name).
     #[arg(long)]
     pub(super) name: Option<String>,
-    /// Copy this hc there when it has none, without asking (for scripts; in a terminal you are asked).
-    #[arg(long)]
-    pub(super) install: bool,
-    /// The hc session on that machine (default: its default).
-    #[arg(long)]
-    pub(super) session: Option<String>,
-    /// Enroll a temporary sandbox (outbound off: helpers here can only report to their parent terminal).
+    /// Enroll a temporary sandbox (defaults to outbound off; override with `--outbound on`).
     #[arg(long, requires = "ttl")]
     pub(super) temp: bool,
     /// Sandbox lifetime from joining, e.g. 30m or 4h.
@@ -108,7 +102,7 @@ fn is_definitive_shell_missing(err: &crate::rpc::RpcError) -> bool {
             || lower.contains("os error 2"))
 }
 
-fn validate_inbound_selectors(selectors: &[String]) -> io::Result<()> {
+pub(super) fn validate_inbound_selectors(selectors: &[String]) -> io::Result<()> {
     for selector in selectors {
         if selector == "everyone"
             || selector == "nobody"
@@ -215,6 +209,51 @@ fn probe_remote_shell(paths: &Paths, host_machine: &str) -> io::Result<(RemoteSh
     Ok((shell, roster))
 }
 
+pub(super) fn remote_manage(paths: &Paths, hc_args: &[String], local_err: io::Error) -> io::Result<Value> {
+    let Some(host) = super::super::member::home_host_info(paths)? else {
+        return Err(local_err);
+    };
+    let stream = crate::client::connect_or_start(paths).map_err(|e| error(e.message))?;
+    let hello = crate::client::call(&stream, "hello", json!({})).map_err(|e| error(e.message))?;
+    if hello["core"]["id"].as_str() == Some(host.host_core_id.as_str()) {
+        return Err(local_err);
+    }
+    let listed = crate::client::call(&stream, "machine.list", json!({})).map_err(|e| error(e.message))?;
+    let expected_target = format!("home:{}", host.host_key);
+    let mut machines = listed["machines"].as_array().into_iter().flatten();
+    if let Some(name) = machines
+        .clone()
+        .find(|m| {
+            m["home"] == true
+                && m["id"].as_str() == Some(host.host_core_id.as_str())
+                && m["target"].as_str() == Some(expected_target.as_str())
+        })
+        .and_then(|m| m["name"].as_str())
+    {
+        let (shell, roster) = probe_remote_shell(paths, name)?;
+        if hc_args == ["--json", "home", "ls"] {
+            return Ok(roster);
+        }
+        let reply = exec_on_home(paths, name, shell, hc_args)?;
+        if let Some(token) = reply["token"].as_str() {
+            let decoded = book::Invite::decode(token)?;
+            if !decoded.home.identity_matches(&host.addr) {
+                return Err(error("remote Home returned an invitation for a different Home identity"));
+            }
+        }
+        return Ok(reply);
+    }
+    if let Some(ssh_name) = machines
+        .find(|m| m["home"] != true && m["id"].as_str() == Some(host.host_core_id.as_str()))
+        .and_then(|m| m["name"].as_str())
+    {
+        return Err(error(format!(
+            "Home host core is shadowed by private SSH machine {ssh_name}; run `hc machine rm {ssh_name}` to manage Home over Home, or run this on the Home machine"
+        )));
+    }
+    Err(error("no local Home runs here and this device cannot reach the Home host core"))
+}
+
 fn exec_on_home(paths: &Paths, host_machine: &str, shell: RemoteShell, hc_args: &[String]) -> io::Result<Value> {
     let stream = crate::client::connect_or_start(paths).map_err(|e| error(e.message))?;
     let argv = match shell {
@@ -246,7 +285,12 @@ fn mint_invite(
     args: &HomeAddArgs,
     expected_inbound: &book::Inbound,
 ) -> io::Result<MintedInvite> {
-    let explicit_outbound_off = !args.temp && matches!(args.outbound, Some(Outbound::Off));
+    let want_outbound_off = match args.outbound {
+        Some(Outbound::On) => false,
+        Some(Outbound::Off) => true,
+        None => args.temp,
+    };
+    let explicit_outbound_off = !args.temp && want_outbound_off;
     let resolved_inbound = inbound_args_for_mint(expected_inbound);
     let reply = match control {
         HomeControl::Local => invoke_invite(
@@ -274,9 +318,7 @@ fn mint_invite(
                 cmd.push("--inbound".into());
                 cmd.push(resolved_inbound.join(","));
             }
-            if !args.temp
-                && let Some(outbound) = args.outbound
-            {
+            if let Some(outbound) = args.outbound {
                 cmd.push("--outbound".into());
                 cmd.push(match outbound {
                     Outbound::On => "on".into(),
@@ -450,9 +492,14 @@ fn verify_enrolled_policy(
             error(format!("{target} enrolled as {actual_name} with an unreadable policy; check `hc home ls`"))
         })?
     };
-    let want_outbound_off = args.temp || matches!(args.outbound, Some(Outbound::Off));
-    if want_outbound_off && !policy.outbound_off {
-        return Err(error(format!("{target} enrolled as {actual_name} without outbound off; check `hc home ls`")));
+    let want_outbound_off = match args.outbound {
+        Some(Outbound::On) => false,
+        Some(Outbound::Off) => true,
+        None => args.temp,
+    };
+    if want_outbound_off != policy.outbound_off {
+        let state = if want_outbound_off { "without outbound off" } else { "with unexpected outbound off" };
+        return Err(error(format!("{target} enrolled as {actual_name} {state}; check `hc home ls`")));
     }
     if args.temp && policy.expires_at.is_none() {
         return Err(error(format!("{target} enrolled as {actual_name} without temporary expiry; check `hc home ls`")));
@@ -498,13 +545,7 @@ fn finish_add(
     reach: Reach<'_>,
     minted: &MintedInvite,
 ) -> io::Result<Value> {
-    let joined = match machines::join_over_ssh(
-        paths,
-        reach,
-        args.session.as_deref(),
-        args.name.as_deref(),
-        &minted.token,
-    ) {
+    let joined = match machines::join_over_ssh(paths, reach, None, args.name.as_deref(), &minted.token) {
         Ok(res) => res,
         Err(err) => {
             let remote_err = format_remote_err(target, err);
@@ -580,15 +621,9 @@ pub(super) fn run(location: &Location, args: HomeAddArgs) -> io::Result<Value> {
     if args.temp != args.ttl.is_some() || args.ttl == Some(0) {
         return Err(error("give --temp and --ttl together"));
     }
-    if args.temp && matches!(args.outbound, Some(Outbound::On)) {
-        return Err(error("sandboxes cannot open terminals on other machines"));
-    }
     validate_inbound_selectors(&args.inbound)?;
     if let Some(name) = &args.name {
         crate::addr::check_name(name).map_err(|e| error(e.message))?;
-    }
-    if let Some(session) = &args.session {
-        crate::addr::check_name(session).map_err(|e| error(e.message))?;
     }
     let paths = Paths::from_env().map_err(|e| error(e.message))?;
     let target = args.via.clone().or_else(|| args.target.clone().map(machines::ssh_target)).unwrap_or_default();
@@ -606,24 +641,24 @@ pub(super) fn run(location: &Location, args: HomeAddArgs) -> io::Result<Value> {
     }
     match machines::probe_hc(&paths, reach) {
         Ok(()) => {}
-        Err(e) if (args.install || at_terminal()) && e.kind == "hc_missing" => {
-            if !args.install {
-                eprint!("{target} has no hc. Copy this hc ({}) there? [Y/n] ", env!("CARGO_PKG_VERSION"));
+        Err(e) if matches!(e.kind.as_str(), "hc_missing" | "incompatible") => {
+            if at_terminal() {
+                let what = if e.kind == "hc_missing" { "has no hc" } else { "has an hc too old to talk to" };
+                eprint!("{target} {what}. Copy this hc ({}) there? [Y/n] ", env!("CARGO_PKG_VERSION"));
                 let mut answer = String::new();
                 io::stdin().read_line(&mut answer)?;
                 if answer.trim().to_lowercase().starts_with('n') {
                     return Err(format_remote_err(&target, e));
                 }
             }
-            let version = machines::install(&paths, reach, args.session.as_deref())
-                .map_err(|err| format_remote_err(&target, err))?;
+            let version = machines::install(&paths, reach, None).map_err(|err| format_remote_err(&target, err))?;
             eprintln!("{target} now has {version}");
         }
         Err(e) => return Err(format_remote_err(&target, e)),
     }
 
     // Verify Home support and explicit opt-in on the target BEFORE minting any invitation.
-    machines::probe_home_ready(&paths, reach, args.session.as_deref()).map_err(|e| format_remote_err(&target, e))?;
+    machines::probe_home_ready(&paths, reach, None).map_err(|e| format_remote_err(&target, e))?;
 
     let minted = mint_invite(location, &paths, &control, &args, &expected_inbound)?;
     finish_add(location, &paths, &control, &args, &expected_inbound, &target, reach, &minted)
@@ -640,8 +675,6 @@ mod tests {
             target: Some("box1".into()),
             via: None,
             name: None,
-            install: false,
-            session: None,
             temp: false,
             ttl: None,
             inbound: Vec::new(),

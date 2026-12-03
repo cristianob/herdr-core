@@ -49,11 +49,23 @@ fn outbound_off_sandbox_can_send_only_to_parent_and_everything_else_is_refused()
         common::text(&owner, parent_addr).contains(&format!("GOT:<hc from=\"sandbox/{local_child}\">done</hc>"))
     });
 
-    // Sending to any other terminal id, using --force/--wait, or calling read/get/wait/keys/interrupt are refused.
+    // `hc send --wait` to the parent terminal is allowed (returns once delivered/processed).
+    let sent_wait = sandbox
+        .cmd()
+        .env("HC_TERMINAL_ID", local_child)
+        .args(["--json", "send", "--wait", "--timeout", "1", &parent_target, "waiting-report"])
+        .output()
+        .unwrap();
+    assert!(sent_wait.status.success(), "{}", String::from_utf8_lossy(&sent_wait.stderr));
+    eventually(Duration::from_secs(5), || {
+        common::text(&owner, parent_addr)
+            .contains(&format!("GOT:<hc from=\"sandbox/{local_child}\">waiting-report</hc>"))
+    });
+
+    // Sending to any other terminal id, using --force, or calling read/get/wait/keys/interrupt are refused.
     for args in [
         vec!["--json", "send", &other_target, "nope"],
         vec!["--json", "send", "--force", &parent_target, "hi"],
-        vec!["--json", "send", "--wait", &parent_target, "hi"],
         vec!["--json", "read", &parent_target],
         vec!["--json", "get", &parent_target],
         vec!["--json", "wait", &parent_target, "--timeout", "1"],

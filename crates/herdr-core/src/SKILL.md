@@ -194,12 +194,12 @@ a core sending the whole file to a relay applies its machine timeout to that cal
 ## Other machines and files
 
 Your harness's own file tools touch only the machine you run on. Use hc for
-remote files and commands. On a Home machine with outbound off (including
+remote files and commands. On a Home machine with outbound off (the default for
 `--temp` sandboxes), helpers cannot open, read, get, wait on, or control
 terminals elsewhere. They can only report back with `hc send <parent>` to the
-parent terminal that started work on that machine (`--force` and `--wait` are
-refused; ordinary send's blocked-dialog rule still applies), plus automatic
-child notes. On Linux with systemd, hc tries to enable lingering.
+parent terminal that started work on that machine (`--force` is refused;
+ordinary send's blocked-dialog rule still applies), plus automatic child notes.
+On Linux with systemd, hc tries to enable lingering.
 If denied and logind has a finite stop delay, machine add warns and machine ls
 marks `! stops at logout`: programs end when the account's last login closes.
 An infinite or unreadable delay reports unknown. Run the suggested
@@ -212,7 +212,6 @@ not applicable) and `logout_linger_user`, also in hello and server.status.
 
 `hc machine ls` lists configured machines; see
 `hc machine --help` to configure SSH or `--via <cmd>` connections.
-Scope: `machine add` = only this computer; `home add` = your whole Home; `--temp` = sandbox.
 Without `--name`, SSH machines use the first host label (IPs stay whole),
 shortened to 32 characters with `-2`, `-3`, etc. added if the name is taken
 or looks like a terminal id (`t14` becomes `t14-2`).

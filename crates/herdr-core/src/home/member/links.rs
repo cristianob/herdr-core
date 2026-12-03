@@ -160,11 +160,7 @@ impl View {
         PairPolicy {
             outgoing_allowed: allowed(&self.book, &self.blocked, &self.seen_removed, me, key, true),
             incoming_allowed: allowed(&self.book, &self.blocked, &self.seen_removed, me, key, false),
-            remote_outbound_off: self
-                .book
-                .members
-                .get(&key)
-                .is_none_or(|m| m.policy.outbound_off || m.policy.expires_at.is_some()),
+            remote_outbound_off: self.book.members.get(&key).is_none_or(|m| m.policy.outbound_off),
             expires_at: pair_expiry,
         }
     }
@@ -183,10 +179,7 @@ impl View {
             PairPolicy {
                 outgoing_allowed: allowed(book, blocked, seen_removed, me, key, true),
                 incoming_allowed: allowed(book, blocked, seen_removed, me, key, false),
-                remote_outbound_off: book
-                    .members
-                    .get(&key)
-                    .is_none_or(|m| m.policy.outbound_off || m.policy.expires_at.is_some()),
+                remote_outbound_off: book.members.get(&key).is_none_or(|m| m.policy.outbound_off),
                 expires_at,
             }
         };

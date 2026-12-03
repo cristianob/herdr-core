@@ -407,14 +407,18 @@ fn listener(bind: SocketAddr) -> io::Result<TcpListener> {
 }
 
 pub(super) async fn accept(listeners: &[TcpListener]) -> io::Result<(TcpStream, IpAddr)> {
-    let normalize = |(stream, peer): (TcpStream, SocketAddr)| (stream, source_key(peer.ip()));
-    match listeners {
-        [a, b] => {
-            tokio::select! { result = a.accept() => result.map(normalize), result = b.accept() => result.map(normalize) }
-        }
-        [a] => a.accept().await.map(normalize),
-        _ => Err(error("no Home HTTPS listener")),
+    if listeners.is_empty() {
+        return Err(error("no Home HTTPS listener"));
     }
+    std::future::poll_fn(|cx| {
+        for listener in listeners {
+            if let std::task::Poll::Ready(result) = listener.poll_accept(cx) {
+                return std::task::Poll::Ready(result.map(|(stream, peer)| (stream, source_key(peer.ip()))));
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }
 
 pub(super) fn acceptor(tls: &Arc<rustls::ServerConfig>) -> tokio_rustls::TlsAcceptor {

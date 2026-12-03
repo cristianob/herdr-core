@@ -23,6 +23,7 @@ use state::{HINT_FLUSH_INTERVAL, Shared, State, inbound_names, kick_removed};
 
 const START_ERROR: &str = "HC_HOME_START_ERROR";
 const START_SOCKET: &str = "HC_HOME_START_SOCKET";
+const DEFAULT_PRIVATE_PORT: u16 = 7501;
 const MAX_CONTROL_TASKS: usize = 256;
 const ACCEPT_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -57,38 +58,27 @@ impl ErrorLogThrottle {
 
 #[derive(Subcommand)]
 pub enum HomeCmd {
-    /// Create and start a Home on this machine.
+    /// Create and start a Home on this machine (private LAN/tailnet by default; pass --ip or --host for public with relay).
     #[command(
         after_help = "Anyone with a shell as the OS user running Home can manage it. Run untrusted sandboxes under a separate OS account."
     )]
     Init {
-        /// IPv4 or IPv6 address clients will use.
+        /// Public IPv4 or IPv6 address clients will use (enables the relay).
         #[arg(long, conflicts_with = "host")]
         ip: Option<IpAddr>,
-        /// DNS name clients will use.
+        /// Public DNS name clients will use (enables the relay).
         #[arg(long)]
         host: Option<String>,
-        /// HTTPS and relay port (default: 443 when creating a new Home).
+        /// Port to listen on (default: 7501 private, 443 public).
         #[arg(long)]
         port: Option<u16>,
-        /// Optional UDP port for QUIC address discovery.
-        #[arg(long)]
-        qad_port: Option<u16>,
-        /// Use a Tailscale network without running a relay.
-        #[arg(long, conflicts_with = "qad_port")]
-        relay_off: bool,
-        /// Re-enable the relay when readdressing a relay-off Home.
-        #[arg(long, conflicts_with = "relay_off")]
-        relay_on: bool,
-        /// Change the saved Home's address, port, or relay mode (requires the Home to be stopped).
-        #[arg(long)]
-        readdress: bool,
     },
     /// Run this Home in the foreground.
+    #[command(hide = true)]
     Serve,
     /// Print a one-use invitation that expires in ten minutes.
     Invite(InviteArgs),
-    /// Add a machine to your whole Home over SSH (machine add = only this computer; home add = your whole Home; --temp = sandbox).
+    /// Add a machine to your Home over SSH (installs Herdr there when missing).
     Add(HomeAddArgs),
     /// List enrolled devices.
     Ls,
@@ -120,7 +110,7 @@ pub enum HomeCmd {
 
 #[derive(Args, Default, Serialize, Deserialize)]
 pub struct InviteArgs {
-    /// Enroll a temporary sandbox (outbound off: helpers here can only report to their parent terminal).
+    /// Enroll a temporary sandbox (defaults to outbound off; override with `--outbound on`).
     #[arg(long, requires = "ttl", conflicts_with_all = ["list", "cancel"])]
     pub(super) temp: bool,
     /// Sandbox lifetime from joining, e.g. 30m or 4h.
@@ -184,9 +174,6 @@ pub struct Join {
     /// Name other members will see.
     #[arg(long)]
     pub(super) name: Option<String>,
-    /// Enroll a client that can connect to cores and has no core id.
-    #[arg(long)]
-    pub(super) client: bool,
 }
 
 struct Location {
@@ -216,19 +203,62 @@ impl Location {
     }
 }
 
-fn describe_addr(addr: &HomeAddr) -> String {
-    let mut extras = Vec::new();
-    if addr.relay_off {
-        extras.push("relay-off".to_string());
-    }
-    if let Some(qad) = addr.qad {
-        extras.push(format!("qad-port {qad}"));
-    }
-    if extras.is_empty() { addr.server.to_string() } else { format!("{} ({})", addr.server, extras.join(", ")) }
-}
-
 fn rpc_io(e: crate::rpc::RpcError) -> io::Error {
     if e.hint.trim().is_empty() { error(e.message) } else { error(format!("{} ({})", e.message, e.hint.trim())) }
+}
+
+fn is_no_local_home(err: &io::Error) -> bool {
+    matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused)
+}
+
+fn validate_member_selector(member: &str) -> io::Result<()> {
+    if crate::addr::check_name(member).is_ok() || member.parse::<iroh::EndpointId>().is_ok() {
+        Ok(())
+    } else {
+        Err(error(format!("invalid Home member {member:?}")))
+    }
+}
+
+fn invite_cli_args(args: &InviteArgs) -> io::Result<Vec<String>> {
+    let mut cmd = vec!["--json".into(), "home".into(), "invite".into()];
+    if args.list {
+        cmd.push("--list".into());
+    } else if let Some(prefix) = &args.cancel {
+        cmd.push("--cancel".into());
+        if !prefix.is_empty() {
+            if !prefix.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(error(format!("invalid invitation id prefix {prefix:?}")));
+            }
+            cmd.push(prefix.clone());
+        }
+    } else if let Some(id) = &args.status {
+        if !id.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(error(format!("invalid invitation id {id:?}")));
+        }
+        cmd.push("--status".into());
+        cmd.push(id.clone());
+    } else {
+        if args.temp {
+            cmd.push("--temp".into());
+            if let Some(secs) = args.ttl {
+                cmd.push("--ttl".into());
+                cmd.push(format!("{secs}s"));
+            }
+        }
+        if !args.inbound.is_empty() {
+            add::validate_inbound_selectors(&args.inbound)?;
+            cmd.push("--inbound".into());
+            cmd.push(args.inbound.join(","));
+        }
+        if let Some(outbound) = args.outbound {
+            cmd.push("--outbound".into());
+            cmd.push(match outbound {
+                Outbound::On => "on".into(),
+                Outbound::Off => "off".into(),
+            });
+        }
+    }
+    Ok(cmd)
 }
 
 fn invoke_invite(location: &Location, args: InviteArgs) -> io::Result<Value> {
@@ -253,7 +283,11 @@ fn invoke_invite(location: &Location, args: InviteArgs) -> io::Result<Value> {
         }
         return Ok(out);
     }
-    let want_outbound_off = args.temp || matches!(args.outbound, Some(Outbound::Off));
+    let want_outbound_off = match args.outbound {
+        Some(Outbound::On) => false,
+        Some(Outbound::Off) => true,
+        None => args.temp,
+    };
     let method = if args.outbound.is_some() { "invite_with_policy" } else { "invite" };
     let out = manage(location, json!({"method": method, "args": args}))?;
     if !out["token"].is_string() {
@@ -263,6 +297,17 @@ fn invoke_invite(location: &Location, args: InviteArgs) -> io::Result<Value> {
         return Err(error("Home service does not support --outbound off on invitations; update the Home service"));
     }
     Ok(out)
+}
+
+fn manage_or_remote(location: &Location, request: Value, remote_args: &[String]) -> io::Result<Value> {
+    match manage(location, request) {
+        Ok(val) => Ok(val),
+        Err(err) if is_no_local_home(&err) => {
+            let paths = Paths::from_env().map_err(|e| error(e.message))?;
+            add::remote_manage(&paths, remote_args, err)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub fn run(cmd: HomeCmd) -> io::Result<Value> {
@@ -278,8 +323,8 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
             }
             result.map(|()| Value::Null)
         }
-        HomeCmd::Init { ip, host, port, qad_port, relay_off, relay_on, readdress } => {
-            let result = init(&location, &file, InitOpts { ip, host, port, qad_port, relay_off, relay_on, readdress });
+        HomeCmd::Init { ip, host, port } => {
+            let result = init(&location, &file, ip, host, port);
             if let Err(err) = &result
                 && file.exists()
                 && let Ok(mut log) =
@@ -289,12 +334,56 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
             }
             result
         }
-        HomeCmd::Ls => manage(&location, json!({"method": "ls"})),
-        HomeCmd::Invite(args) => invoke_invite(&location, args),
+        HomeCmd::Ls => {
+            manage_or_remote(&location, json!({"method": "ls"}), &["--json".into(), "home".into(), "ls".into()])
+        }
+        HomeCmd::Invite(args) => {
+            let remote_args = invite_cli_args(&args)?;
+            match invoke_invite(&location, args) {
+                Ok(val) => Ok(val),
+                Err(err) if is_no_local_home(&err) => {
+                    let paths = Paths::from_env().map_err(|e| error(e.message))?;
+                    add::remote_manage(&paths, &remote_args, err)
+                }
+                Err(err) => Err(err),
+            }
+        }
         HomeCmd::Add(args) => add::run(&location, args),
-        HomeCmd::Rm { member } => manage(&location, json!({"method": "rm", "member": member})),
+        HomeCmd::Rm { member } => match manage(&location, json!({"method": "rm", "member": member})) {
+            Ok(val) => Ok(val),
+            Err(err) if is_no_local_home(&err) => {
+                validate_member_selector(&member)?;
+                let paths = Paths::from_env().map_err(|e| error(e.message))?;
+                add::remote_manage(&paths, &["--json".into(), "home".into(), "rm".into(), member], err)
+            }
+            Err(err) => Err(err),
+        },
         HomeCmd::Access { member, inbound, outbound } => {
-            manage(&location, json!({"method": "access", "member": member, "inbound": inbound, "outbound": outbound}))
+            match manage(
+                &location,
+                json!({"method": "access", "member": member, "inbound": inbound, "outbound": outbound}),
+            ) {
+                Ok(val) => Ok(val),
+                Err(err) if is_no_local_home(&err) => {
+                    validate_member_selector(&member)?;
+                    add::validate_inbound_selectors(&inbound)?;
+                    let mut remote_args = vec!["--json".into(), "home".into(), "access".into(), member];
+                    if !inbound.is_empty() {
+                        remote_args.push("--inbound".into());
+                        remote_args.push(inbound.join(","));
+                    }
+                    if let Some(outbound) = outbound {
+                        remote_args.push("--outbound".into());
+                        remote_args.push(match outbound {
+                            Outbound::On => "on".into(),
+                            Outbound::Off => "off".into(),
+                        });
+                    }
+                    let paths = Paths::from_env().map_err(|e| error(e.message))?;
+                    add::remote_manage(&paths, &remote_args, err)
+                }
+                Err(err) => Err(err),
+            }
         }
         HomeCmd::Block(params) => {
             let paths = Paths::from_env().map_err(|e| error(e.message))?;
@@ -322,73 +411,73 @@ pub fn run(cmd: HomeCmd) -> io::Result<Value> {
     }
 }
 
-struct InitOpts {
+fn default_qad(server: &Server, relay_off: bool) -> Option<u16> {
+    if relay_off {
+        return None;
+    }
+    if !platform::QAD_IPV6_LOOPBACK && server.host.parse::<std::net::Ipv6Addr>().is_ok_and(|ip| ip.is_loopback()) {
+        return None;
+    }
+    Some(server.port)
+}
+
+/// Spawns `hc home serve` with the same environment isolation core autostart uses.
+fn spawn_home(exe: &Path, location: &Location, log: &Path, startup_failure: Option<&Path>) -> io::Result<()> {
+    let mut cmd = std::process::Command::new(exe);
+    let clean = platform::core_environment(&mut cmd, &location.state, true);
+    cmd.args(["home", "serve"]);
+    if let Some(failure) = startup_failure {
+        cmd.env(START_SOCKET, &location.socket).env(START_ERROR, failure);
+    }
+    crate::client::spawn_service(cmd, log, clean)
+}
+
+fn init(
+    location: &Location,
+    file: &Path,
     ip: Option<IpAddr>,
     host: Option<String>,
     port: Option<u16>,
-    qad_port: Option<u16>,
-    relay_off: bool,
-    relay_on: bool,
-    readdress: bool,
-}
-
-fn init(location: &Location, file: &Path, opts: InitOpts) -> io::Result<Value> {
-    let InitOpts { ip, host, port, qad_port, relay_off, relay_on, readdress } = opts;
+) -> io::Result<Value> {
     let paths = Paths::from_env().map_err(|e| error(e.message))?;
-    if qad_port == Some(0) {
-        return Err(error("the UDP port must be nonzero"));
-    }
     platform::tighten_private_dir(&location.state)?;
     platform::tighten_private_dir(location.socket.parent().expect("socket has a parent"))?;
     let _init = lock_file(location.state.join("init.lock"))?;
+    let rt = runtime()?;
+    let public_arg = host.or_else(|| ip.map(|ip| ip.to_string()));
     let (mut state, server, qad_port, relay_off, fresh) = match std::fs::read(file) {
         Ok(bytes) => {
             let saved = serde_json::from_slice::<State>(&bytes)?;
-            let req_host =
-                host.or_else(|| ip.map(|ip| ip.to_string())).unwrap_or_else(|| saved.addr.server.host.clone());
-            let req_port = port.unwrap_or(saved.addr.server.port);
+            let req_relay_off = if public_arg.is_some() { false } else { saved.addr.relay_off };
+            let req_host = public_arg.unwrap_or_else(|| saved.addr.server.host.clone());
+            let req_port =
+                port.unwrap_or(if saved.addr.relay_off && !req_relay_off { 443 } else { saved.addr.server.port });
             let req_server = Server::new(req_host, req_port)?;
-            let req_relay_off = if relay_off {
-                true
-            } else if relay_on || qad_port.is_some() {
-                false
-            } else {
-                saved.addr.relay_off
-            };
-            let req_qad = if req_relay_off { None } else { qad_port.or(saved.addr.qad) };
-            if !readdress {
-                let mut diffs = Vec::new();
-                if saved.addr.server != req_server {
-                    diffs.push("address");
-                }
-                if saved.addr.qad != req_qad {
-                    diffs.push("qad-port");
-                }
-                if saved.addr.relay_off != req_relay_off {
-                    diffs.push("relay mode");
-                }
-                if !diffs.is_empty() {
-                    return Err(error(format!(
-                        "Home already uses {} ({} differs); run `hc home init` with no address flags to start it unchanged, or pass --readdress to change it",
-                        describe_addr(&saved.addr),
-                        diffs.join(" and ")
-                    )));
-                }
-            }
+            let req_qad = default_qad(&req_server, req_relay_off);
             (saved, req_server, req_qad, req_relay_off, false)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let host = host.or_else(|| ip.map(|ip| ip.to_string())).ok_or_else(|| error("give --host or --ip"))?;
-            let server = Server::new(host, port.unwrap_or(443))?;
+            let (server, relay_off) = match public_arg {
+                Some(host) => (Server::new(host, port.unwrap_or(443))?, false),
+                None => {
+                    let chosen = rt
+                        .block_on(net::private_ips())
+                        .into_iter()
+                        .next()
+                        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+                    (Server::new(chosen.to_string(), port.unwrap_or(DEFAULT_PRIVATE_PORT))?, true)
+                }
+            };
+            let qad_port = default_qad(&server, relay_off);
             let fresh = State::new(server.clone(), qad_port, relay_off)?;
             (fresh, server, qad_port, relay_off, true)
         }
         Err(e) => return Err(e),
     };
-    let rt = runtime()?;
+    let moved = !fresh && (state.addr.server != server || state.addr.relay_off != relay_off);
     if let Ok(status) = manage(location, json!({"method": "status"})) {
-        if state.addr.server != server || state.addr.qad != qad_port || state.addr.relay_off != relay_off {
-            return Err(error("stop the Home before changing its address or relay mode"));
+        if moved {
+            return Err(error("stop the Home before changing its address"));
         }
         if let Some(waiting) = status["waiting"].as_str() {
             return Err(error(format!("Home is running but {waiting}")));
@@ -402,12 +491,11 @@ fn init(location: &Location, file: &Path, opts: InitOpts) -> io::Result<Value> {
         let binds = rt.block_on(net::binds_for_home(&candidate, server.port, server.port))?;
         https::check_binds(&binds, &candidate)?;
         let known = rt.block_on(net::known_servers(&server, relay_off));
-        let readdressed = state.addr.server != server;
         state.addr.server = server.clone();
         state.addr.qad = qad_port;
         state.addr.relay_off = relay_off;
         let changed = state.set_known(known);
-        if readdressed || changed || state.renewal_due() {
+        if moved || changed || state.renewal_due() {
             https::issue_leaf(&mut state)?;
         }
         state.include_owner(file, &paths, fresh)?;
@@ -421,26 +509,29 @@ fn init(location: &Location, file: &Path, opts: InitOpts) -> io::Result<Value> {
         let exe = std::env::current_exe()?;
         let log = location.state.join("home.log");
         if !platform::install_home_service(&exe, &location.session, &log)? {
-            let mut cmd = std::process::Command::new(exe);
-            cmd.args(["home", "serve"]).env(START_SOCKET, &location.socket).env(START_ERROR, &startup_failure);
-            crate::client::spawn_service(cmd, &log, false)?;
+            spawn_home(&exe, location, &log, Some(&startup_failure))?;
         }
         crate::client::wait_for_startup(&location.socket, "Home", || std::fs::read_to_string(&startup_failure).ok())
             .map_err(error)?;
         confirm_listening(location, &startup_failure, &log)?;
     }
-    let (keeps_running_after_logout, logout_linger_user) = rt.block_on(platform::home_logout_linger());
     let mut out = json!({
         "listening": server,
         "qad_port": qad_port,
         "relay_off": relay_off,
         "designated_core": state.designated,
     });
-    if let Some(keeps) = keeps_running_after_logout {
-        out["keeps_running_after_logout"] = keeps.into();
+    if moved {
+        out["moved"] = true.into();
     }
-    if let Some(user) = logout_linger_user {
-        out["logout_linger_user"] = user.into();
+    if !relay_off {
+        let (keeps_running_after_logout, logout_linger_user) = rt.block_on(platform::home_logout_linger());
+        if let Some(keeps) = keeps_running_after_logout {
+            out["keeps_running_after_logout"] = keeps.into();
+        }
+        if let Some(user) = logout_linger_user {
+            out["logout_linger_user"] = user.into();
+        }
     }
     Ok(out)
 }
@@ -741,7 +832,8 @@ async fn local_request(
             Some("invite_status") => shared.invite_status(request["id"].as_str().unwrap_or_default()),
             Some("status") => {
                 let snap = shared.read_snapshot();
-                let mut out = json!({"version": env!("CARGO_PKG_VERSION"), "listening": snap.addr.server});
+                let mut out =
+                    json!({"version": env!("CARGO_PKG_VERSION"), "listening": snap.addr.server, "pid": std::process::id()});
                 if let Some(reason) = wait_msg {
                     out["waiting"] = reason.into();
                 }
@@ -817,9 +909,7 @@ pub(crate) fn restart_with(exe: &Path) -> io::Result<()> {
     if was_waiting {
         let log = location.state.join("home.log");
         if !platform::install_home_service(exe, &location.session, &log)? {
-            let mut cmd = std::process::Command::new(exe);
-            cmd.args(["home", "serve"]);
-            crate::client::spawn_service(cmd, &log, false)?;
+            spawn_home(exe, &location, &log, None)?;
         }
         return crate::client::wait_for_startup(&location.socket, "Home", || None).map(|_| ()).map_err(error);
     }
@@ -886,6 +976,12 @@ pub fn join(paths: &Paths, mut args: Join) -> io::Result<Value> {
         }
     };
     super::member::join(paths, args, invite)
+}
+
+#[doc(hidden)]
+pub fn join_client(paths: &Paths, invite: &str, name: Option<&str>) -> io::Result<Value> {
+    let invite = Invite::decode(invite)?;
+    super::member::join_client(paths, name.map(str::to_owned), invite)
 }
 
 pub(super) async fn enroll(addr: &HomeAddr, request: Enroll) -> io::Result<Snapshot> {

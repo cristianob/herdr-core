@@ -797,7 +797,11 @@ fn home_output(value: &Value, show_ssh_invite: bool, tty_size: Option<(u16, u16)
         return out;
     }
     if let Some(address) = value["listening"].as_str() {
-        let mut human = format!("Home is listening on {address}.");
+        let mut human = if value["moved"] == true {
+            format!("Home moved to {address}. Devices that were offline may need a new invite.")
+        } else {
+            format!("Home is listening on {address}.")
+        };
         if value["keeps_running_after_logout"] == false {
             human.push_str(&format!(
                 "\nwarning: Home stops when your last login ends. To fix it, run this once: sudo loginctl enable-linger -- {}",
