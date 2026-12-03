@@ -270,7 +270,7 @@ impl Home {
         let conn = tokio::time::timeout(Duration::from_secs(15), self.endpoint.connect(addr, HOME_ALPN))
             .await
             .map_err(error)?
-            .map_err(error)?;
+            .map_err(net::connect_error)?;
         let (mut tx, mut rx) = conn.open_bi().await.map_err(error)?;
         let announce = async {
             let mut addresses = self.endpoint.watch_addr();
@@ -446,6 +446,9 @@ impl Home {
         };
         let conn = match tokio::time::timeout(Duration::from_secs(10), self.connect_peer(core, addr)).await {
             Ok(Ok(conn)) => conn,
+            Ok(Err(e)) if net::needs_update(&e) => {
+                return Err(RpcError::new("home_needs_update", e.to_string(), "update Herdr and restart"));
+            }
             Ok(Err(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
                 return Err(RpcError::new("unreachable", e.to_string(), "hc machine ls"));
             }
@@ -917,7 +920,7 @@ async fn run(
         let mut backoff = Duration::from_secs(1);
         loop {
             let result = home.control(core, &mut local, &mut backoff).await;
-            if result.as_ref().is_err_and(super::was_removed) {
+            if result.as_ref().is_err_and(|err| super::was_removed(err) || net::needs_update(err)) {
                 return Err(RunError::Permanent(result.unwrap_err(), None));
             }
             if !local.home.same_transport(&home.addr) {

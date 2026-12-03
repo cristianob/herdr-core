@@ -1,6 +1,7 @@
 use super::{Shared, State, book};
 use crate::home::book::{Enroll, HomeAddr, LeaveRequest, RemovalProbe, Snapshot};
-use crate::home::net::{ca_config, error};
+use crate::home::net::{ca_config, error, provider};
+use aws_lc_rs::signature::{KeyPair as _, ML_DSA_65_SIGNING, PqdsaKeyPair};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::{Method, Request, Response, StatusCode, service::Service};
@@ -11,7 +12,10 @@ use iroh_relay::server::http_server::{BytesBody, Handlers, RelayService, RelaySe
 use iroh_relay::server::streams::MaybeTlsStream;
 use iroh_relay::server::{ClientRateLimit, Metrics};
 use noq::crypto::rustls::QuicServerConfig;
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ML_DSA_65, PublicKeyData,
+    SigningKey,
+};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -101,9 +105,30 @@ fn ca_params() -> CertificateParams {
 }
 
 pub(super) fn authority() -> io::Result<(Vec<u8>, Vec<u8>)> {
-    let key = KeyPair::generate().map_err(error)?;
+    let key = KeyPair::generate_for(&PKCS_ML_DSA_65).map_err(error)?;
     let cert = ca_params().self_signed(&key).map_err(error)?;
     Ok((cert.der().to_vec(), key.serialize_der()))
+}
+
+// rcgen generates ML-DSA keys but cannot reload their PKCS#8 encoding yet.
+struct PqCaKey(PqdsaKeyPair);
+
+impl PublicKeyData for PqCaKey {
+    fn der_bytes(&self) -> &[u8] {
+        self.0.public_key().as_ref()
+    }
+
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &PKCS_ML_DSA_65
+    }
+}
+
+impl SigningKey for PqCaKey {
+    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        let mut signature = vec![0; self.0.algorithm().signature_len()];
+        self.0.sign(msg, &mut signature).map_err(|_| rcgen::Error::RemoteKeyError)?;
+        Ok(signature)
+    }
 }
 
 pub(super) fn issue_leaf(state: &mut State) -> io::Result<()> {
@@ -112,7 +137,19 @@ pub(super) fn issue_leaf(state: &mut State) -> io::Result<()> {
     } else {
         ca_params()
     };
-    let issuer = Issuer::new(params, KeyPair::try_from(state.ca_key.as_slice()).map_err(error)?);
+    let pq;
+    let legacy;
+    let ca_key: &dyn SigningKey = match PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, &state.ca_key) {
+        Ok(key) => {
+            pq = PqCaKey(key);
+            &pq
+        }
+        Err(_) => {
+            legacy = KeyPair::try_from(state.ca_key.as_slice()).map_err(error)?;
+            &legacy
+        }
+    };
+    let issuer = Issuer::new(params, ca_key);
     let mut names = std::collections::BTreeSet::from(["127.0.0.1".to_string(), "::1".to_string()]);
     if state.addr.relay_off || state.addr.loopback() {
         for server in state.addr.servers() {
@@ -128,7 +165,7 @@ pub(super) fn issue_leaf(state: &mut State) -> io::Result<()> {
     let now = time::OffsetDateTime::now_utc();
     leaf.not_before = now - time::Duration::minutes(5);
     leaf.not_after = now + time::Duration::days(90);
-    let key = KeyPair::generate().map_err(error)?;
+    let key = KeyPair::generate_for(&PKCS_ML_DSA_65).map_err(error)?;
     let cert = leaf.signed_by(&key, &issuer).map_err(error)?;
     state.cert = cert.der().to_vec();
     state.leaf_key = key.serialize_der();
@@ -174,7 +211,7 @@ pub(super) fn leaf_needs_migration(state: &State) -> bool {
 fn certified(state: &State) -> io::Result<Arc<rustls::sign::CertifiedKey>> {
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(state.leaf_key.clone()));
     let chain = vec![state.cert.clone().into(), state.ca.clone().into()];
-    Ok(Arc::new(rustls::sign::CertifiedKey::from_der(chain, key, &iroh_relay::tls::default_provider()).map_err(error)?))
+    Ok(Arc::new(rustls::sign::CertifiedKey::from_der(chain, key, &provider()).map_err(error)?))
 }
 
 #[derive(Debug)]
@@ -195,7 +232,7 @@ impl rustls::server::ResolvesServerCert for Leaf {
 
 pub(super) fn server_tls(state: &State) -> io::Result<(Arc<rustls::ServerConfig>, Arc<Leaf>)> {
     let leaf = Arc::new(Leaf(RwLock::new(certified(state)?)));
-    let tls = rustls::ServerConfig::builder_with_provider(iroh_relay::tls::default_provider())
+    let tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(error)?
         .with_no_client_auth()
@@ -602,8 +639,7 @@ async fn post_to(
 ) -> io::Result<(StatusCode, Bytes)> {
     // Public Homes keep private fallback addresses out of the leaf cert, so validate against the public identity.
     let name = if !home.relay_off && !home.loopback() { home.server.tls_name()? } else { server.tls_name()? };
-    let tls =
-        ca_config(name.clone(), home.ca_sha256).client_config(iroh_relay::tls::default_provider()).map_err(error)?;
+    let tls = ca_config(name.clone(), home.ca_sha256).client_config(provider()).map_err(error)?;
     let stream = if home.relay_off {
         let addresses: Vec<_> = tokio::net::lookup_host((server.host.as_str(), server.port))
             .await?
@@ -752,13 +788,25 @@ mod tests {
     #[tokio::test]
     async fn address_discovery_uses_the_bound_http_families() {
         let state = State::new(super::super::Server::new("localhost".into(), 443).unwrap(), None, false).unwrap();
+        let pin = state.addr.ca_sha256;
+        let mut state: State = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        issue_leaf(&mut state).unwrap();
         let (tls, _) = server_tls(&state).unwrap();
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = udp.local_addr().unwrap().port();
         drop(udp);
         let v4 = listener("127.0.0.1:0".parse().unwrap()).unwrap();
         let one = address_discovery(&tls, &[v4], port, false).unwrap();
-        assert_eq!(one[0].quic_addr(), Some(format!("127.0.0.1:{port}").parse().unwrap()));
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        assert_eq!(one[0].quic_addr(), Some(addr));
+        let mut client = ca_config(ServerName::from(addr.ip()), pin).client_config(provider()).unwrap();
+        client.alpn_protocols = vec![ALPN_QUIC_ADDR_DISC.to_vec()];
+        let client = noq::crypto::rustls::QuicClientConfig::try_from(client).unwrap();
+        let ep = noq::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let connecting = ep.connect_with(noq::ClientConfig::new(Arc::new(client)), addr, "127.0.0.1").unwrap();
+        let conn = tokio::time::timeout(QAD_ESTABLISH_TIMEOUT, connecting).await.unwrap().unwrap();
+        let data = conn.handshake_data().unwrap().downcast::<noq::crypto::rustls::HandshakeData>().unwrap();
+        assert_eq!(data.negotiated_key_exchange_group, Some(rustls::NamedGroup::X25519MLKEM768));
         drop(one);
 
         if let Ok(v6) = listener("[::1]:0".parse().unwrap()) {
@@ -773,6 +821,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn enrollment_negotiates_hybrid_and_limits_the_request_body() {
+        let running = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = running.local_addr().unwrap();
+        let state =
+            State::new(super::super::Server::new(addr.ip().to_string(), addr.port()).unwrap(), None, false).unwrap();
+        let (tls, _) = server_tls(&state).unwrap();
+        let home = state.addr.clone();
+        let shared = Arc::new(Shared::new(std::path::PathBuf::new(), state));
+        let relay = RelayService::new(
+            Handlers::default(),
+            Default::default(),
+            None,
+            iroh_relay::KeyCache::new(16),
+            shared.clone(),
+            Arc::new(Metrics::default()),
+        );
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = running.accept().await.unwrap();
+                let stream = acceptor(&tls).accept(stream).await.unwrap();
+                assert_eq!(
+                    stream.get_ref().1.negotiated_key_exchange_group().unwrap().name(),
+                    rustls::NamedGroup::X25519MLKEM768,
+                );
+                let service = hyper::service::service_fn(|request| {
+                    let (shared, relay) = (shared.clone(), relay.clone());
+                    async move {
+                        Ok::<_, Infallible>(
+                            dispatch(request, None, shared, relay, Arc::new(tokio::sync::Notify::new())).await,
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            }
+        });
+        // A JSON string is not an enrollment. At 4 KiB it reaches decoding, above it the body is rejected.
+        for (size, expected) in [(4096, StatusCode::FORBIDDEN), (4097, StatusCode::BAD_REQUEST)] {
+            let (status, _) = post(&home, JOIN_PATH, &"a".repeat(size - 2)).await.unwrap();
+            assert_eq!(status, expected);
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn the_pinned_ca_still_requires_the_correct_ip_san() {
         let running = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = running.local_addr().unwrap();
@@ -784,9 +879,7 @@ mod tests {
             assert!(acceptor(&tls).accept(stream).await.is_err());
         });
         let wrong: IpAddr = "127.0.0.3".parse().unwrap();
-        let config = ca_config(ServerName::from(wrong), state.addr.ca_sha256)
-            .client_config(iroh_relay::tls::default_provider())
-            .unwrap();
+        let config = ca_config(ServerName::from(wrong), state.addr.ca_sha256).client_config(provider()).unwrap();
         let stream = TcpStream::connect(addr).await.unwrap();
         let rejected = tokio_rustls::TlsConnector::from(Arc::new(config))
             .connect(ServerName::from(wrong), stream)
@@ -824,10 +917,14 @@ mod tests {
             }
         });
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        let cfg = ca_config(ServerName::from(ip), ca_sha).client_config(iroh_relay::tls::default_provider()).unwrap();
+        let cfg = ca_config(ServerName::from(ip), ca_sha).client_config(provider()).unwrap();
         let tcp = TcpStream::connect(addr).await.unwrap();
         let mut client =
             tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(ServerName::from(ip), tcp).await.unwrap();
+        assert_eq!(
+            client.get_ref().1.negotiated_key_exchange_group().unwrap().name(),
+            rustls::NamedGroup::X25519MLKEM768,
+        );
         client
             .write_all(
                 b"GET /relay HTTP/1.1\r\n\

@@ -1,14 +1,15 @@
 use super::book::{HomeAddr, Server};
-use iroh::endpoint::{BindError, BindOpts, Connection, QuicTransportConfig, presets};
+use iroh::endpoint::{BindError, BindOpts, ConnectError, ConnectingError, Connection, QuicTransportConfig, presets};
 use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, SecretKey, Watcher};
 use rustls::client::WebPkiServerVerifier;
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme, client::danger::*};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 pub(crate) const CORE_ALPN: &[u8] = b"herdr-core/0";
@@ -17,8 +18,57 @@ pub(crate) const HOME_ALPN: &[u8] = b"herdr-home/0";
 
 mod resolver;
 
+static PROVIDER: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = vec![aws_lc_rs::kx_group::X25519MLKEM768];
+    Arc::new(provider)
+});
+
+pub(super) fn provider() -> Arc<CryptoProvider> {
+    PROVIDER.clone()
+}
+
 pub(super) fn error(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
+}
+
+#[derive(Debug)]
+struct NeedsUpdate;
+
+impl std::fmt::Display for NeedsUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this Home or device needs an update")
+    }
+}
+
+impl std::error::Error for NeedsUpdate {}
+
+pub(super) fn needs_update(err: &io::Error) -> bool {
+    err.get_ref().is_some_and(|source| source.is::<NeedsUpdate>())
+}
+
+pub(super) fn connect_error(err: ConnectError) -> io::Error {
+    use noq::ConnectionError;
+    let quic = match &err {
+        ConnectError::Connection { source, .. }
+        | ConnectError::Connecting { source: ConnectingError::ConnectionError { source, .. }, .. } => Some(source),
+        _ => None,
+    };
+    let mismatch = match quic {
+        // The QUIC close preserves rustls's specific reason. The TLS alert alone is ambiguous.
+        Some(ConnectionError::ConnectionClosed(close)) => {
+            close.error_code == noq::TransportErrorCode::crypto(rustls::AlertDescription::HandshakeFailure.into())
+                && close.reason == "peer is incompatible: NoKxGroupsInCommon"
+        }
+        Some(ConnectionError::TransportError(err)) => err.crypto.as_ref().is_some_and(|source| {
+            matches!(
+                source.downcast_ref::<rustls::Error>(),
+                Some(rustls::Error::PeerIncompatible(rustls::PeerIncompatible::NoKxGroupsInCommon))
+            )
+        }),
+        _ => false,
+    };
+    if mismatch { io::Error::other(NeedsUpdate) } else { error(err) }
 }
 
 #[derive(Debug)]
@@ -28,7 +78,7 @@ struct PinnedCa {
     /// When set, verify the server's leaf certificate against this identity regardless of the
     /// dialed address (used for public Homes whose fallback `known` IPs are excluded from the cert).
     cert_name: Option<ServerName<'static>>,
-    provider: Arc<rustls::crypto::CryptoProvider>,
+    provider: Arc<CryptoProvider>,
 }
 
 impl ServerCertVerifier for PinnedCa {
@@ -128,6 +178,7 @@ pub(super) async fn endpoint(
     let mut reports = iroh::NetReportConfig::default();
     reports.captive_portal_check = false;
     let mut builder = Endpoint::builder(presets::Minimal)
+        .crypto_provider(provider())
         .secret_key(key)
         .alpns(alpns.iter().map(|alpn| alpn.to_vec()).collect())
         .transport_config(transport)
@@ -431,6 +482,40 @@ pub(super) fn log_paths(conn: Connection, peer: iroh::EndpointId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_classic_only_peer_cannot_connect_in_either_direction() {
+        let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let hybrid = endpoint(SecretKey::generate(), &[HOME_ALPN], None, &[bind]).await.unwrap();
+        let mut classic = rustls::crypto::aws_lc_rs::default_provider();
+        classic.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        let classic = Endpoint::builder(presets::Minimal)
+            .crypto_provider(Arc::new(classic))
+            .alpns(vec![HOME_ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr(bind)
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let addr = |ep: &Endpoint| EndpointAddr::new(ep.id()).with_ip_addr(ep.bound_sockets()[0]);
+        for (client, server) in [(&hybrid, &classic), (&classic, &hybrid)] {
+            let err = tokio::time::timeout(Duration::from_secs(5), async {
+                let dial = client.connect(addr(server), HOME_ALPN);
+                tokio::pin!(dial);
+                tokio::select! {
+                    biased;
+                    incoming = async { server.accept().await.unwrap().await } => incoming.unwrap_err(),
+                    result = &mut dial => panic!("dial completed before the server's rejection: {:?}", result.err()),
+                }
+            })
+            .await
+            .unwrap();
+            let err = connect_error(err.into());
+            assert!(needs_update(&err), "{err}");
+        }
+    }
 
     #[test]
     fn private_ip_classification_covers_lan_and_tailnet_and_excludes_public() {

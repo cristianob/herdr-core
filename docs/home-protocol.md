@@ -8,6 +8,12 @@ default with no address flags) run without a relay: clients reach Home control
 over UDP on its HTTPS port and connect directly to members over private (LAN
 and tailnet) addresses.
 
+Home requires TLS 1.3 with the `X25519MLKEM768` hybrid key exchange for
+enrollment, relay WebSockets, QUIC address discovery, and peer connections.
+New Homes use ML-DSA-65 for the CA and leaf certificates. The pinned CA stays
+the same across restarts and leaf renewals. Iroh endpoint IDs and membership
+signatures still use Ed25519.
+
 ## Enrollment
 
 An invitation is `herdr-home/0:` followed by unpadded base64url JSON. It has

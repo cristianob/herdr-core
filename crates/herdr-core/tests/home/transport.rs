@@ -1,6 +1,17 @@
 use crate::*;
 use tokio::io::AsyncBufReadExt;
 
+fn phone_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    std::sync::Arc::new(provider)
+}
+
+fn assert_hybrid(conn: &iroh::endpoint::Connection) {
+    let handshake = conn.handshake_data().unwrap().downcast::<noq::crypto::rustls::HandshakeData>().unwrap();
+    assert_eq!(handshake.negotiated_key_exchange_group, Some(rustls::NamedGroup::X25519MLKEM768));
+}
+
 #[test]
 fn cores_attach_from_cached_direct_hints_and_lose_access_on_removal() {
     let home = Home::new();
@@ -73,9 +84,19 @@ async fn coreless_client_attaches_over_the_relay_with_no_ip_transport() {
     use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, endpoint::presets};
 
     let home = Home::start("--host", "localhost");
+    let invite = home.invite();
+    let before = home.state();
+    home.0.json(&["home", "stop"]);
+    let mut expired = before.clone();
+    expired["leaf_expires_at"] = json!(0);
+    std::fs::write(home.0.root.join("state/herdr-home/test/home.json"), serde_json::to_vec(&expired).unwrap()).unwrap();
+    let (_, port) = before["addr"]["server"].as_str().unwrap().rsplit_once(':').unwrap();
+    home.0.json(&["home", "init", "--host", "localhost", "--port", port]);
+    let service = home.state();
+    assert_eq!(service["ca"], before["ca"]);
+    assert_ne!(service["cert"], before["cert"]);
     let server = enabled_session();
-    let server_key: EndpointId =
-        join(&server, &home.invite(), &["--name", "desk"])["key"].as_str().unwrap().parse().unwrap();
+    let server_key: EndpointId = join(&server, &invite, &["--name", "desk"])["key"].as_str().unwrap().parse().unwrap();
     let client = enabled_session();
     let joined = join_client(&client, &home.invite(), None);
     let state = |session: &Session, file: &str| -> Value {
@@ -87,11 +108,11 @@ async fn coreless_client_attaches_over_the_relay_with_no_ip_transport() {
         let book: Value = serde_json::from_str(cache["snapshot"]["book"]["payload"].as_str().unwrap()).unwrap();
         book["members"].get(joined["key"].as_str().unwrap()).is_some()
     });
-    let service = home.state();
     let key = SecretKey::from_bytes(&serde_json::from_value(local["key"].clone()).unwrap());
     let ca: Vec<u8> = serde_json::from_value(service["ca"].clone()).unwrap();
     let relay: RelayUrl = format!("https://{}", service["addr"]["server"].as_str().unwrap()).parse().unwrap();
     let endpoint = Endpoint::builder(presets::Minimal)
+        .crypto_provider(phone_provider())
         .secret_key(key)
         .clear_ip_transports()
         .relay_mode(RelayMode::Custom(RelayMap::from_iter([relay.clone()])))
@@ -103,6 +124,7 @@ async fn coreless_client_attaches_over_the_relay_with_no_ip_transport() {
     let test = async {
         let conn =
             endpoint.connect(EndpointAddr::new(server_key).with_relay_url(relay), b"herdr-core/0").await.unwrap();
+        assert_hybrid(&conn);
         let (mut tx, rx) = conn.open_bi().await.unwrap();
         let mut rx = tokio::io::BufReader::new(rx);
         tx.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"framed\":true}}\n")
@@ -179,10 +201,17 @@ async fn a_same_instance_can_replace_its_stream_and_then_its_connection() {
         .unwrap();
     let port = load(receiver, "state/herdr-core/test/home-udp.json")["v4"].as_u64().unwrap();
     let address = EndpointAddr::new(owner).with_ip_addr(format!("127.0.0.1:{port}").parse().unwrap());
-    let endpoint =
-        Endpoint::builder(presets::Minimal).secret_key(key).relay_mode(RelayMode::Disabled).bind().await.unwrap();
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .crypto_provider(phone_provider())
+        .secret_key(key)
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap();
     let dial = async || {
         let conn = endpoint.connect(address.clone(), b"herdr-core/1").await.unwrap();
+        assert_hybrid(&conn);
+        assert!(conn.paths().iter().any(|path| path.is_selected() && !path.is_relay()));
         let (mut tx, mut rx) = conn.open_bi().await.unwrap();
         tx.write_all(&[37; 32]).await.unwrap();
         tx.finish().unwrap();
@@ -286,6 +315,7 @@ async fn removing_a_member_closes_lines_even_while_it_is_dialing() {
     let address = EndpointAddr::new(desk_key).with_ip_addr(([127, 0, 0, 1], port).into());
     let secret = load(&client, "state/herdr-core/test/home-member.json")["key"].clone();
     let endpoint = Endpoint::builder(presets::Minimal)
+        .crypto_provider(phone_provider())
         .secret_key(SecretKey::from_bytes(&serde_json::from_value(secret).unwrap()))
         .relay_mode(RelayMode::Disabled)
         .bind()

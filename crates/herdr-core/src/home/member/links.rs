@@ -373,7 +373,7 @@ impl Home {
             }
             let conn = tokio::select! {
                 res = self.wait_for_shared_conn(key, None) => return res,
-                res = self.endpoint.connect(address.clone(), SHARED_CORE_ALPN) => res.map_err(error)?,
+                res = self.endpoint.connect(address.clone(), SHARED_CORE_ALPN) => res.map_err(net::connect_error)?,
             };
             if self.share(core, &conn, true).await? {
                 tokio::spawn(self.clone().serve_shared(core.clone(), conn.clone()));
