@@ -1,5 +1,5 @@
 use super::book::{self, Book, Hints, HomeAddr, Snapshot, clock};
-use super::net::{self, CORE_ALPN, HOME_ALPN, SHARED_CORE_ALPN, error};
+use super::net::{self, CORE_ALPN, EXEC_ALPN, HOME_ALPN, SHARED_CORE_ALPN, error};
 use super::removed_error;
 use super::service;
 use crate::machines::{Dialed, Machine};
@@ -21,8 +21,8 @@ mod store;
 #[cfg(test)]
 mod tests;
 pub(crate) use links::Peer;
+pub(super) use store::{HomeHost, cached_revision, core_info, designate, has_key, home_host_info, join, join_client};
 use store::{Local, Ports, join_lock, load_hints, merge_hints, record_removed_keys, save_hints, try_persist_local};
-pub(super) use store::{cached_revision, core_info, designate, has_key, home_host_info, join, join_client};
 
 const TARGET: &str = "home:";
 
@@ -247,6 +247,10 @@ impl Home {
 
     async fn accept(self: Arc<Self>, core: Arc<Core>) {
         while let Some(incoming) = self.endpoint.accept().await {
+            if !net::allows_incoming(&self.addr, &incoming.remote_addr()) {
+                incoming.ignore();
+                continue;
+            }
             let (home, core) = (self.clone(), core.clone());
             tokio::spawn(async move {
                 let Ok(conn) = incoming.await else { return };
@@ -449,7 +453,7 @@ impl Home {
                 return Err(unavailable(e.to_string()));
             }
             Err(_) if !relay_off => return Err(unavailable("no answer within 10 s".into())),
-            _ => return Err(RpcError::new("unreachable", tailscale_unreachable(&m.name, &hints), "hc machine ls")),
+            _ => return Err(RpcError::new("unreachable", private_unreachable(&m.name, &hints), "hc machine ls")),
         };
         let peer = self.keep(conn, true).map_err(|e| unavailable(e.to_string()))?;
         let peer_err = |e: &dyn std::fmt::Display| {
@@ -494,6 +498,104 @@ impl Home {
                 }
             }
         }
+    }
+
+    /// Runs one `machine.exec` call directly against a Home member identified by its
+    /// authenticated key (used for Home management when an SSH entry shadows the Home host).
+    pub(crate) async fn exec_member(self: &Arc<Self>, key: EndpointId, argv: Vec<String>) -> Result<Value, RpcError> {
+        let (expected_core_id, member_name, addr, relay_off, hints) = {
+            let view = self.lock_view();
+            let me = self.endpoint.id();
+            if !view.trusts(me, key, true) {
+                return Err(RpcError::new("denied", "this device cannot reach the Home host over Home", ""));
+            }
+            let Some(member) = view.book.members.get(&key) else {
+                return Err(RpcError::new("denied", "Home host member not found in book", ""));
+            };
+            let Some(info) = &member.core else {
+                return Err(RpcError::new("unavailable", "Home host member has no core", ""));
+            };
+            let home = view.book.home.as_ref().filter(|home| home.same_transport(&self.addr)).unwrap_or(&self.addr);
+            let mut addr = EndpointAddr::new(key);
+            if !home.relay_off {
+                for server in home.servers() {
+                    addr = addr.with_relay_url(
+                        server.relay_url().map_err(|e| RpcError::new("unreachable", e.to_string(), ""))?,
+                    );
+                }
+            }
+            let mut hints = Vec::new();
+            if let Some(peer_hints) = view.hints.get(&key) {
+                for hint in peer_hints.iter().filter(|hint| home.valid_hint(**hint)) {
+                    addr = addr.with_ip_addr(*hint);
+                    hints.push(*hint);
+                }
+            }
+            (info.id.clone(), member.name.clone(), addr, home.relay_off, hints)
+        };
+        let unavailable =
+            |why: String| RpcError::new("unreachable", format!("cannot reach {member_name}: {why}"), "hc home status");
+        let conn = match tokio::time::timeout(Duration::from_secs(10), self.endpoint.connect(addr, EXEC_ALPN)).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(e)) if !relay_off => return Err(unavailable(e.to_string())),
+            Err(_) if !relay_off => return Err(unavailable("no answer within 10 s".into())),
+            _ => return Err(RpcError::new("unreachable", private_unreachable(&member_name, &hints), "hc home status")),
+        };
+        let run = async {
+            let (mut tx, rx) = conn.open_bi().await.map_err(|e| unavailable(e.to_string()))?;
+            let hello = json!({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {"framed": true, "generation": crate::api::GENERATION}});
+            tx.write_all(format!("{hello}\n").as_bytes()).await.map_err(|e| unavailable(e.to_string()))?;
+            let mut reader = BufReader::new(rx);
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(5), (&mut reader).take(65_536).read_line(&mut line))
+                .await
+                .map_err(|_| unavailable("no hello within 5 s".into()))?
+                .map_err(|e| {
+                    links::close_reason_text(&conn)
+                        .map(|reason| RpcError::new("denied", reason, ""))
+                        .unwrap_or_else(|| unavailable(e.to_string()))
+                })?;
+            if line.is_empty()
+                && let Some(reason) = links::close_reason_text(&conn)
+            {
+                return Err(RpcError::new("denied", reason, ""));
+            }
+            let reply: Value = serde_json::from_str(&line).map_err(|e| unavailable(e.to_string()))?;
+            if let Some(e) = reply.get("error") {
+                return Err(RpcError::from_json(e));
+            }
+            if reply["result"]["core"]["id"] != expected_core_id || reply["result"]["framed"] != true {
+                return Err(unavailable("Home peer identity or protocol changed".into()));
+            }
+            let req = json!({"jsonrpc": "2.0", "id": 2, "method": "machine.exec", "params": {"argv": argv}});
+            tx.write_all(&crate::wire::encode(0, crate::wire::DATA, req.to_string().as_bytes()))
+                .await
+                .map_err(|e| unavailable(e.to_string()))?;
+            tokio::time::timeout(Duration::from_secs(65), async {
+                loop {
+                    let Some((stream, kind, payload)) =
+                        crate::wire::read_frame(&mut reader).await.map_err(|e| unavailable(e.to_string()))?
+                    else {
+                        return Err(unavailable("Home peer closed the stream".into()));
+                    };
+                    if stream == 0
+                        && kind == crate::wire::DATA
+                        && let Ok(msg) = serde_json::from_slice::<Value>(&payload)
+                        && msg["id"] == 2
+                    {
+                        return match msg.get("error") {
+                            Some(e) => Err(RpcError::from_json(e)),
+                            None => Ok(msg["result"].clone()),
+                        };
+                    }
+                }
+            })
+            .await
+            .map_err(|_| unavailable("Home command timed out".into()))?
+        }
+        .await;
+        conn.close(0u32.into(), b"done");
+        run
     }
 }
 
@@ -869,7 +971,7 @@ async fn run(
         Ok(blocked) => blocked,
         Err(e) => bail_perm!(e),
     };
-    let alpns = &[CORE_ALPN, SHARED_CORE_ALPN];
+    let alpns = &[CORE_ALPN, SHARED_CORE_ALPN, EXEC_ALPN];
     let endpoint = match net::endpoint(key.clone(), alpns, Some(&local.home), &binds).await {
         Ok(ep) => ep,
         Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
@@ -955,14 +1057,20 @@ async fn run(
     }
 }
 
-fn tailscale_unreachable(name: &str, hints: &[SocketAddr]) -> String {
+fn private_unreachable(name: &str, hints: &[SocketAddr]) -> String {
     if let Some(addr) = hints.iter().find(|h| h.is_ipv4()).or_else(|| hints.first()) {
-        format!(
-            "{name} doesn't answer over Tailscale ({addr}). If this machine can't ping it either, your tailnet's access rules probably block this direction; {name} connecting here still works both ways."
-        )
+        if net::tailnet(addr.ip()) {
+            format!(
+                "{name} doesn't answer over Tailscale ({addr}). If this machine can't ping it either, your tailnet's access rules probably block this direction; {name} connecting here still works both ways."
+            )
+        } else {
+            format!(
+                "{name} doesn't answer over the private network ({addr}). Check that both machines are on the same network or tailnet; {name} connecting here still works both ways."
+            )
+        }
     } else {
         format!(
-            "{name} has no Tailscale address yet. Once it connects to the Home or connects here, it works both ways."
+            "{name} has no private-network address yet. Once it connects to the Home or connects here, it works both ways."
         )
     }
 }

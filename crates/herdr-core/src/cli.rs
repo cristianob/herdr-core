@@ -135,6 +135,12 @@ enum Cmd {
 
 const HELP: &str = include_str!("help.txt");
 const SKILL: &str = include_str!("SKILL.md");
+const HOME_SKILL: &str = "\n## Home sandboxes\n\n\
+On a Home machine with outbound off (the default for `--temp` sandboxes), \
+helpers cannot open, read, get, wait on, or control terminals elsewhere. \
+They can only report back with `hc send <parent>` to the parent terminal \
+that started work on that machine (`--force` is refused; `--wait` and \
+ordinary send's blocked-dialog rule still apply), plus automatic child notes.\n";
 
 /// Every command a person or agent can type (for checking the help names them all).
 pub fn command_names() -> Vec<String> {
@@ -168,6 +174,11 @@ pub fn main() -> i32 {
         }
         [Some("--skill")] => {
             print!("{SKILL}");
+            if crate::config::load(&crate::paths::config_path(crate::platform::data_dirs().1))
+                .is_ok_and(|config| config.experimental.home)
+            {
+                print!("{HOME_SKILL}");
+            }
             return 0;
         }
         [Some("--licenses")] => {

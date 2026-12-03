@@ -209,6 +209,13 @@ methods! { Ctx<'_>;
         errors [];
 }
 
+pub async fn dispatch(ctx: Ctx<'_>, method: &str, params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
+    if method.starts_with("home.") {
+        crate::home::require_enabled(ctx.home_enrollment.is_some())?;
+    }
+    dispatch_table(ctx, method, params).await
+}
+
 fn version() -> String {
     env!("CARGO_PKG_VERSION").into()
 }

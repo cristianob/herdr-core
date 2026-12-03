@@ -445,42 +445,47 @@ fn init(
     let _init = lock_file(location.state.join("init.lock"))?;
     let rt = runtime()?;
     let public_arg = host.or_else(|| ip.map(|ip| ip.to_string()));
-    let (mut state, server, qad_port, relay_off, fresh) = match std::fs::read(file) {
+    let pick_private = || {
+        rt.block_on(net::private_ips())
+            .into_iter()
+            .next()
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+            .to_string()
+    };
+    let (mut state, server, relay_off, fresh) = match std::fs::read(file) {
         Ok(bytes) => {
             let saved = serde_json::from_slice::<State>(&bytes)?;
-            let req_relay_off = if public_arg.is_some() { false } else { saved.addr.relay_off };
-            let req_host = public_arg.unwrap_or_else(|| saved.addr.server.host.clone());
-            let req_port =
-                port.unwrap_or(if saved.addr.relay_off && !req_relay_off { 443 } else { saved.addr.server.port });
+            let (req_host, req_port, req_relay_off) = match public_arg {
+                Some(host) => {
+                    (host, port.unwrap_or(if saved.addr.relay_off { 443 } else { saved.addr.server.port }), false)
+                }
+                None if saved.addr.relay_off => {
+                    (saved.addr.server.host.clone(), port.unwrap_or(saved.addr.server.port), true)
+                }
+                None => (pick_private(), port.unwrap_or(DEFAULT_PRIVATE_PORT), true),
+            };
             let req_server = Server::new(req_host, req_port)?;
-            let req_qad = default_qad(&req_server, req_relay_off);
-            (saved, req_server, req_qad, req_relay_off, false)
+            (saved, req_server, req_relay_off, false)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let (server, relay_off) = match public_arg {
                 Some(host) => (Server::new(host, port.unwrap_or(443))?, false),
-                None => {
-                    let chosen = rt
-                        .block_on(net::private_ips())
-                        .into_iter()
-                        .next()
-                        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-                    (Server::new(chosen.to_string(), port.unwrap_or(DEFAULT_PRIVATE_PORT))?, true)
-                }
+                None => (Server::new(pick_private(), port.unwrap_or(DEFAULT_PRIVATE_PORT))?, true),
             };
             let qad_port = default_qad(&server, relay_off);
             let fresh = State::new(server.clone(), qad_port, relay_off)?;
-            (fresh, server, qad_port, relay_off, true)
+            (fresh, server, relay_off, true)
         }
         Err(e) => return Err(e),
     };
     let moved = !fresh && (state.addr.server != server || state.addr.relay_off != relay_off);
+    let qad_port = if !fresh && !moved { state.addr.qad } else { default_qad(&server, relay_off) };
     if let Ok(status) = manage(location, json!({"method": "status"})) {
-        if moved {
-            return Err(error("stop the Home before changing its address"));
-        }
         if let Some(waiting) = status["waiting"].as_str() {
             return Err(error(format!("Home is running but {waiting}")));
+        }
+        if moved {
+            return Err(error("stop the Home before changing its address"));
         }
     } else {
         let _running = lock_file(location.state.join("home.lock"))?;
@@ -756,10 +761,15 @@ async fn serve(location: Location, startup_failure: &Path) -> io::Result<()> {
             });
             let mut hint_tick = tokio::time::interval(HINT_FLUSH_INTERVAL);
             hint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut http_turn = 0usize;
             let outcome = loop {
                 tokio::select! {
                     connection = endpoint.accept(), if tasks.len() < MAX_CONTROL_TASKS => {
                         let Some(connection) = connection else { break Err(error("Home endpoint closed")); };
+                        if !net::allows_incoming(&addr, &connection.remote_addr()) {
+                            connection.ignore();
+                            continue;
+                        }
                         let shared = shared.clone();
                         tasks.spawn(async move {
                             if let Ok(conn) = connection.await {
@@ -775,8 +785,12 @@ async fn serve(location: Location, startup_failure: &Path) -> io::Result<()> {
                     _ = async { accept_delay.as_mut().unwrap().await }, if accept_delay.is_some() => {
                         accept_delay = None;
                     }
-                    result = https::accept(&http), if accept_delay.is_none() && https_tasks.len() < https::MAX_HTTPS_TASKS => match result {
+                    result = https::accept(&http, &mut http_turn), if accept_delay.is_none() && https_tasks.len() < https::MAX_HTTPS_TASKS => match result {
                         Ok((stream, peer_ip)) => {
+                            if !stream.peer_addr().ok().is_some_and(|peer| addr.allows_ip(peer.ip())) {
+                                drop(stream);
+                                continue;
+                            }
                             if let Some(guard) = conn_limit.try_acquire(peer_ip) {
                                 https_tasks.spawn(https::connection(
                                     stream,
@@ -906,20 +920,21 @@ pub(crate) fn restart_with(exe: &Path) -> io::Result<()> {
     let was_waiting = manage(&location, json!({"method": "status"})).ok().is_some_and(|v| v["waiting"].is_string());
     // Keep any installed auto-start unit/LaunchAgent/Run entry enabled while swapping binaries.
     let _ = stop_process(&location)?;
-    if was_waiting {
-        let log = location.state.join("home.log");
-        if !platform::install_home_service(exe, &location.session, &log)? {
-            spawn_home(exe, &location, &log, None)?;
-        }
-        return crate::client::wait_for_startup(&location.socket, "Home", || None).map(|_| ()).map_err(error);
+    let log = location.state.join("home.log");
+    let startup_failure = location.state.join("start-error");
+    let _ = std::fs::remove_file(&startup_failure);
+    let failure_path = (!was_waiting).then_some(startup_failure.as_path());
+    if !platform::install_home_service(exe, &location.session, &log)? {
+        spawn_home(exe, &location, &log, failure_path)?;
     }
-    let out = std::process::Command::new(exe).args(["home", "init"]).stdin(std::process::Stdio::null()).output()?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(error(if stderr.is_empty() { format!("hc home init exited with {}", out.status) } else { stderr }))
+    crate::client::wait_for_startup(&location.socket, "Home", || {
+        failure_path.and_then(|path| std::fs::read_to_string(path).ok())
+    })
+    .map_err(error)?;
+    if !was_waiting {
+        confirm_listening(&location, &startup_failure, &log)?;
     }
+    Ok(())
 }
 
 fn read_tty_invite(mut reader: impl io::BufRead) -> io::Result<Invite> {
@@ -980,6 +995,8 @@ pub fn join(paths: &Paths, mut args: Join) -> io::Result<Value> {
 
 #[doc(hidden)]
 pub fn join_client(paths: &Paths, invite: &str, name: Option<&str>) -> io::Result<Value> {
+    let config = crate::config::load(&paths.config).map_err(|e| error(e.message))?;
+    super::require_enabled(config.experimental.home).map_err(|e| error(e.message))?;
     let invite = Invite::decode(invite)?;
     super::member::join_client(paths, name.map(str::to_owned), invite)
 }

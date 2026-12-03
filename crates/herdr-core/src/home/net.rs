@@ -13,6 +13,7 @@ use std::time::Duration;
 
 pub(crate) const CORE_ALPN: &[u8] = b"herdr-core/0";
 pub(crate) const SHARED_CORE_ALPN: &[u8] = b"herdr-core/1";
+pub(crate) const EXEC_ALPN: &[u8] = b"herdr-home-exec/0";
 pub(crate) const HOME_ALPN: &[u8] = b"herdr-home/0";
 
 mod resolver;
@@ -150,18 +151,53 @@ pub(super) async fn endpoint(
     let v4 = binds.iter().any(SocketAddr::is_ipv4);
     let first_v4 = binds.iter().position(SocketAddr::is_ipv4);
     let first_v6 = binds.iter().position(SocketAddr::is_ipv6);
+    let prefixes = if binds.iter().any(|b| !b.ip().is_unspecified() && !b.ip().is_loopback()) {
+        interface_prefixes().await
+    } else {
+        std::collections::HashMap::new()
+    };
     // Register non-default binds before the default per family: iroh rejects any
     // bind added after a default route of the same family.
     for (idx, bind) in binds.iter().enumerate().rev() {
         let optional_ipv6 = v4 && bind.is_ipv6();
         let default_route = Some(idx) == if bind.is_ipv4() { first_v4 } else { first_v6 };
-        let opts = BindOpts::default().set_is_required(!optional_ipv6).set_is_default_route(default_route);
+        let prefix = route_prefix(bind.ip(), prefixes.get(&bind.ip().to_canonical()).copied());
+        let opts = BindOpts::default()
+            .set_prefix_len(prefix)
+            .set_is_required(!optional_ipv6)
+            .set_is_default_route(default_route);
         builder = builder.bind_addr_with_opts(*bind, opts).map_err(error)?;
     }
     builder.bind().await.map_err(|err| match err {
         BindError::Sockets { source, .. } => source,
         other => error(other),
     })
+}
+
+pub(super) fn allows_incoming(home: &HomeAddr, addr: &iroh::endpoint::IncomingAddr) -> bool {
+    if !home.relay_off {
+        return true;
+    }
+    match addr {
+        iroh::endpoint::IncomingAddr::Ip(sock) => home.allows_ip(sock.ip()),
+        _ => false,
+    }
+}
+
+fn route_prefix(ip: IpAddr, iface_prefix: Option<u8>) -> u8 {
+    let ip = ip.to_canonical();
+    if ip.is_unspecified() || ip.is_loopback() {
+        0
+    } else if tailnet(ip) {
+        if ip.is_ipv4() { 10 } else { 48 }
+    } else {
+        iface_prefix.unwrap_or(0)
+    }
+}
+
+async fn interface_prefixes() -> std::collections::HashMap<IpAddr, u8> {
+    let state = netwatch::interfaces::State::new().await;
+    host_interface_nets(&state).map(|(ip, prefix)| (ip.to_canonical(), prefix)).collect()
 }
 
 pub(super) fn tailnet(ip: IpAddr) -> bool {
@@ -194,14 +230,23 @@ fn interface_ips(state: &netwatch::interfaces::State) -> impl Iterator<Item = Ip
     state.interfaces.values().filter(|iface| iface.is_up()).flat_map(|iface| iface.addrs().map(|net| net.addr()))
 }
 
-fn host_interface_ips(state: &netwatch::interfaces::State) -> impl Iterator<Item = IpAddr> + '_ {
+fn host_interface_nets(state: &netwatch::interfaces::State) -> impl Iterator<Item = (IpAddr, u8)> + '_ {
     state
         .interfaces
         .iter()
         .filter(|(name, iface)| {
             iface.is_up() && !["docker", "br-", "veth"].iter().any(|prefix| name.starts_with(prefix))
         })
-        .flat_map(|(_, iface)| iface.addrs().map(|net| net.addr()))
+        .flat_map(|(_, iface)| {
+            iface.addrs().map(|net| match net {
+                netwatch::interfaces::IpNet::V4(v4) => (IpAddr::V4(v4.addr()), v4.prefix_len()),
+                netwatch::interfaces::IpNet::V6 { net, .. } => (IpAddr::V6(net.addr()), net.prefix_len()),
+            })
+        })
+}
+
+fn host_interface_ips(state: &netwatch::interfaces::State) -> impl Iterator<Item = IpAddr> + '_ {
+    host_interface_nets(state).map(|(ip, _)| ip)
 }
 
 fn rank_private_ip(ip: IpAddr) -> (u8, IpAddr) {
@@ -245,8 +290,22 @@ pub(super) async fn known_servers(primary: &Server, relay_off: bool) -> Vec<Serv
 
 /// Bind addresses for the Home service itself. Private Homes bind only this
 /// machine's private (LAN and tailnet) addresses (or loopback when offline);
-/// public Homes bind all interfaces.
+/// public Homes with a locally assigned `--ip` bind only that IP plus loopback
+/// for the Home's own relay client; other public Homes bind all interfaces.
 pub(super) async fn binds_for_home(home: &HomeAddr, v4: u16, v6: u16) -> io::Result<Vec<SocketAddr>> {
+    if !home.relay_off
+        && !home.loopback()
+        && let Ok(ip) = home.server.host.parse::<IpAddr>()
+    {
+        let ip = ip.to_canonical();
+        if !ip.is_unspecified() && !ip.is_loopback() {
+            let state = netwatch::interfaces::State::new().await;
+            if host_interface_ips(&state).any(|assigned| assigned.to_canonical() == ip) {
+                let port = if ip.is_ipv4() { v4 } else { v6 };
+                return Ok(vec![SocketAddr::new(ip, port), SocketAddr::new(Ipv4Addr::LOCALHOST.into(), v4)]);
+            }
+        }
+    }
     binds(home, v4, v6).await
 }
 
@@ -396,5 +455,54 @@ mod tests {
                 "fd12::1".parse::<IpAddr>().unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn route_prefix_uses_tailnet_range_and_lan_subnet() {
+        assert_eq!(route_prefix("100.87.26.114".parse().unwrap(), Some(32)), 10);
+        assert_eq!(route_prefix("fd7a:115c:a1e0::1".parse().unwrap(), Some(128)), 48);
+        assert_eq!(route_prefix("192.168.1.233".parse().unwrap(), Some(24)), 24);
+        assert_eq!(route_prefix("127.0.0.1".parse().unwrap(), Some(8)), 0);
+        assert_eq!(route_prefix("0.0.0.0".parse().unwrap(), Some(0)), 0);
+    }
+
+    #[test]
+    fn private_home_rejects_public_and_relayed_incoming_addrs() {
+        let priv_home = HomeAddr {
+            key: SecretKey::generate().public(),
+            ca_sha256: [0; 32],
+            server: Server::new("192.168.1.10".into(), 7501).unwrap(),
+            known: Vec::new(),
+            qad: None,
+            relay_off: true,
+        };
+        assert!(allows_incoming(&priv_home, &iroh::endpoint::IncomingAddr::Ip("192.168.1.20:1234".parse().unwrap())));
+        assert!(allows_incoming(&priv_home, &iroh::endpoint::IncomingAddr::Ip("100.65.0.2:1234".parse().unwrap())));
+        assert!(allows_incoming(&priv_home, &iroh::endpoint::IncomingAddr::Ip("127.0.0.1:1234".parse().unwrap())));
+        assert!(!allows_incoming(&priv_home, &iroh::endpoint::IncomingAddr::Ip("203.0.113.5:1234".parse().unwrap())));
+        assert!(!allows_incoming(&priv_home, &iroh::endpoint::IncomingAddr::Ip("[2001:db8::1]:1234".parse().unwrap())));
+        assert!(!allows_incoming(
+            &priv_home,
+            &iroh::endpoint::IncomingAddr::Relay {
+                url: "https://127.0.0.1:443".parse().unwrap(),
+                endpoint_id: SecretKey::generate().public(),
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn public_home_with_locally_assigned_ip_binds_only_that_ip_plus_loopback() {
+        let Some(local_ip) = private_ips().await.into_iter().next() else { return };
+        let home = HomeAddr {
+            key: SecretKey::generate().public(),
+            ca_sha256: [0; 32],
+            server: Server::new(local_ip.to_string(), 8443).unwrap(),
+            known: Vec::new(),
+            qad: Some(8443),
+            relay_off: false,
+        };
+        let binds = binds_for_home(&home, 8443, 8443).await.unwrap();
+        assert_eq!(binds, vec![SocketAddr::new(local_ip, 8443), SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8443)]);
+        assert!(!binds.iter().any(|b| b.ip().is_unspecified()));
     }
 }

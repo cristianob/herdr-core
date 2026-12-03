@@ -3,13 +3,17 @@ use super::*;
 use crate::home::book::Member;
 
 #[test]
-fn tailscale_unreachable_explains_tailnet_direction_and_prefers_v4_hint() {
-    let hints = vec!["[fd7a:115c:a1e0::1]:55624".parse().unwrap(), "100.65.168.11:55624".parse().unwrap()];
-    let msg = tailscale_unreachable("mac", &hints);
+fn private_unreachable_distinguishes_tailnet_lan_and_empty_hints() {
+    let tail = vec!["[fd7a:115c:a1e0::1]:55624".parse().unwrap(), "100.65.168.11:55624".parse().unwrap()];
+    let msg = private_unreachable("mac", &tail);
     assert!(msg.contains("mac doesn't answer over Tailscale (100.65.168.11:55624)"));
     assert!(msg.contains("tailnet's access rules") && msg.contains("mac connecting here still works both ways"));
-    let empty = tailscale_unreachable("mac", &[]);
-    assert!(empty.contains("mac has no Tailscale address yet"));
+    let lan = vec!["192.168.1.50:55624".parse().unwrap()];
+    let lan_msg = private_unreachable("mac", &lan);
+    assert!(lan_msg.contains("mac doesn't answer over the private network (192.168.1.50:55624)"));
+    assert!(!lan_msg.contains("tailnet's access rules"));
+    let empty = private_unreachable("mac", &[]);
+    assert!(empty.contains("mac has no private-network address yet"));
 }
 
 #[tokio::test]

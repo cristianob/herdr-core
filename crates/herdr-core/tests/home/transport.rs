@@ -343,7 +343,7 @@ fn relay_off_unreachable_message_and_instant_inbound_shared_connection() {
     desk.json(&["server", "restart"]);
     eventually(Duration::from_secs(5), || {
         let m = machine(&desk, "mac");
-        m["state"] == "unreachable" && m["why"].as_str().is_some_and(|w| w.contains("Tailscale"))
+        m["state"] == "unreachable" && m["why"].as_str().is_some_and(|w| w.contains("private-network"))
     });
     // Let desk advance past its initial short backoffs into a multi-second backoff sleep.
     std::thread::sleep(Duration::from_secs(2));

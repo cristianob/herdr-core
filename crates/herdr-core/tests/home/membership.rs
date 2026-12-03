@@ -171,7 +171,7 @@ fn leaving_and_rejoining_the_same_home_uses_signed_self_removal() {
     assert_eq!(offline_leave["left"], true);
     assert_eq!(offline_leave["home_notified"], false);
     assert_eq!(offline_leave["name"], "boat");
-    home.0.json(&["home", "init"]);
+    home.0.json(&["home", "init", "--ip", "127.0.0.1"]);
     let blocked_rejoin = boat.hc_input(&["--json", "join", "--name", "boat"], home.invite().as_bytes());
     assert!(!blocked_rejoin.status.success());
     let err: Value = serde_json::from_slice(&blocked_rejoin.stderr).unwrap();
@@ -663,6 +663,30 @@ fn home_add_enrolls_over_ssh_locally_and_from_remote_device_without_token_in_arg
     // Outbound-off sandbox (`box2`) cannot manage Home remotely.
     assert!(!box2.hc(&["--json", "home", "ls"]).status.success(), "outbound-off member must not manage Home");
     assert!(!box2.hc(&["--json", "home", "invite"]).status.success());
+
+    // 6. SSH shadowing the Home host keeps SSH precedence while managing verbs still route
+    // to the Home host by its authenticated Home key (and respect live Home access changes).
+    let shadowed = enabled_session();
+    let (_, home_ssh) = common::fake_ssh(&shadowed, &[("ssh-home", &home.0)]);
+    let via_home = format!("{home_ssh} ssh-home");
+    shadowed.json(&["machine", "add", "--via", &via_home, "--name", "ssh-home"]);
+    eventually(Duration::from_secs(5), || machine(&shadowed, "ssh-home")["state"] == "connected");
+    join(&shadowed, &home.invite(), &["--name", "shadowed"]);
+    eventually(Duration::from_secs(8), || {
+        shadowed.json(&["home", "status"])["control"] == "connected"
+            && machine(&shadowed, "ssh-home")["shadows_home"].is_string()
+    });
+    let shadowed_ls = shadowed.json(&["home", "ls"]);
+    assert!(shadowed_ls["members"].as_array().is_some_and(|m| !m.is_empty()), "{shadowed_ls}");
+    let shadowed_inv = shadowed.json(&["home", "invite"]);
+    assert!(shadowed_inv["token"].as_str().unwrap().starts_with("herdr-home/0:"), "{shadowed_inv}");
+    let shadowed_access = shadowed.json(&["home", "access", "box1", "--outbound", "off"]);
+    assert_eq!(shadowed_access["policy"]["outbound_off"], true, "{shadowed_access}");
+    // Revoking Home access to the Home host denies managing verbs even though SSH stays connected.
+    let host_key = home.0.json(&["home", "status"])["key"].as_str().unwrap().to_owned();
+    home.0.json(&["home", "access", &host_key, "--inbound", "nobody"]);
+    eventually(Duration::from_secs(6), || !shadowed.hc(&["--json", "home", "ls"]).status.success());
+    assert_eq!(machine(&shadowed, "ssh-home")["state"], "connected");
 }
 
 #[test]

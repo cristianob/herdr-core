@@ -387,7 +387,7 @@ fn disable_launchagent(session: &str) {
 #[cfg(any(test, windows))]
 fn windows_run_command(exe: &Path) -> io::Result<String> {
     let exe_str = exe.to_str().ok_or_else(|| io::Error::other("executable path is not UTF-8"))?;
-    Ok(format!("\"{}\" home init", exe_str.replace('"', "")))
+    Ok(format!("\"{}\" home serve", exe_str.replace('"', "")))
 }
 
 #[cfg(windows)]
@@ -498,8 +498,8 @@ mod tests {
     }
 
     #[test]
-    fn windows_run_command_quotes_executable_for_home_init() {
+    fn windows_run_command_quotes_executable_for_home_serve() {
         let cmd = windows_run_command(Path::new(r"C:\Program Files\Herdr\herdr-core.exe")).unwrap();
-        assert_eq!(cmd, r#""C:\Program Files\Herdr\herdr-core.exe" home init"#);
+        assert_eq!(cmd, r#""C:\Program Files\Herdr\herdr-core.exe" home serve"#);
     }
 }

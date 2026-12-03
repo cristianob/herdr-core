@@ -1,5 +1,5 @@
 use super::{Home, View, allowed};
-use crate::home::net::{self, CORE_ALPN, SHARED_CORE_ALPN, error};
+use crate::home::net::{self, CORE_ALPN, EXEC_ALPN, SHARED_CORE_ALPN, error};
 use crate::runtime::Core;
 use iroh::endpoint::{Connection, WeakConnectionHandle};
 use iroh::{EndpointAddr, EndpointId};
@@ -103,7 +103,7 @@ impl Peer {
 
     pub fn finish(&self) {
         self.ended.send_replace(true);
-        if self.conn.alpn() == CORE_ALPN {
+        if self.conn.alpn() != SHARED_CORE_ALPN {
             self.conn.close(0u32.into(), b"Home line closed");
         }
     }
@@ -226,7 +226,7 @@ impl Home {
             return Err(error("Home cores use the shared protocol"));
         }
         if !view.trusts(self.endpoint.id(), conn.remote_id(), outgoing) {
-            if conn.alpn() == CORE_ALPN {
+            if conn.alpn() != SHARED_CORE_ALPN {
                 conn.close(2u32.into(), b"Home access ended");
             }
             return Err(error("Home access denied"));
@@ -420,7 +420,8 @@ impl Home {
     ) {
         let member = self.lock_view().book.members.get(&peer.conn.remote_id()).cloned();
         if let Some(member) = member {
-            let _ = crate::server::serve_home_peer(core.clone(), peer, member.core.as_ref(), rx, tx).await;
+            let identity = (peer.conn.alpn() != EXEC_ALPN).then_some(member.core.as_ref()).flatten();
+            let _ = crate::server::serve_home_peer(core.clone(), peer, identity, rx, tx).await;
         }
     }
 }

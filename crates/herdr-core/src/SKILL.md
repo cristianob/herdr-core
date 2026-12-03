@@ -194,11 +194,7 @@ a core sending the whole file to a relay applies its machine timeout to that cal
 ## Other machines and files
 
 Your harness's own file tools touch only the machine you run on. Use hc for
-remote files and commands. On a Home machine with outbound off (the default for
-`--temp` sandboxes), helpers cannot open, read, get, wait on, or control
-terminals elsewhere. They can only report back with `hc send <parent>` to the
-parent terminal that started work on that machine (`--force` is refused;
-ordinary send's blocked-dialog rule still applies), plus automatic child notes.
+remote files and commands.
 On Linux with systemd, hc tries to enable lingering.
 If denied and logind has a finite stop delay, machine add warns and machine ls
 marks `! stops at logout`: programs end when the account's last login closes.

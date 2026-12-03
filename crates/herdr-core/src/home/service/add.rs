@@ -37,9 +37,30 @@ enum RemoteShell {
     Windows,
 }
 
+enum HostRoute {
+    Machine(String),
+    HomeKey { label: String, key: String },
+}
+
+impl HostRoute {
+    fn label(&self) -> &str {
+        match self {
+            Self::Machine(name) => name,
+            Self::HomeKey { label, .. } => label,
+        }
+    }
+
+    fn exec(&self, stream: &crate::platform::Stream, argv: Vec<String>) -> Result<Value, crate::rpc::RpcError> {
+        match self {
+            Self::Machine(name) => crate::client::call(stream, "machine.exec", json!({"on": name, "argv": argv})),
+            Self::HomeKey { key, .. } => crate::client::call(stream, "home.exec", json!({"key": key, "argv": argv})),
+        }
+    }
+}
+
 enum HomeControl {
     Local,
-    Remote { host_machine: String, expected_home: book::HomeAddr, shell: RemoteShell },
+    Remote { route: HostRoute, expected_home: book::HomeAddr, shell: RemoteShell },
 }
 
 fn at_terminal() -> bool {
@@ -55,37 +76,37 @@ fn format_remote_err(target: &str, err: crate::rpc::RpcError) -> io::Error {
     if err.hint.trim().is_empty() { error(msg) } else { error(format!("{msg} ({})", err.hint.trim())) }
 }
 
+fn host_route(stream: &crate::platform::Stream, host: &super::super::member::HomeHost) -> io::Result<HostRoute> {
+    let listed = crate::client::call(stream, "machine.list", json!({})).map_err(|e| error(e.message))?;
+    let expected_target = format!("home:{}", host.host_key);
+    if let Some(name) = listed["machines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| {
+            m["home"] == true
+                && m["id"].as_str() == Some(host.host_core_id.as_str())
+                && m["target"].as_str() == Some(expected_target.as_str())
+        })
+        .and_then(|m| m["name"].as_str())
+    {
+        Ok(HostRoute::Machine(name.to_owned()))
+    } else {
+        Ok(HostRoute::HomeKey { label: "Home".into(), key: host.host_key.to_string() })
+    }
+}
+
 fn resolve_home_control(location: &Location, paths: &Paths) -> io::Result<(HomeControl, Option<Value>)> {
     if manage(location, json!({"method": "status"})).is_ok() {
         return Ok((HomeControl::Local, None));
     }
     if let Some(host) = super::super::member::home_host_info(paths)? {
         let stream = crate::client::connect_or_start(paths).map_err(|e| error(e.message))?;
-        let listed = crate::client::call(&stream, "machine.list", json!({})).map_err(|e| error(e.message))?;
-        let expected_target = format!("home:{}", host.host_key);
-        let mut machines = listed["machines"].as_array().into_iter().flatten();
-        if let Some(name) = machines
-            .clone()
-            .find(|m| {
-                m["home"] == true
-                    && m["id"].as_str() == Some(host.host_core_id.as_str())
-                    && m["target"].as_str() == Some(expected_target.as_str())
-            })
-            .and_then(|m| m["name"].as_str())
-        {
-            let (shell, roster) = probe_remote_shell(paths, name)?;
-            return Ok((
-                HomeControl::Remote { host_machine: name.to_owned(), expected_home: host.addr, shell },
-                Some(roster),
-            ));
-        }
-        if let Some(ssh_name) = machines
-            .find(|m| m["home"] != true && m["id"].as_str() == Some(host.host_core_id.as_str()))
-            .and_then(|m| m["name"].as_str())
-        {
-            return Err(error(format!(
-                "Home host core is shadowed by private SSH machine {ssh_name}; run `hc machine rm {ssh_name}` to manage Home over Home, or run `hc home add` on the Home machine"
-            )));
+        let hello = crate::client::call(&stream, "hello", json!({})).map_err(|e| error(e.message))?;
+        if hello["core"]["id"].as_str() != Some(host.host_core_id.as_str()) {
+            let route = host_route(&stream, &host)?;
+            let (shell, roster) = probe_remote_shell(paths, &route)?;
+            return Ok((HomeControl::Remote { route, expected_home: host.addr, shell }, Some(roster)));
         }
     }
     Err(error(
@@ -181,12 +202,10 @@ fn parse_exec_result(host_machine: &str, res: Value) -> io::Result<Value> {
 
 /// Probes the remote Home host's launcher using a pure read-only `home ls` call so
 /// mutating commands (`invite`, `--cancel`) run strictly once on the detected shell.
-fn probe_remote_shell(paths: &Paths, host_machine: &str) -> io::Result<(RemoteShell, Value)> {
+fn probe_remote_shell(paths: &Paths, route: &HostRoute) -> io::Result<(RemoteShell, Value)> {
     let stream = crate::client::connect_or_start(paths).map_err(|e| error(e.message))?;
     let probe_args = ["--json".to_string(), "home".to_string(), "ls".to_string()];
-    let run = |argv: Vec<String>| -> Result<Value, crate::rpc::RpcError> {
-        crate::client::call(&stream, "machine.exec", json!({"on": host_machine, "argv": argv}))
-    };
+    let run = |argv: Vec<String>| -> Result<Value, crate::rpc::RpcError> { route.exec(&stream, argv) };
     let (shell, res) = match run(build_unix_home_exec_argv(&probe_args)) {
         Ok(res) if res["code"] == 0 => (RemoteShell::Unix, res),
         Ok(res) => {
@@ -205,7 +224,7 @@ fn probe_remote_shell(paths: &Paths, host_machine: &str) -> io::Result<(RemoteSh
         }
         Err(e) => return Err(error(e.message)),
     };
-    let roster = parse_exec_result(host_machine, res)?;
+    let roster = parse_exec_result(route.label(), res)?;
     Ok((shell, roster))
 }
 
@@ -218,51 +237,29 @@ pub(super) fn remote_manage(paths: &Paths, hc_args: &[String], local_err: io::Er
     if hello["core"]["id"].as_str() == Some(host.host_core_id.as_str()) {
         return Err(local_err);
     }
-    let listed = crate::client::call(&stream, "machine.list", json!({})).map_err(|e| error(e.message))?;
-    let expected_target = format!("home:{}", host.host_key);
-    let mut machines = listed["machines"].as_array().into_iter().flatten();
-    if let Some(name) = machines
-        .clone()
-        .find(|m| {
-            m["home"] == true
-                && m["id"].as_str() == Some(host.host_core_id.as_str())
-                && m["target"].as_str() == Some(expected_target.as_str())
-        })
-        .and_then(|m| m["name"].as_str())
-    {
-        let (shell, roster) = probe_remote_shell(paths, name)?;
-        if hc_args == ["--json", "home", "ls"] {
-            return Ok(roster);
-        }
-        let reply = exec_on_home(paths, name, shell, hc_args)?;
-        if let Some(token) = reply["token"].as_str() {
-            let decoded = book::Invite::decode(token)?;
-            if !decoded.home.identity_matches(&host.addr) {
-                return Err(error("remote Home returned an invitation for a different Home identity"));
-            }
-        }
-        return Ok(reply);
+    let route = host_route(&stream, &host)?;
+    let (shell, roster) = probe_remote_shell(paths, &route)?;
+    if hc_args == ["--json", "home", "ls"] {
+        return Ok(roster);
     }
-    if let Some(ssh_name) = machines
-        .find(|m| m["home"] != true && m["id"].as_str() == Some(host.host_core_id.as_str()))
-        .and_then(|m| m["name"].as_str())
-    {
-        return Err(error(format!(
-            "Home host core is shadowed by private SSH machine {ssh_name}; run `hc machine rm {ssh_name}` to manage Home over Home, or run this on the Home machine"
-        )));
+    let reply = exec_on_home(paths, &route, shell, hc_args)?;
+    if let Some(token) = reply["token"].as_str() {
+        let decoded = book::Invite::decode(token)?;
+        if !decoded.home.identity_matches(&host.addr) {
+            return Err(error("remote Home returned an invitation for a different Home identity"));
+        }
     }
-    Err(error("no local Home runs here and this device cannot reach the Home host core"))
+    Ok(reply)
 }
 
-fn exec_on_home(paths: &Paths, host_machine: &str, shell: RemoteShell, hc_args: &[String]) -> io::Result<Value> {
+fn exec_on_home(paths: &Paths, route: &HostRoute, shell: RemoteShell, hc_args: &[String]) -> io::Result<Value> {
     let stream = crate::client::connect_or_start(paths).map_err(|e| error(e.message))?;
     let argv = match shell {
         RemoteShell::Unix => build_unix_home_exec_argv(hc_args),
         RemoteShell::Windows => build_windows_home_exec_argv(hc_args),
     };
-    let res = crate::client::call(&stream, "machine.exec", json!({"on": host_machine, "argv": argv}))
-        .map_err(|e| error(e.message))?;
-    parse_exec_result(host_machine, res)
+    let res = route.exec(&stream, argv).map_err(|e| error(e.message))?;
+    parse_exec_result(route.label(), res)
 }
 
 struct MintedInvite {
@@ -305,7 +302,7 @@ fn mint_invite(
                 status: None,
             },
         )?,
-        HomeControl::Remote { host_machine, shell, .. } => {
+        HomeControl::Remote { route, shell, .. } => {
             let mut cmd = vec!["--json".into(), "home".into(), "invite".into()];
             if args.temp {
                 cmd.push("--temp".into());
@@ -325,7 +322,7 @@ fn mint_invite(
                     Outbound::Off => "off".into(),
                 });
             }
-            exec_on_home(paths, host_machine, *shell, &cmd)?
+            exec_on_home(paths, route, *shell, &cmd)?
         }
     };
     let token =
@@ -358,9 +355,9 @@ fn cancel_unused_invite(location: &Location, paths: &Paths, control: &HomeContro
                 return Err(error("unexpected response cancelling invitation"));
             }
         }
-        HomeControl::Remote { host_machine, shell, .. } => {
+        HomeControl::Remote { route, shell, .. } => {
             let cmd = vec!["--json".into(), "home".into(), "invite".into(), "--cancel".into(), prefix.to_owned()];
-            let out = exec_on_home(paths, host_machine, *shell, &cmd)?;
+            let out = exec_on_home(paths, route, *shell, &cmd)?;
             if !out["cancelled"].is_u64() {
                 return Err(error("unexpected response cancelling invitation"));
             }
@@ -377,9 +374,9 @@ fn check_invite_status(
 ) -> io::Result<Value> {
     let out = match control {
         HomeControl::Local => manage(location, json!({"method": "invite_status", "id": invite_id}))?,
-        HomeControl::Remote { host_machine, shell, .. } => exec_on_home(
+        HomeControl::Remote { route, shell, .. } => exec_on_home(
             paths,
-            host_machine,
+            route,
             *shell,
             &["--json".into(), "home".into(), "invite".into(), "--status".into(), invite_id.to_owned()],
         )?,
@@ -399,8 +396,10 @@ fn probe_invite_status_capability(location: &Location, paths: &Paths, control: &
             HomeControl::Local => Err(error(format!(
                 "local Home service does not support enrollment verification ({err}); update hc (`hc update`) and restart Home, or run `hc home invite` and `hc join` manually"
             ))),
-            HomeControl::Remote { host_machine, .. } => Err(error(format!(
-                "Home host {host_machine} does not support enrollment verification ({err}); update hc on {host_machine} (`hc update`) and restart Home, or run `hc home invite` and `hc join` manually"
+            HomeControl::Remote { route, .. } => Err(error(format!(
+                "Home host {} does not support enrollment verification ({err}); update hc on {} (`hc update`) and restart Home, or run `hc home invite` and `hc join` manually",
+                route.label(),
+                route.label()
             ))),
         },
     }

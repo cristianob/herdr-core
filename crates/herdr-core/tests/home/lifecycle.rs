@@ -27,13 +27,24 @@ fn home_commands_require_opt_in_without_starting_a_core_or_home() {
     assert!(!session.root.join("state/herdr-home").exists());
     assert!(!session.root.join("state/herdr-core/test").exists());
 
-    // With Home off, nothing about Home appears in help text, machine add help, schema, or hello.methods.
+    // With Home off, nothing about Home appears in help text, --skill, machine add help, schema, or hello.methods.
     for help_args in [&["--help"][..], &["machine", "add", "--help"][..]] {
         let out = session.hc(help_args);
         assert!(out.status.success(), "{help_args:?}: {}", String::from_utf8_lossy(&out.stderr));
         let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
         assert!(!text.contains("home") && !text.contains("join"), "Home leaked into {help_args:?}:\n{text}");
     }
+    let skill_off = session.hc(&["--skill"]);
+    assert!(skill_off.status.success());
+    let skill_off_text = String::from_utf8_lossy(&skill_off.stdout).to_lowercase();
+    for needle in ["home sandboxes", "home machine", "hc home", "hc join"] {
+        assert!(!skill_off_text.contains(needle), "Home leaked into --skill ({needle})");
+    }
+    assert!(
+        try_join_client(&session, "herdr-home/0:invalid", None).is_err(),
+        "join_client must refuse when Home is disabled"
+    );
+    assert!(!session.root.join("state/herdr-core/test/home-member.json").exists());
     let schema = session.json(&["schema"]);
     let schema_text = schema.to_string().to_lowercase();
     assert!(!schema_text.contains("\"home.") && !schema_text.contains("shadows_home"), "Home leaked into schema");
@@ -42,10 +53,15 @@ fn home_commands_require_opt_in_without_starting_a_core_or_home() {
         !methods.iter().any(|m| m.as_str().is_some_and(|s| s.starts_with("home."))),
         "Home methods leaked into hello with Home off: {methods:?}"
     );
+    // Even with missing/empty params, home.* RPCs return home_disabled before param validation.
+    assert_eq!(rpc(&session, "home.block", json!({}))["error"]["data"]["kind"], "home_disabled");
     session.json(&["server", "stop"]);
 
-    // With Home on, `hc home serve` is hidden from help while Home RPC methods appear in schema/hello.
+    // With Home on, `hc home serve` is hidden from help while Home RPC methods and --skill sandbox text appear.
     set_home(&session, true);
+    let skill_on = session.hc(&["--skill"]);
+    assert!(skill_on.status.success());
+    assert!(String::from_utf8_lossy(&skill_on.stdout).contains("## Home sandboxes"));
     let home_help = session.hc(&["home", "--help"]);
     assert!(home_help.status.success(), "{}", String::from_utf8_lossy(&home_help.stderr));
     let home_help_text = String::from_utf8_lossy(&home_help.stdout);
@@ -220,10 +236,16 @@ fn a_new_address_preserves_home_and_member_keys() {
     let (_, running_host) = home.0.err(&["home", "init", "--host", "localhost", "--port", &port]);
     assert!(running_host["error"]["message"].as_str().unwrap().contains("stop the Home"), "{running_host}");
 
-    // No flags (or matching --ip alone) restarts a stopped Home unchanged.
+    // Matching --ip alone restarts a stopped Home unchanged and preserves any saved custom QAD setting.
     home.0.json(&["home", "stop"]);
+    let custom_qad = free_port().parse::<u16>().unwrap();
+    let mut with_qad = home.state();
+    with_qad["addr"]["qad"] = json!(custom_qad);
+    std::fs::write(home.0.root.join("state/herdr-home/test/home.json"), serde_json::to_vec(&with_qad).unwrap())
+        .unwrap();
     let restarted = home.0.json(&["home", "init", "--ip", "127.0.0.1"]);
     assert_eq!(restarted["listening"], original["addr"]["server"]);
+    assert_eq!(restarted["qad_port"], custom_qad, "unchanged resume must preserve saved QAD port: {restarted}");
     assert!(restarted.get("moved").is_none());
     assert_eq!(home.state()["addr"]["server"], original["addr"]["server"]);
 
@@ -275,6 +297,14 @@ fn private_home_init_defaults_to_private_ips_no_relay_and_rejects_removed_flags(
     assert_eq!(moved["listening"], format!("localhost:{pub_port}"));
     assert_eq!(moved["qad_port"], pub_port.parse::<u16>().unwrap());
 
+    // Running plain `hc home init` (no --ip/--host) on a stopped public Home moves it back to private.
+    home.0.json(&["home", "stop"]);
+    let priv_port2 = free_port();
+    let back_private = home.0.json(&["home", "init", "--port", &priv_port2]);
+    assert_eq!(back_private["moved"], true, "{back_private}");
+    assert_eq!(back_private["relay_off"], true, "{back_private}");
+    assert_eq!(back_private["qad_port"], Value::Null, "{back_private}");
+
     // Removed init flags are rejected.
     for removed in [
         &["home", "init", "--relay-off"][..],
@@ -302,6 +332,8 @@ fn hc_update_restarts_a_running_home_on_the_new_binary() {
     assert_eq!(updated["home_restarted"], true, "{updated}");
     assert_eq!(home.state()["addr"]["key"], before["addr"]["key"]);
     assert_eq!(home.state()["addr"]["server"], before["addr"]["server"]);
+    assert_ne!(home.state()["addr"]["relay_off"], true, "update must keep public mode");
+    assert_eq!(home.state()["addr"]["qad"], before["addr"]["qad"], "update must preserve saved qad");
     assert!(home.0.hc(&["home", "ls"]).status.success());
 
     // If restarting Home fails during update, the message points to `hc home init` (the Home was stopped without disabling auto-start).
@@ -343,7 +375,7 @@ fn leaving_the_home_on_the_home_machine_still_allows_restart_and_update() {
     legacy["book"].as_object_mut().unwrap().remove("host");
     let rev_before = legacy["book"]["revision"].as_u64().unwrap();
     std::fs::write(home.0.root.join("state/herdr-home/test/home.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
-    home.0.json(&["home", "init"]);
+    home.0.json(&["home", "init", "--ip", "127.0.0.1"]);
     assert_eq!(home.state()["book"]["host"], owner_key);
     assert!(home.state()["book"]["revision"].as_u64().unwrap() > rev_before);
 
@@ -356,7 +388,7 @@ fn leaving_the_home_on_the_home_machine_still_allows_restart_and_update() {
     assert!(home.0.hc(&["home", "ls"]).status.success());
 
     home.0.json(&["home", "stop"]);
-    let restarted = home.0.json(&["home", "init"]);
+    let restarted = home.0.json(&["home", "init", "--ip", "127.0.0.1"]);
     assert_eq!(restarted["listening"], before["addr"]["server"]);
     assert_eq!(home.state()["designated"], Value::Null);
     assert!(home.state()["book"].get("host").is_none());
@@ -450,11 +482,9 @@ fn home_and_core_starts_isolate_agent_environment() {
         }
     };
 
-    let assert_core_clean = |s: &Session, check_proc: bool, label: &str| {
-        if check_proc {
-            let pid = s.json(&["server", "status"])["pid"].as_u64().unwrap();
-            assert_proc_clean(pid, &s.root, label);
-        }
+    let assert_core_clean = |s: &Session, label: &str| {
+        let pid = s.json(&["server", "status"])["pid"].as_u64().unwrap();
+        assert_proc_clean(pid, &s.root, label);
         let out = s.hc(&[
             "exec",
             "printf '%s|%s|%s|%s|%s|' \"${LOGIN_ONLY-}\" \"${CLAUDECODE-}\" \"${CODEX_CI-}\" \"${CODEX_THREAD_ID-}\" \"${FOO-}\"; which-tool",
@@ -475,7 +505,7 @@ fn home_and_core_starts_isolate_agent_environment() {
     home.0.json(&["home", "init", "--port", &port]);
     let home_pid = home_socket_status(&home.0)["pid"].as_u64().unwrap();
     assert_proc_clean(home_pid, &home.0.root, "home init daemon");
-    assert_core_clean(&home.0, true, "home init core");
+    assert_core_clean(&home.0, "home init core");
 
     // 2. Restarting Home (`hc home stop` + `hc home init`) and core (`hc server restart`) stay isolated.
     home.0.json(&["home", "stop"]);
@@ -483,13 +513,13 @@ fn home_and_core_starts_isolate_agent_environment() {
     let restarted_home_pid = home_socket_status(&home.0)["pid"].as_u64().unwrap();
     assert_proc_clean(restarted_home_pid, &home.0.root, "home restart daemon");
     home.0.json(&["server", "restart"]);
-    assert_core_clean(&home.0, false, "server restart core");
+    assert_core_clean(&home.0, "server restart core");
 
     // 3. `hc join` isolates the member core it starts.
     let mut member = enabled_session();
     setup_polluted(&mut member);
     join(&member, &home.invite(), &["--name", "member"]);
-    assert_core_clean(&member, true, "join core");
+    assert_core_clean(&member, "join core");
 
     // 4. `hc home add` isolates the target core it starts even when SSH target shell has agent vars.
     let mut target = enabled_session();
@@ -512,18 +542,18 @@ fn home_and_core_starts_isolate_agent_environment() {
     std::fs::set_permissions(&polluted_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
     home.0.env.push(("HC_SSH".into(), polluted_ssh.display().to_string()));
     home.0.json(&["home", "add", "target", "--name", "target"]);
-    assert_core_clean(&target, true, "home add target core");
+    assert_core_clean(&target, "home add target core");
 
     // 5. `hc update --from` isolates both core and restarted Home (running core, and stopped core with dest != exe).
     let updated = home.0.json(&["update", "--from", common::BIN, "--force"]);
     assert_eq!(updated["home_restarted"], true, "{updated}");
     assert_proc_clean(home_socket_status(&home.0)["pid"].as_u64().unwrap(), &home.0.root, "update daemon");
-    assert_core_clean(&home.0, false, "update running core");
+    assert_core_clean(&home.0, "update running core");
 
     home.0.json(&["server", "stop"]);
     let stopped_update =
         home.0.program(common::BIN).args(["--json", "update", "--from", common::BIN, "--force"]).output().unwrap();
     assert!(stopped_update.status.success(), "{}", String::from_utf8_lossy(&stopped_update.stderr));
     assert_proc_clean(home_socket_status(&home.0)["pid"].as_u64().unwrap(), &home.0.root, "update stopped daemon");
-    assert_core_clean(&home.0, true, "update stopped core (dest != exe)");
+    assert_core_clean(&home.0, "update stopped core (dest != exe)");
 }

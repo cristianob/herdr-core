@@ -238,6 +238,9 @@ pub(super) fn check_binds(binds: &[SocketAddr], home: &HomeAddr) -> io::Result<(
     if let Some(port) = udp_port {
         let ipv6_loopback = home.server.host.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
         let mut udp_binds = http.iter().map(std::net::TcpListener::local_addr).collect::<io::Result<Vec<_>>>()?;
+        if !home.relay_off && udp_binds.iter().any(|addr| !addr.ip().is_loopback()) {
+            udp_binds.retain(|addr| !addr.ip().is_loopback());
+        }
         if !crate::platform::QAD_IPV6_LOOPBACK && !ipv6_loopback && udp_binds.iter().any(SocketAddr::is_ipv4) {
             udp_binds.retain(|addr| !(addr.is_ipv6() && addr.ip().is_loopback()));
         }
@@ -370,6 +373,9 @@ fn address_discovery(
     ipv6_loopback_required: bool,
 ) -> io::Result<Vec<QadServer>> {
     let mut binds = http.iter().map(TcpListener::local_addr).collect::<io::Result<Vec<_>>>()?;
+    if binds.iter().any(|addr| !addr.ip().is_loopback()) {
+        binds.retain(|addr| !addr.ip().is_loopback());
+    }
     if !crate::platform::QAD_IPV6_LOOPBACK && !ipv6_loopback_required && binds.iter().any(SocketAddr::is_ipv4) {
         binds.retain(|addr| !(addr.is_ipv6() && addr.ip().is_loopback()));
     }
@@ -406,13 +412,16 @@ fn listener(bind: SocketAddr) -> io::Result<TcpListener> {
     TcpListener::from_std(bind_tcp(bind)?)
 }
 
-pub(super) async fn accept(listeners: &[TcpListener]) -> io::Result<(TcpStream, IpAddr)> {
-    if listeners.is_empty() {
+pub(super) async fn accept(listeners: &[TcpListener], start: &mut usize) -> io::Result<(TcpStream, IpAddr)> {
+    let len = listeners.len();
+    if len == 0 {
         return Err(error("no Home HTTPS listener"));
     }
     std::future::poll_fn(|cx| {
-        for listener in listeners {
-            if let std::task::Poll::Ready(result) = listener.poll_accept(cx) {
+        for offset in 0..len {
+            let idx = (*start + offset) % len;
+            if let std::task::Poll::Ready(result) = listeners[idx].poll_accept(cx) {
+                *start = (idx + 1) % len;
                 return std::task::Poll::Ready(result.map(|(stream, peer)| (stream, source_key(peer.ip()))));
             }
         }
@@ -866,5 +875,26 @@ mod tests {
         issue_leaf(&mut state).unwrap();
         assert!(!leaf_needs_migration(&state), "reissued public leaf must not trigger migration");
         assert!(certified(&state).is_ok());
+    }
+
+    #[tokio::test]
+    async fn accept_rotates_start_index_across_multiple_listeners() {
+        let l1 = listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let l2 = listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let _c1 = TcpStream::connect(a1).await.unwrap();
+        let _c2 = TcpStream::connect(a2).await.unwrap();
+        let _c3 = TcpStream::connect(a1).await.unwrap();
+        let listeners = [l1, l2];
+        let mut turn = 0;
+        let (s1, _) = accept(&listeners, &mut turn).await.unwrap();
+        let (s2, _) = accept(&listeners, &mut turn).await.unwrap();
+        assert_eq!(s1.local_addr().unwrap(), a1);
+        assert_eq!(
+            s2.local_addr().unwrap(),
+            a2,
+            "second listener must not be starved while first has queued connections"
+        );
     }
 }

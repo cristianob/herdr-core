@@ -128,7 +128,10 @@ impl HomeAddr {
 
     pub fn allows_ip(&self, ip: IpAddr) -> bool {
         let ip = ip.to_canonical();
-        !self.relay_off || super::net::is_private_ip(ip) || (self.loopback() && ip.is_loopback())
+        if !self.relay_off {
+            return true;
+        }
+        if self.loopback() { ip.is_loopback() } else { super::net::is_private_ip(ip) || ip.is_loopback() }
     }
 
     pub fn valid_hint(&self, addr: SocketAddr) -> bool {

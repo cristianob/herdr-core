@@ -222,11 +222,11 @@ fn spawn_with_environment(paths: &Paths, args: &[&str], log: &str, explicit: boo
     let core = args.first() == Some(&"serve");
     let exe = if core { platform::core_executable(&exe) } else { exe };
     let mut cmd = Command::new(exe);
-    // Serve validates the handoff again under core.lock. If it becomes invalid
-    // during startup, serve keeps the environment it launched with.
+    // Serve validates the handoff again under core.lock. Applying it before spawn keeps
+    // the replacement process's initial environment free of caller/agent variables.
     let clean = core
-        && !crate::restart::has_environment(paths)
-        && platform::core_environment(&mut cmd, &paths.state, !explicit);
+        && (crate::restart::apply_handoff(paths, &mut cmd)
+            || platform::core_environment(&mut cmd, &paths.state, !explicit));
     cmd.args(args);
     spawn_service(cmd, &log, clean)
 }
