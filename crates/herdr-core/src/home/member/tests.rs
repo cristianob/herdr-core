@@ -16,6 +16,31 @@ fn private_unreachable_distinguishes_tailnet_lan_and_empty_hints() {
     assert!(empty.contains("mac has no private-network address yet"));
 }
 
+#[test]
+fn saved_ports_persist_per_bound_ip_regardless_of_socket_order() {
+    let binds: Vec<SocketAddr> = vec![
+        "100.87.26.114:0".parse().unwrap(),
+        "192.168.1.233:0".parse().unwrap(),
+        "[fd7a:115c:a1e0::1]:0".parse().unwrap(),
+    ];
+    // Reversed order matches iroh's non-default-first registration order.
+    let bound: Vec<SocketAddr> = vec![
+        "[fd7a:115c:a1e0::1]:53000".parse().unwrap(),
+        "192.168.1.233:42000".parse().unwrap(),
+        "100.87.26.114:41000".parse().unwrap(),
+    ];
+    let saved = Ports::from_bound(&binds, &bound);
+    assert_eq!(saved.v4, 41000, "primary v4 port must follow ranked binds order, not bound_sockets order");
+    assert_eq!(saved.v6, 53000);
+    assert_eq!(saved.apply("100.87.26.114:41000".parse().unwrap()), "100.87.26.114:41000".parse().unwrap());
+    assert_eq!(saved.apply("192.168.1.233:41000".parse().unwrap()), "192.168.1.233:42000".parse().unwrap());
+    assert_eq!(saved.apply("[fd7a:115c:a1e0::1]:53000".parse().unwrap()), "[fd7a:115c:a1e0::1]:53000".parse().unwrap());
+    // Legacy home-udp.json without by_ip falls back to v4/v6.
+    let legacy: Ports = serde_json::from_str(r#"{"v4":40000,"v6":50000}"#).unwrap();
+    assert_eq!(legacy.apply("192.168.1.233:40000".parse().unwrap()), "192.168.1.233:40000".parse().unwrap());
+    assert_eq!(legacy.apply("[::1]:50000".parse().unwrap()), "[::1]:50000".parse().unwrap());
+}
+
 #[tokio::test]
 async fn wait_after_error_retries_transient_and_parks_permanent() {
     let dir = crate::test_tmp().join(format!("hc-wait-err-{}", crate::platform::random_hex()));

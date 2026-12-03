@@ -861,12 +861,12 @@ async fn run(
         bail_perm!(error("Home enrollment does not belong to this core"));
     }
     let port_file = core.paths.state.join("home-udp.json");
-    let Ports { v4, v6 } = match read_state(&port_file) {
+    let saved_ports: Ports = match read_state(&port_file) {
         Ok(ports) => ports,
         Err(e) => bail_perm!(e),
     };
-    let binds: Vec<_> = match net::binds(&local.home, v4, v6).await {
-        Ok(binds) => binds.into_iter().map(net::free_port).collect(),
+    let binds: Vec<_> = match net::binds(&local.home, saved_ports.v4, saved_ports.v6).await {
+        Ok(binds) => binds.into_iter().map(|addr| net::free_port(saved_ports.apply(addr))).collect(),
         Err(e) => bail_startup!(e),
     };
     let blocked = match read_state(&core.paths.state.join("home-blocked.json")) {
@@ -888,12 +888,9 @@ async fn run(
         }
         Err(e) => bail_startup!(e),
     };
-    let sockets = endpoint.bound_sockets();
-    let port4 = sockets.iter().find(|addr| addr.is_ipv4()).map_or(0, SocketAddr::port);
-    let port6 = sockets.iter().find(|addr| addr.is_ipv6()).map_or(0, SocketAddr::port);
-    if (v4, v6) != (port4, port6) {
-        let ports = Ports { v4: port4, v6: port6 };
-        let bytes = match serde_json::to_vec(&ports) {
+    let next_ports = Ports::from_bound(&binds, &endpoint.bound_sockets());
+    if saved_ports != next_ports {
+        let bytes = match serde_json::to_vec(&next_ports) {
             Ok(bytes) => bytes,
             Err(e) => bail_perm!(e.into()),
         };

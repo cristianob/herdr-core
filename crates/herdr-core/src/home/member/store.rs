@@ -6,9 +6,9 @@ use crate::paths::{Paths, read_state, write_secret, write_secret_nosync};
 use iroh::{EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 
@@ -26,10 +26,40 @@ pub(super) struct Local {
     pub dirty: bool,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(super) struct Ports {
+    #[serde(default)]
     pub v4: u16,
+    #[serde(default)]
     pub v6: u16,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_ip: BTreeMap<IpAddr, u16>,
+}
+
+impl Ports {
+    pub(super) fn apply(&self, mut addr: SocketAddr) -> SocketAddr {
+        if let Some(&port) = self.by_ip.get(&addr.ip().to_canonical()).filter(|&&port| port != 0) {
+            addr.set_port(port);
+        }
+        addr
+    }
+
+    pub(super) fn from_bound(binds: &[SocketAddr], sockets: &[SocketAddr]) -> Self {
+        let mut by_ip = BTreeMap::new();
+        for addr in sockets {
+            by_ip.insert(addr.ip().to_canonical(), addr.port());
+        }
+        let family_port = |v4: bool| {
+            binds
+                .iter()
+                .map(|addr| addr.ip().to_canonical())
+                .filter(|ip| ip.is_ipv4() == v4)
+                .find_map(|ip| by_ip.get(&ip).copied())
+                .or_else(|| by_ip.iter().find(|(ip, _)| ip.is_ipv4() == v4).map(|(_, &port)| port))
+                .unwrap_or(0)
+        };
+        Self { v4: family_port(true), v6: family_port(false), by_ip }
+    }
 }
 
 pub(super) fn record_removed_keys(seen: &mut BTreeSet<EndpointId>, previous: &Book, next: &Book, self_key: EndpointId) {
