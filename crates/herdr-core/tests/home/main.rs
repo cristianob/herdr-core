@@ -125,6 +125,7 @@ pub(crate) fn join_client(session: &Session, token: &str, name: Option<&str>) ->
     try_join_client(session, token, name).unwrap()
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn home_socket_status(session: &Session) -> Value {
     use std::io::{Read, Write};
     let mut stream =
