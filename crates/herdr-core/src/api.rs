@@ -59,6 +59,9 @@ pub struct Call<'a> {
     pub conn: Option<&'a Arc<crate::wire::Conn>>,
     /// Where a plain connection receives its subscription.
     pub plain: Option<&'a std::sync::Mutex<Option<PlainSub>>>,
+    /// Whether this caller is allowed to call `terminal.wait` (and therefore
+    /// should retain `last_send` wait bookkeeping).
+    pub can_wait: bool,
 }
 
 impl std::ops::Deref for Call<'_> {
@@ -528,7 +531,9 @@ async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcEr
         core.changed.notify_waiters();
     }
     core.saw(p.caller.as_deref(), id);
-    if let Some(caller) = &p.caller {
+    if core.can_wait
+        && let Some(caller) = &p.caller
+    {
         core.lock().last_send.insert((caller.clone(), id), sent.turn);
     }
     let wait = if p.wait && sent.started == Some(false) {

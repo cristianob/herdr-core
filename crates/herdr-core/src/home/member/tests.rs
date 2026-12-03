@@ -331,3 +331,25 @@ fn legacy_unversioned_hint_cache_is_discarded_once_while_v2_cache_is_preserved()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn closed_future_observes_signed_expiry_immediately_and_wins_biased_select() {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let now = crate::home::book::clock();
+    // Already past signed expiry: closed_future must win a biased select ahead of ready work.
+    let closed = links::closed_future(rx.clone(), std::future::pending::<()>(), Some(now));
+    let mut work_ran = false;
+    tokio::select! {
+        biased;
+        () = closed => {},
+        () = async { work_ran = true; } => {},
+    }
+    assert!(!work_ran, "expired peer must cancel pending work before it resumes or publishes");
+
+    // Expiring 1s from now: resolves on its own without waiting for ended or transport close.
+    let start = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(3), links::closed_future(rx, std::future::pending::<()>(), Some(now + 1)))
+        .await
+        .expect("closed_future must wake when expires_at passes");
+    assert!(start.elapsed() < Duration::from_secs(3));
+}

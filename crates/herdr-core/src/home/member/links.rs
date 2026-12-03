@@ -86,13 +86,18 @@ impl Peer {
     }
 
     pub fn closed(&self) -> impl Future<Output = ()> + use<> {
-        let mut ended = self.ended.subscribe();
+        let ended = self.ended.subscribe();
         let conn = self.conn.clone();
+        let expires_at = self.expires_at;
         async move {
-            tokio::select! {
-                _ = ended.wait_for(|ended| *ended) => {},
-                _ = conn.closed() => {},
-            }
+            closed_future(
+                ended,
+                async move {
+                    let _ = conn.closed().await;
+                },
+                expires_at,
+            )
+            .await;
         }
     }
 
@@ -102,6 +107,37 @@ impl Peer {
             self.conn.close(0u32.into(), b"Home line closed");
         }
     }
+}
+
+pub(super) async fn closed_future(
+    mut ended: watch::Receiver<bool>,
+    conn_closed: impl Future<Output = ()>,
+    expires_at: Option<u64>,
+) {
+    let mut ended = std::pin::pin!(ended.wait_for(|ended| *ended));
+    let mut conn_closed = std::pin::pin!(conn_closed);
+    let mut tick = expires_at.map(|_| Box::pin(tokio::time::sleep(std::time::Duration::from_secs(1))));
+    std::future::poll_fn(|cx| {
+        if expires_at.is_some_and(|exp| crate::home::book::clock() >= exp) {
+            return std::task::Poll::Ready(());
+        }
+        if ended.as_mut().poll(cx).is_ready() || conn_closed.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(());
+        }
+        if let Some(exp) = expires_at
+            && let Some(sleep) = tick.as_mut()
+            && sleep.as_mut().poll(cx).is_ready()
+        {
+            let now = crate::home::book::clock();
+            if now >= exp {
+                return std::task::Poll::Ready(());
+            }
+            sleep.as_mut().reset(tokio::time::Instant::now() + std::time::Duration::from_secs((exp - now).min(1)));
+            let _ = sleep.as_mut().poll(cx);
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }
 
 impl View {

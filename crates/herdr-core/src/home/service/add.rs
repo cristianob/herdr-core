@@ -23,7 +23,7 @@ pub struct HomeAddArgs {
     /// The hc session on that machine (default: its default).
     #[arg(long)]
     pub(super) session: Option<String>,
-    /// Enroll a temporary sandbox (outbound off: helpers here can only report to their parent agent).
+    /// Enroll a temporary sandbox (outbound off: helpers here can only report to their parent terminal).
     #[arg(long, requires = "ttl")]
     pub(super) temp: bool,
     /// Sandbox lifetime from joining, e.g. 30m or 4h.
@@ -32,7 +32,7 @@ pub struct HomeAddArgs {
     /// Who can open terminals there: everyone, nobody, or comma-separated members.
     #[arg(long, value_delimiter = ',')]
     pub(super) inbound: Vec<String>,
-    /// Whether this member can open, read, or control terminals on other machines (when off, helpers started on it can only send reports to their parent agent).
+    /// Whether this member can open, read, or control terminals on other machines (when off, helpers started on it can only send reports to their parent terminal).
     #[arg(long)]
     pub(super) outbound: Option<Outbound>,
 }

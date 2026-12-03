@@ -30,7 +30,7 @@ fn home_output_shows_member_names_access_online_and_linger_warning() {
     let access_nobody = json!({"member": {"name": "sandbox"}, "policy": {"inbound": "nobody", "outbound_off": true}});
     assert_eq!(
         home_output(&access_nobody, true, None),
-        "sandbox can receive connections from nobody. Outbound access is off (parent-agent reports only)."
+        "sandbox can receive connections from nobody. Outbound access is off (parent-terminal reports only)."
     );
     let access_names = home_output(
         &json!({
@@ -43,7 +43,7 @@ fn home_output_shows_member_names_access_online_and_linger_warning() {
     );
     assert_eq!(
         access_names,
-        "box can receive connections from desk, phone. Outbound access is off (parent-agent reports only)."
+        "box can receive connections from desk, phone. Outbound access is off (parent-terminal reports only)."
     );
     let init = home_output(
         &json!({

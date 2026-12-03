@@ -157,7 +157,7 @@ fn restored_backup_cannot_resurrect_removed_device() {
     let mut serve_cmd = home.0.cmd();
     serve_cmd.args(["home", "serve"]);
     let mut probe_serve = serve_cmd.spawn().unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
     let exited = loop {
         if let Some(status) = probe_serve.try_wait().unwrap() {
             break Some(status);

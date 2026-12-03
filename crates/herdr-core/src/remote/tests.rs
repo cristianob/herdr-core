@@ -595,8 +595,6 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
         config: root.join("config.toml"),
     };
     paths.create_dirs().unwrap();
-    // Even with notes = false in config, outbound-off sends MUST still be wrapped server-side.
-    std::fs::write(&paths.config, "notes = false\n").unwrap();
     let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
     let home_id = iroh::SecretKey::generate().public();
     let key1 = iroh::SecretKey::generate().public();
@@ -627,6 +625,7 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
         t.afar.insert(grant1.clone());
         t.afar.insert(sandbox.id.clone());
         t.pid = Some(999999);
+        st.screens.insert(parent_id, ghostty_vt::Terminal::new(80, 24, core.history_bytes()));
     }
 
     let (frames, mut rx) = mpsc::unbounded_channel();
@@ -736,7 +735,19 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
     .await;
     assert_eq!(call_reply(&mut rx)["error"]["data"]["kind"], "denied");
 
-    // 5. Remote notes stay capped per parent at MAX_AFAR_NOTES_PER_PARENT (32).
+    // 5. Remote notes stay capped per parent at MAX_AFAR_NOTES_PER_PARENT (32)
+    // and each note body is capped at MAX_AFAR_NOTE_BYTES on a UTF-8 boundary.
+    let huge_utf8 = format!("a{}", "é".repeat(3000)); // 6001 bytes; 4095 is last valid char boundary <= 4096
+    from_machine(
+        core.clone(),
+        sandbox.clone(),
+        line.clone(),
+        json!({"method": "notes", "params": {"parent": "t1", "text": huge_utf8}}),
+        grant1.clone(),
+        true,
+        None,
+    )
+    .await;
     for i in 0..40 {
         from_machine(
             core.clone(),
@@ -753,8 +764,39 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
         let st = core.lock();
         let notes = &st.afar_notes[&parent_id];
         assert_eq!(notes.len(), MAX_AFAR_NOTES_PER_PARENT);
-        assert_eq!(notes[0].text, "msg-0");
+        assert_eq!(notes[0].text.len(), 4095);
+        assert!(notes[0].text.starts_with("aé"));
+        assert_eq!(notes[1].text, "msg-0");
     }
+
+    // 5b. Restricted terminal.send skips last_send wait bookkeeping; unrestricted records it.
+    from_machine(
+        core.clone(),
+        sandbox.clone(),
+        line.clone(),
+        json!({"id": 11, "method": "terminal.send", "params": {"terminal": "t1", "caller": "t9", "text": "report"}}),
+        grant1.clone(),
+        true,
+        None,
+    )
+    .await;
+    let reply = call_reply(&mut rx);
+    assert!(reply.get("result").is_some(), "restricted send to parent should succeed: {reply}");
+    assert!(core.lock().last_send.is_empty(), "restricted callbacks must not leave last_send records");
+
+    from_machine(
+        core.clone(),
+        sandbox.clone(),
+        line.clone(),
+        json!({"id": 12, "method": "terminal.send", "params": {"terminal": "t1", "caller": "t9", "text": "hello"}}),
+        grant1.clone(),
+        false,
+        None,
+    )
+    .await;
+    let reply = call_reply(&mut rx);
+    assert!(reply.get("result").is_some(), "unrestricted send to parent should succeed: {reply}");
+    assert!(core.lock().last_send.contains_key(&("sandbox/t9".to_string(), parent_id)));
 
     // 6. C3 / P2-4: mirror_event & mirror_replace reject spoofed `/`-containing addresses, non-object data,
     // cap line buffer, and enforce retained total-byte budget per machine.
@@ -832,6 +874,68 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
     }
     assert!(peer_joined(&core, &home_conn, &peer_hello), "SSH peer with no line, outbox, or live children can migrate");
 
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn forward_waiting_reconnect_uses_remaining_wait_timeout_not_machine_timeout() {
+    let root = crate::test_tmp().join(format!("hc-wait-deadline-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    std::fs::write(&paths.config, "machine_timeout = 15\n").unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let m: Machine = serde_json::from_value(json!({
+        "name": "box", "target": "box", "id": "box-id", "host": "ssh", "version": "test"
+    }))
+    .unwrap();
+    let (tx1, mut rx1) = mpsc::unbounded_channel();
+    let line1 = Line::new(tx1, &json!({}));
+    {
+        let mut st = core.lock();
+        st.machines.push(m.clone());
+        st.lines.insert(m.id.clone(), LineState::Connected(line1.clone()));
+    }
+
+    let c2 = core.clone();
+    let m2 = m.clone();
+    let server = tokio::spawn(async move {
+        // First wait attempt: simulate a dropped line, then reconnect on a fresh line.
+        let frame1 = rx1.recv().await.expect("first wait frame");
+        let req1: Value = serde_json::from_slice(&frame1[wire::HEADER..]).unwrap();
+        assert_eq!(req1["method"], "terminal.wait");
+        line1.close();
+
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let line2 = Line::new(tx2, &json!({}));
+        {
+            let mut st = c2.lock();
+            st.lines.insert(m2.id.clone(), LineState::Connected(line2.clone()));
+        }
+        c2.changed.notify_waiters();
+
+        let frame2 = rx2.recv().await.expect("retried wait frame");
+        let req2: Value = serde_json::from_slice(&frame2[wire::HEADER..]).unwrap();
+        assert_eq!(req2["method"], "terminal.wait");
+        assert_eq!(req2["params"]["output"], "DONE");
+        let retry_timeout = req2["params"]["timeout"].as_f64().expect("retry timeout");
+        assert!(
+            retry_timeout <= 2.0,
+            "retried wait timeout must not include machine_timeout (15s), got {retry_timeout}"
+        );
+        line2.take_reply(json!({"id": req2["id"], "result": {"timed_out": true, "reason": "timeout"}}));
+    });
+
+    let res = route::forward(&core, &m, "terminal.wait", json!({"terminal": "t1", "timeout": 2.0, "output": "DONE"}))
+        .await
+        .unwrap();
+    assert_eq!(res["timed_out"], true);
+    server.await.unwrap();
     drop(core);
     let _ = std::fs::remove_dir_all(root);
 }

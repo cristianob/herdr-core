@@ -583,6 +583,18 @@ const MAX_MIRROR_LINE_BYTES: usize = 1024 * 1024;
 const MAX_MIRROR_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CALLBACK_TASKS: usize = 16;
 const MAX_AFAR_NOTES_PER_PARENT: usize = 32;
+const MAX_AFAR_NOTE_BYTES: usize = 4096;
+
+fn cap_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
 
 fn json_bytes(v: &Value) -> usize {
     match v {
@@ -831,7 +843,7 @@ async fn from_machine(
             let seq = st.next_note_seq;
             st.afar_notes.entry(id).or_default().push(crate::notes::AfarNote {
                 seq,
-                text: text.to_owned(),
+                text: cap_utf8(text, MAX_AFAR_NOTE_BYTES).to_owned(),
                 grant,
                 peer,
             });
@@ -863,12 +875,14 @@ async fn from_machine(
                 if let Some(caller) = params["caller"].as_str() {
                     params["caller"] = format!("{}/{caller}", m.name).into();
                 }
-                let call = crate::api::Call { core: &core, conn: None, plain: None };
+                let call = crate::api::Call { core: &core, conn: None, plain: None, can_wait: !restricted };
                 crate::api::dispatch(&call, method, params).await
             }
         }
     };
-    if let Some(id) = message.get("id") {
+    if !peer.as_ref().is_some_and(crate::home::Peer::is_ended)
+        && let Some(id) = message.get("id")
+    {
         line.message(&crate::rpc::response(id.clone(), result));
     }
 }

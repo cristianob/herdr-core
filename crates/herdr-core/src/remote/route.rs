@@ -321,6 +321,13 @@ pub(super) async fn line(core: &Core, m: &Machine) -> Result<Arc<Line>, RpcError
 /// Sends a call to `m` and returns the reply with addresses as this core sees them.
 /// How long a call there may take: `machine_timeout`, plus the wait it asks
 /// for when it waits (`wait`, a waited `run` or `send`), and template readiness.
+fn wait_budget(config: &crate::config::Config, method: &str, params: &Value) -> Duration {
+    let wait = params["timeout"].as_f64().unwrap_or_else(|| config.wait_timeout.unwrap_or(180.0));
+    // Only the remote core knows whether argv names one of its templates.
+    let ready = if method == "terminal.run" { crate::templates::ready_timeout() } else { Duration::ZERO };
+    ready + Duration::from_secs_f64(wait.clamp(0.0, 86_400.0))
+}
+
 pub(super) fn deadline_for(core: &Core, method: &str, params: &Value) -> Duration {
     let config = crate::config::load(&core.paths.config).unwrap_or_default();
     if method == "machine.exec" {
@@ -328,17 +335,12 @@ pub(super) fn deadline_for(core: &Core, method: &str, params: &Value) -> Duratio
         let secs = params["timeout"].as_f64().unwrap_or(crate::exec::DEFAULT_TIMEOUT).clamp(0.0, 600.0);
         return config.machine_timeout() + Duration::from_secs_f64(secs) + Duration::from_secs(5);
     }
-    let waits =
-        method == "terminal.wait" || (params["wait"] == true && matches!(method, "terminal.run" | "terminal.send"));
-    let wait = match params["timeout"].as_f64() {
-        Some(secs) => secs,
-        None => config.wait_timeout.unwrap_or(180.0),
-    };
+    if waits(method, params) {
+        return config.machine_timeout() + wait_budget(&config, method, params);
+    }
     // Only the remote core knows whether argv names one of its templates.
     let ready = if method == "terminal.run" { crate::templates::ready_timeout() } else { Duration::ZERO };
-    config.machine_timeout()
-        + ready
-        + if waits { Duration::from_secs_f64(wait.clamp(0.0, 86_400.0)) } else { Duration::ZERO }
+    config.machine_timeout() + ready
 }
 
 fn waits(method: &str, params: &Value) -> bool {
@@ -353,7 +355,8 @@ pub(super) fn line_lost(e: &RpcError) -> bool {
 /// again, until its own deadline. A run is found again by a label it was
 /// started with; its output is read once it is done.
 async fn forward_waiting(core: &Core, m: &Machine, method: &str, mut params: Value) -> Result<Value, RpcError> {
-    let deadline = tokio::time::Instant::now() + deadline_for(core, method, &params);
+    let config = crate::config::load(&core.paths.config).unwrap_or_default();
+    let deadline = tokio::time::Instant::now() + wait_budget(&config, method, &params);
     let mark = (method == "terminal.run").then(crate::platform::random_hex);
     if let Some(mark) = &mark {
         params["labels"]["hc.run"] = mark.clone().into();

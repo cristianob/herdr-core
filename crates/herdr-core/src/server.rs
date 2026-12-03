@@ -492,9 +492,13 @@ async fn read_frames(
                 }
                 let pending = crate::api::begin_read(conn, &request);
                 let (core, conn) = (core.clone(), conn.clone());
+                let call_peer = home.cloned();
                 let call = async move {
                     let handled = handle(&core, Some(&conn), None, &payload).await;
                     drop(pending);
+                    if call_peer.as_ref().is_some_and(crate::home::Peer::is_ended) {
+                        return;
+                    }
                     if let Some(reply) = &handled.reply {
                         conn.with(|out| {
                             out.control(wire::encode(0, wire::DATA, reply.to_string().as_bytes()));
@@ -634,7 +638,7 @@ async fn handle(
         let err = RpcError::invalid_request("missing method");
         return reply(rpc::response(request["id"].clone(), Err(err)));
     };
-    let call = api::Call { core, conn, plain };
+    let call = api::Call { core, conn, plain, can_wait: true };
     let params = crate::remote::from_peer(core, conn, request["params"].clone());
     let home = conn.is_some_and(|conn| conn.home);
     let route = crate::remote::route(core, method, &params);
