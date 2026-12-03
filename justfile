@@ -88,7 +88,8 @@ release-prepare version:
     @git merge-base --is-ancestor origin/master HEAD || { echo "error: behind origin/master"; exit 1; }
     @! git rev-parse -q --verify "refs/tags/v{{version}}" >/dev/null || { echo "error: v{{version}} already exists"; exit 1; }
     sed -i.bak 's/^version = ".*"/version = "{{version}}"/' crates/herdr-core/Cargo.toml && rm -f crates/herdr-core/Cargo.toml.bak
-    HC_UPDATE_SCHEMA=1 cargo test -p herdr-core --test m0
+    sed -i.bak '/^name = "herdr-core"$/ { n; s/^version = ".*"$/version = "{{version}}"/; }' Cargo.lock && rm -f Cargo.lock.bak
+    HC_UPDATE_SCHEMA=1 cargo test --locked -p herdr-core --test m0
     cp schema/hc.openrpc.json schema/released.openrpc.json
     just check
     git add Cargo.lock crates/herdr-core/Cargo.toml schema

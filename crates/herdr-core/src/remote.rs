@@ -361,12 +361,6 @@ async fn supervise(core: Arc<Core>, id: String) {
                 tokio::time::sleep(login_backoff).await;
                 continue;
             }
-            Err(e) if e.kind == "home_needs_update" => {
-                down(&mut core.lock(), "needs_update".into());
-                let Some(home) = core.home() else { return };
-                home.wait_for_peer_link(&m.target).await;
-                continue;
-            }
             Err(e) if e.kind == "incompatible" => down(&mut core.lock(), "needs_update".into()),
             Err(e) => down(&mut core.lock(), e.message),
         }

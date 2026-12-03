@@ -121,7 +121,7 @@ jobs:
               name=$(basename "$t" .rs)
               [ "$name" = stitch ] || only+=(--test "$name")
             done
-            only+=(--lib --bins)
+            only+=(--lib --bins --test home)
           fi
           cargo test --locked --no-fail-fast --target ${{ matrix.target }} "${only[@]}" -- --test-threads ${{ matrix.threads }}
 

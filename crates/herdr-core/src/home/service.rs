@@ -772,7 +772,7 @@ async fn serve(location: Location, startup_failure: &Path) -> io::Result<()> {
                         }
                         let shared = shared.clone();
                         tasks.spawn(async move {
-                            if let Ok(conn) = connection.await {
+                            if let Ok(conn) = connection.await.inspect_err(net::log_incoming_kx_mismatch) {
                                 let removed = shared.control(&conn).await.is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
                                 if removed {
                                     conn.close(2u32.into(), b"Home membership removed");

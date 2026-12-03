@@ -70,6 +70,9 @@ pub struct HomeStatusResult {
     /// Control link state: `connected`, `offline`, or `removed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub control: Option<String>,
+    /// An observed compatibility problem with the control link.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control_error: Option<String>,
     /// Members locally blocked on this core.
     pub blocked: Vec<HomeBlockedMember>,
     /// Home members hidden by a local SSH machine with the same core id.

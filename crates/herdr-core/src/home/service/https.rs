@@ -1,6 +1,6 @@
 use super::{Shared, State, book};
 use crate::home::book::{Enroll, HomeAddr, LeaveRequest, RemovalProbe, Snapshot};
-use crate::home::net::{ca_config, error, provider};
+use crate::home::net::{self, ca_config, error, provider};
 use aws_lc_rs::signature::{KeyPair as _, ML_DSA_65_SIGNING, PqdsaKeyPair};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -359,7 +359,14 @@ impl QadServer {
                         };
                         tasks.spawn(async move {
                             let _guard = guard;
-                            let Ok(Ok(conn)) = tokio::time::timeout(QAD_ESTABLISH_TIMEOUT, incoming).await else {
+                            let Ok(result) = tokio::time::timeout(QAD_ESTABLISH_TIMEOUT, incoming).await else {
+                                return;
+                            };
+                            let Ok(conn) = result.inspect_err(|err| {
+                                if net::quic_kx_mismatch(err) {
+                                    net::log_kx_mismatch();
+                                }
+                            }) else {
                                 return;
                             };
                             let _ = tokio::time::timeout(QAD_MAX_LIFETIME, conn.closed()).await;
@@ -479,7 +486,14 @@ pub(super) async fn connection(
     tls: tokio_rustls::TlsAcceptor,
 ) {
     let peer_ip = stream.peer_addr().ok().map(|addr| addr.ip().to_canonical());
-    let Ok(Ok(stream)) = tokio::time::timeout(TLS_TIMEOUT, tls.accept(stream)).await else { return };
+    let Ok(result) = tokio::time::timeout(TLS_TIMEOUT, tls.accept(stream)).await else { return };
+    let Ok(stream) = result.inspect_err(|err| {
+        if err.get_ref().is_some_and(|source| net::tls_kx_mismatch(source)) {
+            net::log_kx_mismatch();
+        }
+    }) else {
+        return;
+    };
     let io = TokioIo::new(MaybeTlsStream::Tls(stream));
     let established = Arc::new(tokio::sync::Notify::new());
     let upgraded = Arc::new(AtomicBool::new(false));
@@ -649,7 +663,14 @@ async fn post_to(
     } else {
         TcpStream::connect((server.host.as_str(), server.port)).await?
     };
-    let stream = tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(name, stream).await?;
+    let stream = tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(name, stream).await.map_err(|err| {
+        if err.get_ref().is_some_and(|source| net::tls_kx_mismatch(source)) {
+            net::log_kx_mismatch();
+            io::Error::new(err.kind(), net::KX_UPDATE)
+        } else {
+            err
+        }
+    })?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.map_err(error)?;
     let driver = tokio::spawn(conn);
     let result = async {

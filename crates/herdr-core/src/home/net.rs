@@ -9,8 +9,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 pub(crate) const CORE_ALPN: &[u8] = b"herdr-core/0";
 pub(crate) const SHARED_CORE_ALPN: &[u8] = b"herdr-core/1";
@@ -32,43 +32,47 @@ pub(super) fn error(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
-#[derive(Debug)]
-struct NeedsUpdate;
+pub(super) const KX_UPDATE: &str = "that device needs hc update";
 
-impl std::fmt::Display for NeedsUpdate {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("this Home or device needs an update")
+pub(super) fn dial_kx_mismatch(err: &io::Error) -> bool {
+    match err.get_ref().and_then(|err| err.downcast_ref::<ConnectError>()) {
+        Some(ConnectError::Connecting { source, .. }) => incoming_kx_mismatch(source),
+        Some(ConnectError::Connection { source, .. }) => quic_kx_mismatch(source),
+        _ => false,
     }
 }
 
-impl std::error::Error for NeedsUpdate {}
-
-pub(super) fn needs_update(err: &io::Error) -> bool {
-    err.get_ref().is_some_and(|source| source.is::<NeedsUpdate>())
+fn incoming_kx_mismatch(err: &ConnectingError) -> bool {
+    matches!(err, ConnectingError::ConnectionError { source, .. } if quic_kx_mismatch(source))
 }
 
-pub(super) fn connect_error(err: ConnectError) -> io::Error {
-    use noq::ConnectionError;
-    let quic = match &err {
-        ConnectError::Connection { source, .. }
-        | ConnectError::Connecting { source: ConnectingError::ConnectionError { source, .. }, .. } => Some(source),
-        _ => None,
-    };
-    let mismatch = match quic {
-        // The QUIC close preserves rustls's specific reason. The TLS alert alone is ambiguous.
-        Some(ConnectionError::ConnectionClosed(close)) => {
-            close.error_code == noq::TransportErrorCode::crypto(rustls::AlertDescription::HandshakeFailure.into())
-                && close.reason == "peer is incompatible: NoKxGroupsInCommon"
-        }
-        Some(ConnectionError::TransportError(err)) => err.crypto.as_ref().is_some_and(|source| {
-            matches!(
-                source.downcast_ref::<rustls::Error>(),
-                Some(rustls::Error::PeerIncompatible(rustls::PeerIncompatible::NoKxGroupsInCommon))
-            )
-        }),
-        _ => false,
-    };
-    if mismatch { io::Error::other(NeedsUpdate) } else { error(err) }
+pub(super) fn log_incoming_kx_mismatch(err: &ConnectingError) {
+    if incoming_kx_mismatch(err) {
+        log_kx_mismatch();
+    }
+}
+
+pub(super) fn quic_kx_mismatch(err: &noq::ConnectionError) -> bool {
+    // Only rustls's local error identifies the reason. Remote close text is untrusted.
+    matches!(err, noq::ConnectionError::TransportError(err) if
+        err.crypto.as_deref().is_some_and(|source| tls_kx_mismatch(source)))
+}
+
+pub(super) fn tls_kx_mismatch(err: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        err.downcast_ref::<rustls::Error>(),
+        Some(rustls::Error::PeerIncompatible(rustls::PeerIncompatible::NoKxGroupsInCommon))
+    )
+}
+
+pub(super) fn log_kx_mismatch() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    let now = Instant::now();
+    if last.is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(5)) {
+        *last = Some(now);
+        eprintln!("Home TLS key exchange failed: {KX_UPDATE}");
+    }
 }
 
 #[derive(Debug)]
@@ -512,8 +516,21 @@ mod tests {
             })
             .await
             .unwrap();
-            let err = connect_error(err.into());
-            assert!(needs_update(&err), "{err}");
+            let ConnectingError::ConnectionError { source: noq::ConnectionError::TransportError(local), .. } = &err
+            else {
+                panic!("expected a local transport error: {err}");
+            };
+            let closed = noq::ConnectionError::ConnectionClosed(noq::ConnectionClose {
+                error_code: local.code,
+                frame_type: local.frame,
+                reason: local.reason.clone().into(),
+            });
+            let received_by_dialer: ConnectError = ConnectingError::from(closed).into();
+            let received_by_dialer = io::Error::other(received_by_dialer);
+            assert!(!dial_kx_mismatch(&received_by_dialer));
+            assert!(received_by_dialer.to_string().contains("NoKxGroupsInCommon"));
+            assert!(incoming_kx_mismatch(&err));
+            assert!(dial_kx_mismatch(&io::Error::other(ConnectError::from(err))));
         }
     }
 

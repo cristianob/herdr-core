@@ -373,7 +373,7 @@ impl Home {
             }
             let conn = tokio::select! {
                 res = self.wait_for_shared_conn(key, None) => return res,
-                res = self.endpoint.connect(address.clone(), SHARED_CORE_ALPN) => res.map_err(net::connect_error)?,
+                res = self.endpoint.connect(address.clone(), SHARED_CORE_ALPN) => res.map_err(io::Error::other)?,
             };
             if self.share(core, &conn, true).await? {
                 tokio::spawn(self.clone().serve_shared(core.clone(), conn.clone()));
@@ -434,7 +434,6 @@ mod tests {
     use std::collections::BTreeMap;
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicBool;
 
     async fn loopback_endpoint(alpn: &'static [u8]) -> iroh::Endpoint {
         iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
@@ -501,7 +500,7 @@ mod tests {
             endpoint: a.clone(),
             view: Mutex::new(view),
             link_changed: tokio::sync::Notify::new(),
-            control_connected: AtomicBool::new(false),
+            control: Default::default(),
             instance: [0; 32],
         });
         let target = format!("{}{}", super::super::TARGET, b.id());
@@ -560,7 +559,7 @@ mod tests {
             endpoint: ep,
             view: std::sync::Mutex::new(View::default()),
             link_changed: tokio::sync::Notify::new(),
-            control_connected: std::sync::atomic::AtomicBool::new(false),
+            control: Default::default(),
             instance: [0; 32],
         };
         let _state_guard = core.lock();

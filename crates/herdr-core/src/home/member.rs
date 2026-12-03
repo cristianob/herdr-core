@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -49,15 +48,23 @@ pub(crate) struct Home {
     endpoint: Endpoint,
     view: Mutex<View>,
     link_changed: tokio::sync::Notify,
-    control_connected: AtomicBool,
+    control: Mutex<ControlState>,
     instance: [u8; 32],
 }
 
-struct ControlGuard<'a>(&'a AtomicBool);
+#[derive(Clone, Copy, Default)]
+enum ControlState {
+    #[default]
+    Offline,
+    Connected,
+    KxMismatch,
+}
+
+struct ControlGuard<'a>(&'a Mutex<ControlState>);
 
 impl Drop for ControlGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Relaxed);
+        *self.0.lock().unwrap() = ControlState::Offline;
     }
 }
 
@@ -253,7 +260,7 @@ impl Home {
             }
             let (home, core) = (self.clone(), core.clone());
             tokio::spawn(async move {
-                let Ok(conn) = incoming.await else { return };
+                let Ok(conn) = incoming.await.inspect_err(net::log_incoming_kx_mismatch) else { return };
                 if conn.alpn() == SHARED_CORE_ALPN {
                     if home.share(&core, &conn, false).await.unwrap_or(false) {
                         home.serve_shared(core, conn).await;
@@ -266,11 +273,21 @@ impl Home {
     }
 
     async fn control(&self, core: &Arc<Core>, local: &mut Local, backoff: &mut Duration) -> io::Result<()> {
-        let addr = net::control_addr(&local.home).await?;
-        let conn = tokio::time::timeout(Duration::from_secs(15), self.endpoint.connect(addr, HOME_ALPN))
-            .await
-            .map_err(error)?
-            .map_err(net::connect_error)?;
+        let dialed = async {
+            let addr = net::control_addr(&local.home).await?;
+            tokio::time::timeout(Duration::from_secs(15), self.endpoint.connect(addr, HOME_ALPN))
+                .await
+                .map_err(error)?
+                .map_err(io::Error::other)
+        }
+        .await;
+        *self.control.lock().unwrap() = if dialed.as_ref().is_err_and(net::dial_kx_mismatch) {
+            net::log_kx_mismatch();
+            ControlState::KxMismatch
+        } else {
+            ControlState::Offline
+        };
+        let conn = dialed?;
         let (mut tx, mut rx) = conn.open_bi().await.map_err(error)?;
         let announce = async {
             let mut addresses = self.endpoint.watch_addr();
@@ -291,7 +308,7 @@ impl Home {
                 book::write(&mut tx, &hints).await?;
             }
         };
-        let _connected_guard = ControlGuard(&self.control_connected);
+        let _connected_guard = ControlGuard(&self.control);
         let follow = async {
             let mut first = true;
             let mut persist_retry = tokio::time::interval(Duration::from_secs(2));
@@ -322,7 +339,7 @@ impl Home {
                     }
                 }
                 *backoff = Duration::from_secs(1);
-                self.control_connected.store(true, Ordering::Relaxed);
+                *self.control.lock().unwrap() = ControlState::Connected;
                 if !local.home.same_transport(&self.addr) {
                     return Ok(());
                 }
@@ -446,8 +463,9 @@ impl Home {
         };
         let conn = match tokio::time::timeout(Duration::from_secs(10), self.connect_peer(core, addr)).await {
             Ok(Ok(conn)) => conn,
-            Ok(Err(e)) if net::needs_update(&e) => {
-                return Err(RpcError::new("home_needs_update", e.to_string(), "update Herdr and restart"));
+            Ok(Err(e)) if net::dial_kx_mismatch(&e) => {
+                net::log_kx_mismatch();
+                return Err(unavailable(net::KX_UPDATE.into()));
             }
             Ok(Err(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
                 return Err(RpcError::new("unreachable", e.to_string(), "hc machine ls"));
@@ -660,6 +678,7 @@ pub(crate) fn status(core: &Core) -> Result<crate::api::HomeStatusResult, RpcErr
             name: book.and_then(|book| book.members.get(&own)).map(|member| member.name.clone()),
             key: Some(own.to_string()),
             control: Some(control.into()),
+            control_error: None,
             blocked: blocked_views(blocked_keys, book),
             shadowed: shadowed_views(book, blocked_keys, seen_removed, own),
         }
@@ -667,16 +686,20 @@ pub(crate) fn status(core: &Core) -> Result<crate::api::HomeStatusResult, RpcErr
     if let Some(home) = core.home() {
         let view = home.lock_view();
         let address = view.book.home.as_ref().unwrap_or(&home.addr).server.to_string();
-        let control = if home.control_connected.load(Ordering::Relaxed) { "connected" } else { "offline" };
-        return Ok(joined_status(
+        let control = *home.control.lock().unwrap();
+        let mut status = joined_status(
             home.addr.key,
             address,
             home.endpoint.id(),
             Some(&view.book),
-            control,
+            if matches!(control, ControlState::Connected) { "connected" } else { "offline" },
             &view.blocked,
             &view.seen_removed,
-        ));
+        );
+        if matches!(control, ControlState::KxMismatch) {
+            status.control_error = Some(net::KX_UPDATE.into());
+        }
+        return Ok(status);
     }
     let blocked_keys: BTreeSet<EndpointId> =
         read_state(&core.paths.state.join("home-blocked.json")).unwrap_or_default();
@@ -691,6 +714,7 @@ pub(crate) fn status(core: &Core) -> Result<crate::api::HomeStatusResult, RpcErr
             name: None,
             key: None,
             control: None,
+            control_error: None,
             blocked: blocked_views(&blocked_keys, None),
             shadowed: Vec::new(),
         });
@@ -906,7 +930,7 @@ async fn run(
         endpoint,
         view: Mutex::new(View { blocked, seen_removed: local.seen_removed.clone(), ..View::default() }),
         link_changed: Default::default(),
-        control_connected: AtomicBool::new(false),
+        control: Default::default(),
         instance: SecretKey::generate().to_bytes(),
     });
     let mut initial_hints = Hints::default();
@@ -920,7 +944,7 @@ async fn run(
         let mut backoff = Duration::from_secs(1);
         loop {
             let result = home.control(core, &mut local, &mut backoff).await;
-            if result.as_ref().is_err_and(|err| super::was_removed(err) || net::needs_update(err)) {
+            if result.as_ref().is_err_and(super::was_removed) {
                 return Err(RunError::Permanent(result.unwrap_err(), None));
             }
             if !local.home.same_transport(&home.addr) {
