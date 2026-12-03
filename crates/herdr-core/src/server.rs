@@ -493,25 +493,15 @@ async fn read_frames(
                 let pending = crate::api::begin_read(conn, &request);
                 let (core, conn) = (core.clone(), conn.clone());
                 let call_peer = home.cloned();
+                let lifecycle = matches!(request["method"].as_str(), Some("server.stop" | "server.restart"));
                 let call = async move {
-                    let handled = handle(&core, Some(&conn), None, &payload).await;
-                    drop(pending);
-                    if call_peer.as_ref().is_some_and(crate::home::Peer::is_ended) {
+                    if lifecycle && call_peer.as_ref().is_some_and(|peer| !peer.trusted()) {
                         return;
                     }
-                    if let Some(reply) = &handled.reply {
-                        conn.with(|out| {
-                            out.control(wire::encode(0, wire::DATA, reply.to_string().as_bytes()));
-                            if let Some(channel) = reply["result"]["channel"].as_u64() {
-                                out.resume(channel as u32);
-                            }
-                        });
-                    }
-                    if handled.stop {
-                        // Give the writer a moment to put the reply on the wire before we exit.
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    }
-                    handled.after(&core);
+                    let handled = handle(&core, Some(&conn), None, &payload).await;
+                    drop(pending);
+                    finish_handled(&core, &conn, handled, call_peer.as_ref().is_some_and(crate::home::Peer::is_ended))
+                        .await;
                 };
                 // Abort only affects begins already read on this connection. Its
                 // local handler never waits for a piece or for the network.
@@ -519,7 +509,8 @@ async fn read_frames(
                     call.await;
                     continue;
                 }
-                let home = home.map(crate::home::Peer::closed);
+                // Once an authorized stop/restart starts, finish it locally even if the Home peer leaves.
+                let home = (!lifecycle).then_some(home).flatten().map(crate::home::Peer::closed);
                 inflight.spawn(request, |_| async move {
                     if let Some(home) = home {
                         tokio::select! { biased; () = home => {}, () = call => {} }
@@ -623,6 +614,22 @@ impl Handled {
     }
 }
 
+async fn finish_handled(core: &Core, conn: &Conn, handled: Handled, peer_ended: bool) {
+    if !peer_ended && let Some(reply) = &handled.reply {
+        conn.with(|out| {
+            out.control(wire::encode(0, wire::DATA, reply.to_string().as_bytes()));
+            if let Some(channel) = reply["result"]["channel"].as_u64() {
+                out.resume(channel as u32);
+            }
+        });
+    }
+    if handled.stop && !peer_ended {
+        // Give the writer a moment to put the reply on the wire before we exit.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    handled.after(core);
+}
+
 async fn handle(
     core: &Arc<Core>,
     conn: Option<&Arc<Conn>>,
@@ -703,5 +710,37 @@ mod tests {
         assert_eq!(id(Some("c")), "old");
         assert_ne!(id(Some("d")), "old", "and from then on a copy is told apart");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn committed_lifecycle_stop_still_signals_shutdown_after_peer_ends() {
+        let dir = crate::test_tmp().join(format!("hc-lifecycle-{}", platform::random_hex()));
+        let paths = Paths {
+            socket: dir.join("core.sock"),
+            holder_socket: dir.join("holder.sock"),
+            state: dir.join("state"),
+            config: dir.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, api::CoreInfo { id: "0".repeat(32), name: "test".into() }).unwrap();
+        let conn = Arc::new(Conn::default());
+        {
+            let stopped = core.stop.notified();
+            tokio::pin!(stopped);
+            stopped.as_mut().enable();
+            let handled = Handled {
+                reply: Some(serde_json::json!({"id": 1, "result": {"stopped": true}})),
+                framed: false,
+                stop: true,
+            };
+            finish_handled(&core, &conn, handled, true).await;
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(200), stopped).await.is_ok(),
+                "committed stop/restart must still signal core.stop when peer ended"
+            );
+        }
+        assert!(conn.outbox().next_frame().is_none(), "reply must be suppressed when peer already ended");
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

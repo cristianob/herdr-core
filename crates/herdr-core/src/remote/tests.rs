@@ -879,7 +879,7 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
 }
 
 #[tokio::test]
-async fn forward_waiting_reconnect_uses_remaining_wait_timeout_not_machine_timeout() {
+async fn forward_waiting_reconnect_uses_only_remaining_user_timeout_and_fails_output_waits() {
     let root = crate::test_tmp().join(format!("hc-wait-deadline-{}", crate::platform::random_hex()));
     let paths = Paths {
         socket: root.join("core.sock"),
@@ -894,48 +894,124 @@ async fn forward_waiting_reconnect_uses_remaining_wait_timeout_not_machine_timeo
         "name": "box", "target": "box", "id": "box-id", "host": "ssh", "version": "test"
     }))
     .unwrap();
+    core.lock().machines.push(m.clone());
+
+    // 1. Waited terminal.run: after reconnect, retry gets only remaining user timeout (not 60s ready_timeout or 15s machine_timeout).
     let (tx1, mut rx1) = mpsc::unbounded_channel();
     let line1 = Line::new(tx1, &json!({}));
-    {
-        let mut st = core.lock();
-        st.machines.push(m.clone());
-        st.lines.insert(m.id.clone(), LineState::Connected(line1.clone()));
-    }
-
+    core.lock().lines.insert(m.id.clone(), LineState::Connected(line1.clone()));
     let c2 = core.clone();
     let m2 = m.clone();
     let server = tokio::spawn(async move {
-        // First wait attempt: simulate a dropped line, then reconnect on a fresh line.
-        let frame1 = rx1.recv().await.expect("first wait frame");
+        let frame1 = rx1.recv().await.expect("first run frame");
         let req1: Value = serde_json::from_slice(&frame1[wire::HEADER..]).unwrap();
-        assert_eq!(req1["method"], "terminal.wait");
+        assert_eq!(req1["method"], "terminal.run");
+        let mark = req1["params"]["labels"]["hc.run"].as_str().unwrap().to_string();
         line1.close();
 
         let (tx2, mut rx2) = mpsc::unbounded_channel();
         let line2 = Line::new(tx2, &json!({}));
-        {
-            let mut st = c2.lock();
-            st.lines.insert(m2.id.clone(), LineState::Connected(line2.clone()));
-        }
+        c2.lock().lines.insert(m2.id.clone(), LineState::Connected(line2.clone()));
         c2.changed.notify_waiters();
 
-        let frame2 = rx2.recv().await.expect("retried wait frame");
-        let req2: Value = serde_json::from_slice(&frame2[wire::HEADER..]).unwrap();
-        assert_eq!(req2["method"], "terminal.wait");
-        assert_eq!(req2["params"]["output"], "DONE");
-        let retry_timeout = req2["params"]["timeout"].as_f64().expect("retry timeout");
-        assert!(
-            retry_timeout <= 2.0,
-            "retried wait timeout must not include machine_timeout (15s), got {retry_timeout}"
-        );
-        line2.take_reply(json!({"id": req2["id"], "result": {"timed_out": true, "reason": "timeout"}}));
-    });
+        let list_frame = rx2.recv().await.expect("list frame");
+        let list_req: Value = serde_json::from_slice(&list_frame[wire::HEADER..]).unwrap();
+        assert_eq!(list_req["method"], "terminal.list");
+        assert_eq!(list_req["params"]["labels"]["hc.run"], mark);
+        line2.take_reply(json!({"id": list_req["id"], "result": {"terminals": [{"address": "t7"}]}}));
 
-    let res = route::forward(&core, &m, "terminal.wait", json!({"terminal": "t1", "timeout": 2.0, "output": "DONE"}))
-        .await
-        .unwrap();
-    assert_eq!(res["timed_out"], true);
+        let wait_frame = rx2.recv().await.expect("retried wait frame");
+        let wait_req: Value = serde_json::from_slice(&wait_frame[wire::HEADER..]).unwrap();
+        assert_eq!(wait_req["method"], "terminal.wait");
+        let retry_timeout = wait_req["params"]["timeout"].as_f64().expect("retry timeout");
+        assert!(
+            retry_timeout <= 1.5,
+            "recovered run wait must not include ready_timeout (60s) or machine_timeout (15s), got {retry_timeout}"
+        );
+        line2.take_reply(json!({"id": wait_req["id"], "result": {"timed_out": true, "reason": "timeout"}}));
+
+        let get_frame = rx2.recv().await.expect("get frame");
+        let get_req: Value = serde_json::from_slice(&get_frame[wire::HEADER..]).unwrap();
+        line2.take_reply(json!({"id": get_req["id"], "result": {"address": "t7", "state": "live"}}));
+        let read_frame = rx2.recv().await.expect("read frame");
+        let read_req: Value = serde_json::from_slice(&read_frame[wire::HEADER..]).unwrap();
+        line2.take_reply(json!({"id": read_req["id"], "result": {"text": ""}}));
+    });
+    let res = route::forward(
+        &core,
+        &m,
+        "terminal.run",
+        json!({"argv": ["sh", "-c", "sleep 5"], "wait": true, "timeout": 1.5}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["wait"]["timed_out"], true);
     server.await.unwrap();
+
+    // 2. Slow reconnect while LineState::Connecting is bounded by the remaining user timeout, not machine_timeout (15s).
+    let (tx3, mut rx3) = mpsc::unbounded_channel();
+    let line3 = Line::new(tx3, &json!({}));
+    core.lock().lines.insert(m.id.clone(), LineState::Connected(line3.clone()));
+    let c3 = core.clone();
+    let m3 = m.clone();
+    let drop_to_connecting = tokio::spawn(async move {
+        let _ = rx3.recv().await.expect("wait frame");
+        c3.lock().lines.insert(m3.id.clone(), LineState::Connecting);
+        line3.close();
+    });
+    let started = std::time::Instant::now();
+    let err = route::forward(&core, &m, "terminal.wait", json!({"terminal": "t1", "timeout": 0.25})).await.unwrap_err();
+    drop_to_connecting.await.unwrap();
+    assert!(route::line_lost(&err), "expected lost-line error, got: {err:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "slow redial must stop at the user wait deadline (0.25s), took {:?}",
+        started.elapsed()
+    );
+
+    // 3. Interrupted output wait returns lost-line error immediately instead of retrying blind.
+    let (tx4, mut rx4) = mpsc::unbounded_channel();
+    let line4 = Line::new(tx4, &json!({}));
+    core.lock().lines.insert(m.id.clone(), LineState::Connected(line4.clone()));
+    let c4 = core.clone();
+    let m4 = m.clone();
+    let (tx5, mut rx5) = mpsc::unbounded_channel();
+    let line5 = Line::new(tx5, &json!({}));
+    let drop_output_wait = tokio::spawn(async move {
+        let frame = rx4.recv().await.expect("output wait frame");
+        let req: Value = serde_json::from_slice(&frame[wire::HEADER..]).unwrap();
+        assert_eq!(req["params"]["output"], "DONE");
+        c4.lock().lines.insert(m4.id.clone(), LineState::Connected(line5));
+        line4.close();
+        c4.changed.notify_waiters();
+    });
+    let err = route::forward(&core, &m, "terminal.wait", json!({"terminal": "t1", "timeout": 5.0, "output": "DONE"}))
+        .await
+        .unwrap_err();
+    drop_output_wait.await.unwrap();
+    assert!(route::line_lost(&err), "interrupted output wait must return lost-line error, got: {err:?}");
+    assert!(rx5.try_recv().is_err(), "interrupted output wait must not send a blind retry");
+
+    // 4. tell_peer sends one notes RPC per child so a long note for one child cannot hide another.
+    let (ptx, mut prx) = mpsc::unbounded_channel();
+    let pline = Line::new(ptx, &json!({}));
+    {
+        let mut st = core.lock();
+        st.peers.insert(
+            "peer-1".into(),
+            Peer { name: "desk".into(), calls_me: "box".into(), outbox: Vec::new(), home: false },
+        );
+        st.peer_lines.insert("peer-1".into(), (1, pline));
+        route::tell_peer(&core, &mut st, "desk/t1", &["<hc>note-1</hc>".into(), "<hc>note-2</hc>".into()]);
+    }
+    let f1 = prx.try_recv().expect("first child note frame");
+    let f2 = prx.try_recv().expect("second child note frame");
+    let m1: Value = serde_json::from_slice(&f1[wire::HEADER..]).unwrap();
+    let m2: Value = serde_json::from_slice(&f2[wire::HEADER..]).unwrap();
+    assert_eq!(m1["params"]["text"], "<hc>note-1</hc>");
+    assert_eq!(m2["params"]["text"], "<hc>note-2</hc>");
+    assert!(prx.try_recv().is_err());
+
     drop(core);
     let _ = std::fs::remove_dir_all(root);
 }

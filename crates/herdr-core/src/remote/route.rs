@@ -107,19 +107,27 @@ pub fn reply_in(core: &Core, conn: &Arc<Conn>, reply: Value) -> bool {
     line.map(|l| l.take_reply(reply)).is_some()
 }
 
-/// Notes for a parent on a peer: over its line now, else kept until it is back.
+/// Notes for a parent on a peer: framed one per child so each gets its own
+/// receiver budget; sent over its line now, else kept until it is back.
 pub fn tell_peer(core: &Core, st: &mut State, parent: &str, notes: &[String]) {
     let Some((prefix, local)) = parent.split_once('/') else { return };
     let Some(id) = st.peers.iter().find(|(id, p)| *id == prefix || p.name == prefix).map(|(id, _)| id.clone()) else {
         return;
     };
-    let message = json!({"jsonrpc": "2.0", "method": "notes", "params": {"parent": local, "text": notes.join("\n")}});
-    match st.peer_lines.get(&id) {
-        Some((_, line)) => line.message(&message),
-        None => {
-            st.peers.get_mut(&id).expect("found").outbox.push(message);
-            save_peers(core, st);
+    let line = st.peer_lines.get(&id).map(|(_, l)| l.clone());
+    let mut queued = false;
+    for note in notes {
+        let message = json!({"jsonrpc": "2.0", "method": "notes", "params": {"parent": local, "text": note}});
+        match &line {
+            Some(line) => line.message(&message),
+            None => {
+                st.peers.get_mut(&id).expect("found").outbox.push(message);
+                queued = true;
+            }
         }
+    }
+    if queued {
+        save_peers(core, st);
     }
 }
 
@@ -321,11 +329,10 @@ pub(super) async fn line(core: &Core, m: &Machine) -> Result<Arc<Line>, RpcError
 /// Sends a call to `m` and returns the reply with addresses as this core sees them.
 /// How long a call there may take: `machine_timeout`, plus the wait it asks
 /// for when it waits (`wait`, a waited `run` or `send`), and template readiness.
-fn wait_budget(config: &crate::config::Config, method: &str, params: &Value) -> Duration {
+/// The user's requested wait timeout (without transport or template allowances).
+fn user_wait_timeout(config: &crate::config::Config, params: &Value) -> Duration {
     let wait = params["timeout"].as_f64().unwrap_or_else(|| config.wait_timeout.unwrap_or(180.0));
-    // Only the remote core knows whether argv names one of its templates.
-    let ready = if method == "terminal.run" { crate::templates::ready_timeout() } else { Duration::ZERO };
-    ready + Duration::from_secs_f64(wait.clamp(0.0, 86_400.0))
+    Duration::from_secs_f64(wait.clamp(0.0, 86_400.0))
 }
 
 pub(super) fn deadline_for(core: &Core, method: &str, params: &Value) -> Duration {
@@ -335,12 +342,10 @@ pub(super) fn deadline_for(core: &Core, method: &str, params: &Value) -> Duratio
         let secs = params["timeout"].as_f64().unwrap_or(crate::exec::DEFAULT_TIMEOUT).clamp(0.0, 600.0);
         return config.machine_timeout() + Duration::from_secs_f64(secs) + Duration::from_secs(5);
     }
-    if waits(method, params) {
-        return config.machine_timeout() + wait_budget(&config, method, params);
-    }
     // Only the remote core knows whether argv names one of its templates.
     let ready = if method == "terminal.run" { crate::templates::ready_timeout() } else { Duration::ZERO };
-    config.machine_timeout() + ready
+    let wait = if waits(method, params) { user_wait_timeout(&config, params) } else { Duration::ZERO };
+    config.machine_timeout() + ready + wait
 }
 
 fn waits(method: &str, params: &Value) -> bool {
@@ -356,13 +361,15 @@ pub(super) fn line_lost(e: &RpcError) -> bool {
 /// started with; its output is read once it is done.
 async fn forward_waiting(core: &Core, m: &Machine, method: &str, mut params: Value) -> Result<Value, RpcError> {
     let config = crate::config::load(&core.paths.config).unwrap_or_default();
-    let deadline = tokio::time::Instant::now() + wait_budget(&config, method, &params);
+    let deadline = tokio::time::Instant::now() + user_wait_timeout(&config, &params);
     let mark = (method == "terminal.run").then(crate::platform::random_hex);
     if let Some(mark) = &mark {
         params["labels"]["hc.run"] = mark.clone().into();
     }
+    // Output waits subscribe only to future bytes on the remote side, so an
+    // interrupted output wait cannot check the missing interval; report line loss.
     let first = match forward_once(core, m, method, params.clone()).await {
-        Err(e) if line_lost(&e) && method != "terminal.send" => e,
+        Err(e) if line_lost(&e) && method != "terminal.send" && params["output"].is_null() => e,
         done => return done,
     };
     let caller = params["caller"].clone();
@@ -371,25 +378,40 @@ async fn forward_waiting(core: &Core, m: &Machine, method: &str, mut params: Val
         if tokio::time::Instant::now() >= deadline || !core.lock().machines.iter().any(|x| x.id == m.id) {
             return Err(first);
         }
-        tokio::select! {
+        let connected = tokio::select! {
             biased;
             () = crate::server::request_cancelled() => return Err(crate::server::cancelled()),
-            () = dialed(core, &m.id) => {}
-        }
-        if line(core, m).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            connected = tokio::time::timeout_at(deadline, line(core, m)) => connected,
+        };
+        let Ok(connected) = connected else {
+            return Err(first);
+        };
+        if connected.is_err() {
+            let until = (tokio::time::Instant::now() + Duration::from_millis(200)).min(deadline);
+            tokio::time::sleep_until(until).await;
             continue;
         }
         if target.is_none()
             && let Some(mark) = &mark
         {
-            let found = forward_once(core, m, "terminal.list", json!({"all": true, "labels": {"hc.run": mark}})).await;
+            let Ok(found) = tokio::time::timeout_at(
+                deadline,
+                forward_once(core, m, "terminal.list", json!({"all": true, "labels": {"hc.run": mark}})),
+            )
+            .await
+            else {
+                return Err(first);
+            };
             target = found.ok().and_then(|r| r["terminals"][0]["address"].as_str().map(String::from));
             if target.is_none() {
                 return Err(first); // it never started there
             }
         }
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now()).as_secs_f64();
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(first);
+        }
+        let left = deadline.saturating_duration_since(now).as_secs_f64();
         let (local, wait) = if method == "terminal.wait" {
             let mut retry = params.clone();
             retry["timeout"] = left.into();

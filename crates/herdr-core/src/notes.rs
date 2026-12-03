@@ -77,6 +77,37 @@ pub fn who(t: &Terminal) -> String {
     }
 }
 
+/// Keeps the trailing lines that fit in `budget` bytes (trimming from the front
+/// so the final diagnostic survives). If even the last line alone exceeds `budget`,
+/// keeps its valid UTF-8 suffix.
+fn fit_tail_lines(lines: &[String], budget: usize) -> Vec<&str> {
+    if lines.is_empty() || budget == 0 {
+        return Vec::new();
+    }
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for line in lines.iter().rev() {
+        let sep = usize::from(!kept.is_empty());
+        if used + sep + line.len() <= budget {
+            kept.push(line.as_str());
+            used += sep + line.len();
+        } else {
+            if kept.is_empty() {
+                let mut start = line.len().saturating_sub(budget);
+                while start < line.len() && !line.is_char_boundary(start) {
+                    start += 1;
+                }
+                if start < line.len() {
+                    kept.push(&line[start..]);
+                }
+            }
+            break;
+        }
+    }
+    kept.reverse();
+    kept
+}
+
 /// What a child can't say itself: it is blocked, it hit an error, or it is
 /// gone. Everything else it reports with hc send. `address`: the child as
 /// its parent calls it (`rohan/t7` from another machine). `last`: the last
@@ -100,11 +131,15 @@ fn note(t: &Terminal, address: &str, last: &[String]) -> String {
         (format!("exited ({how})"), "Read")
     };
     let name = t.name.as_ref().or(t.template.as_ref()).map(|n| format!(" {n}")).unwrap_or_default();
-    let gap = match last.is_empty() {
-        true => ". ".to_string(),
-        false => format!(". Last lines:\n{}\n", last.join("\n")),
-    };
-    format!("<hc>{address}{name} {what}{gap}{look}: hc read {address}</hc>")
+    let head = format!("<hc>{address}{name} {what}");
+    let tail = format!("{look}: hc read {address}</hc>");
+    let overhead = head.len() + ". Last lines:\n\n".len() + tail.len();
+    let kept = fit_tail_lines(last, crate::remote::MAX_AFAR_NOTE_BYTES.saturating_sub(overhead));
+    if kept.is_empty() {
+        format!("{head}. {tail}")
+    } else {
+        format!("{head}. Last lines:\n{}\n{tail}", kept.join("\n"))
+    }
 }
 
 impl Core {
@@ -394,6 +429,28 @@ mod tests {
             note(&r.terminals[&id], "t1", &last),
             "<hc>t1 reviewer exited (exit 3). Last lines:\na\nb[201~\tc\nRead: hc read t1</hc>"
         );
+    }
+
+    #[test]
+    fn long_exit_note_trims_output_from_front_and_keeps_identity_diagnostic_and_read_hint() {
+        let mut r = Registry::default();
+        let id = r.create(NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0).unwrap();
+        r.finish(id, Some(1), None, "exited", 1);
+        let mut lines: Vec<String> = (1..=20).map(|i| format!("early-{i:02}: {}", "x".repeat(240))).collect();
+        lines.push("FINAL DIAGNOSTIC: build failed at main.rs:42".into());
+        let rendered = note(&r.terminals[&id], "rohan/t1", &lines);
+        assert!(rendered.len() <= crate::remote::MAX_AFAR_NOTE_BYTES, "len={}", rendered.len());
+        assert!(rendered.starts_with("<hc>rohan/t1 exited (exit 1). Last lines:\n"));
+        assert!(rendered.contains("FINAL DIAGNOSTIC: build failed at main.rs:42"));
+        assert!(rendered.ends_with("\nRead: hc read rohan/t1</hc>"));
+        assert!(!rendered.contains("early-01:"), "earliest lines should be trimmed from the front");
+
+        // Even a single oversized multibyte line keeps its valid UTF-8 suffix plus identity and read hint.
+        let huge_single = vec![format!("{}TAIL_OK", "é".repeat(3000))];
+        let rendered_huge = note(&r.terminals[&id], "rohan/t1", &huge_single);
+        assert!(rendered_huge.len() <= crate::remote::MAX_AFAR_NOTE_BYTES);
+        assert!(rendered_huge.contains("TAIL_OK"));
+        assert!(rendered_huge.ends_with("\nRead: hc read rohan/t1</hc>"));
     }
 
     #[test]

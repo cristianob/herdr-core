@@ -583,7 +583,7 @@ const MAX_MIRROR_LINE_BYTES: usize = 1024 * 1024;
 const MAX_MIRROR_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CALLBACK_TASKS: usize = 16;
 const MAX_AFAR_NOTES_PER_PARENT: usize = 32;
-const MAX_AFAR_NOTE_BYTES: usize = 4096;
+pub(crate) const MAX_AFAR_NOTE_BYTES: usize = 4096;
 
 fn cap_utf8(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
