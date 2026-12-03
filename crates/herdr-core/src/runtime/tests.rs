@@ -809,7 +809,10 @@ async fn cancelled_stitch_restores_viewport_before_releasing_busy_gate() {
         st.holders.push(Link { writer, pid: 1, instance: "fake".into(), current: true, bye, bye_rx: Some(bye_rx) });
         let id = st
             .reg
-            .create(crate::terminals::NewTerminal { argv: vec!["tui".into()], ..Default::default() }, now_ms())
+            .create(
+                crate::terminals::NewTerminal { argv: vec!["tui".into()], cols: 40, rows: 6, ..Default::default() },
+                now_ms(),
+            )
             .unwrap();
         st.reg.terminals.get_mut(&id).unwrap().holder = Some("fake".into());
         st.screens.insert(id, Screen::new(40, 6, core.history_bytes()));
@@ -831,6 +834,19 @@ async fn cancelled_stitch_restores_viewport_before_releasing_busy_gate() {
     let mut init = b"\x1b[?1049h\x1b[?1000h\x1b[?1006h".to_vec();
     init.extend_from_slice(&render(44));
     core.output(&mut core.lock(), id, &init);
+
+    // First verify `no_stitch: true` returns only the visible screen without sending any wheel input.
+    let call = crate::api::Call { core: &core, conn: None, plain: None, can_wait: true };
+    let screen_only = crate::api::dispatch(
+        &call,
+        "terminal.read",
+        serde_json::json!({"terminal": crate::terminals::address(id), "lines": 1000, "no_stitch": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(screen_only["how"], "screen");
+    assert!(screen_only["text"].as_str().unwrap().contains("line 050"));
+    assert!(rx.try_recv().is_err(), "no_stitch read must not send wheel input to a live full-screen app");
 
     let (scrolled_up_tx, scrolled_up_rx) = tokio::sync::oneshot::channel();
     let c2 = core.clone();

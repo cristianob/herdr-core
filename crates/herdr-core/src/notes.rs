@@ -112,7 +112,7 @@ fn fit_tail_lines(lines: &[String], budget: usize) -> Vec<&str> {
 /// gone. Everything else it reports with hc send. `address`: the child as
 /// its parent calls it (`rohan/t7` from another machine). `last`: the last
 /// lines of a plain program that ended, shown before where to read more.
-fn note(t: &Terminal, address: &str, last: &[String]) -> String {
+fn note(t: &Terminal, address: &str, last: &[String], max_bytes: Option<usize>) -> String {
     let status = t.status.as_ref();
     let (what, look) = if blocked(t) {
         let kind = status.and_then(|s| s.kind.as_deref()).unwrap_or("waiting");
@@ -133,8 +133,13 @@ fn note(t: &Terminal, address: &str, last: &[String]) -> String {
     let name = t.name.as_ref().or(t.template.as_ref()).map(|n| format!(" {n}")).unwrap_or_default();
     let head = format!("<hc>{address}{name} {what}");
     let tail = format!("{look}: hc read {address}</hc>");
-    let overhead = head.len() + ". Last lines:\n\n".len() + tail.len();
-    let kept = fit_tail_lines(last, crate::remote::MAX_AFAR_NOTE_BYTES.saturating_sub(overhead));
+    let kept: Vec<&str> = match max_bytes {
+        Some(limit) => {
+            let overhead = head.len() + ". Last lines:\n\n".len() + tail.len();
+            fit_tail_lines(last, limit.saturating_sub(overhead))
+        }
+        None => last.iter().map(String::as_str).collect(),
+    };
     if kept.is_empty() {
         format!("{head}. {tail}")
     } else {
@@ -144,7 +149,7 @@ fn note(t: &Terminal, address: &str, last: &[String]) -> String {
 
 impl Core {
     /// The note about child `id`, called `address` by its parent.
-    fn note_for(&self, st: &State, id: u32, address: &str) -> String {
+    fn note_for(&self, st: &State, id: u32, address: &str, max_bytes: Option<usize>) -> String {
         let t = &st.reg.terminals[&id];
         // Any end the parent hasn't seen is news, a success too: a background
         // build that worked is what it waits to hear. A plain program's shows its last lines.
@@ -152,7 +157,7 @@ impl Core {
             true => last_lines(&self.screen_text(st, id).unwrap_or_default()),
             false => Vec::new(),
         };
-        note(t, address, &last)
+        note(t, address, &last, max_bytes)
     }
 
     /// Something notable happened to `id` (a turn ended, it got stuck, it exited).
@@ -242,7 +247,14 @@ impl Core {
                     }
                     let notes: Vec<String> = kids
                         .iter()
-                        .map(|id| self.note_for(&st, *id, &format!("{called}/{}", crate::terminals::address(*id))))
+                        .map(|id| {
+                            self.note_for(
+                                &st,
+                                *id,
+                                &format!("{called}/{}", crate::terminals::address(*id)),
+                                Some(crate::remote::MAX_AFAR_NOTE_BYTES),
+                            )
+                        })
                         .collect();
                     for id in &kids {
                         let t = st.reg.terminals.get_mut(id).expect("listed");
@@ -314,7 +326,7 @@ impl Core {
                 }
                 let kids = self.unseen(st, &crate::terminals::address(parent));
                 let mut text: Vec<String> =
-                    kids.iter().map(|id| self.note_for(st, *id, &st.reg.terminals[id].address)).collect();
+                    kids.iter().map(|id| self.note_for(st, *id, &st.reg.terminals[id].address, None)).collect();
                 let mut delivered_seqs = Vec::new();
                 let mut stale_seqs = Vec::new();
                 if let Some(notes) = st.afar_notes.get(&parent) {
@@ -408,25 +420,25 @@ mod tests {
         });
         t.status.as_mut().unwrap().state = "blocked".into();
         t.status.as_mut().unwrap().kind = Some("permission".into());
-        assert_eq!(note(t, "t1", &[]), "<hc>t1 reviewer is blocked (permission). See: hc read t1</hc>");
+        assert_eq!(note(t, "t1", &[], None), "<hc>t1 reviewer is blocked (permission). See: hc read t1</hc>");
         t.status.as_mut().unwrap().state = "error".into();
         t.status.as_mut().unwrap().msg = format!("rate limited\n{}", "x".repeat(500));
         assert_eq!(
-            note(t, "t1", &[]),
+            note(t, "t1", &[], None),
             "<hc>t1 reviewer hit an error: rate limited. See: hc read t1</hc>",
             "its first line"
         );
         t.status.as_mut().unwrap().msg.clear();
-        assert_eq!(note(t, "t1", &[]), "<hc>t1 reviewer hit an error. See: hc read t1</hc>");
+        assert_eq!(note(t, "t1", &[], None), "<hc>t1 reviewer hit an error. See: hc read t1</hc>");
         r.finish(id, Some(3), None, "exited", 1);
         assert_eq!(
-            note(&r.terminals[&id], "rohan/t1", &[]),
+            note(&r.terminals[&id], "rohan/t1", &[], Some(crate::remote::MAX_AFAR_NOTE_BYTES)),
             "<hc>rohan/t1 reviewer exited (exit 3). Read: hc read rohan/t1</hc>"
         );
         let last = last_lines("a\n\n  \nb\x1b[201~\tc\n");
         assert_eq!(last, ["a", "b[201~\tc"], "blanks and control characters dropped");
         assert_eq!(
-            note(&r.terminals[&id], "t1", &last),
+            note(&r.terminals[&id], "t1", &last, None),
             "<hc>t1 reviewer exited (exit 3). Last lines:\na\nb[201~\tc\nRead: hc read t1</hc>"
         );
     }
@@ -438,7 +450,14 @@ mod tests {
         r.finish(id, Some(1), None, "exited", 1);
         let mut lines: Vec<String> = (1..=20).map(|i| format!("early-{i:02}: {}", "x".repeat(240))).collect();
         lines.push("FINAL DIAGNOSTIC: build failed at main.rs:42".into());
-        let rendered = note(&r.terminals[&id], "rohan/t1", &lines);
+        // Local parent (`None`): keeps all lines under existing line-count/width limits without 4 KiB trimming.
+        let local = note(&r.terminals[&id], "t1", &lines, None);
+        assert!(local.len() > crate::remote::MAX_AFAR_NOTE_BYTES);
+        assert!(local.contains("early-01:"));
+        assert!(local.contains("FINAL DIAGNOSTIC: build failed at main.rs:42"));
+
+        // Remote parent (`Some(MAX_AFAR_NOTE_BYTES)`): trims from the front so identity, diagnostic, and read hint fit.
+        let rendered = note(&r.terminals[&id], "rohan/t1", &lines, Some(crate::remote::MAX_AFAR_NOTE_BYTES));
         assert!(rendered.len() <= crate::remote::MAX_AFAR_NOTE_BYTES, "len={}", rendered.len());
         assert!(rendered.starts_with("<hc>rohan/t1 exited (exit 1). Last lines:\n"));
         assert!(rendered.contains("FINAL DIAGNOSTIC: build failed at main.rs:42"));
@@ -447,7 +466,7 @@ mod tests {
 
         // Even a single oversized multibyte line keeps its valid UTF-8 suffix plus identity and read hint.
         let huge_single = vec![format!("{}TAIL_OK", "é".repeat(3000))];
-        let rendered_huge = note(&r.terminals[&id], "rohan/t1", &huge_single);
+        let rendered_huge = note(&r.terminals[&id], "rohan/t1", &huge_single, Some(crate::remote::MAX_AFAR_NOTE_BYTES));
         assert!(rendered_huge.len() <= crate::remote::MAX_AFAR_NOTE_BYTES);
         assert!(rendered_huge.contains("TAIL_OK"));
         assert!(rendered_huge.ends_with("\nRead: hc read rohan/t1</hc>"));

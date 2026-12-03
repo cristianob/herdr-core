@@ -935,6 +935,7 @@ async fn forward_waiting_reconnect_uses_only_remaining_user_timeout_and_fails_ou
         line2.take_reply(json!({"id": get_req["id"], "result": {"address": "t7", "state": "live"}}));
         let read_frame = rx2.recv().await.expect("read frame");
         let read_req: Value = serde_json::from_slice(&read_frame[wire::HEADER..]).unwrap();
+        assert_eq!(read_req["params"]["no_stitch"], true, "recovered run read must not scroll live full-screen apps");
         line2.take_reply(json!({"id": read_req["id"], "result": {"text": ""}}));
     });
     let res = route::forward(
@@ -1011,6 +1012,75 @@ async fn forward_waiting_reconnect_uses_only_remaining_user_timeout_and_fails_ou
     assert_eq!(m1["params"]["text"], "<hc>note-1</hc>");
     assert_eq!(m2["params"]["text"], "<hc>note-2</hc>");
     assert!(prx.try_recv().is_err());
+
+    // 5. Slow reply on reconnected terminal.wait stops at the absolute recovery deadline (not machine_timeout).
+    let (tx6, mut rx6) = mpsc::unbounded_channel();
+    let line6 = Line::new(tx6, &json!({}));
+    core.lock().lines.insert(m.id.clone(), LineState::Connected(line6.clone()));
+    let c6 = core.clone();
+    let m6 = m.clone();
+    let stalled_wait = tokio::spawn(async move {
+        let _ = rx6.recv().await.expect("first wait");
+        let (tx7, mut rx7) = mpsc::unbounded_channel();
+        let line7 = Line::new(tx7, &json!({}));
+        c6.lock().lines.insert(m6.id.clone(), LineState::Connected(line7));
+        line6.close();
+        c6.changed.notify_waiters();
+        let _ = rx7.recv().await.expect("retried wait");
+        // Keep line7 open without replying past the 0.25s recovery deadline.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    });
+    let started = std::time::Instant::now();
+    let err = route::forward(&core, &m, "terminal.wait", json!({"terminal": "t1", "timeout": 0.25})).await.unwrap_err();
+    assert!(route::line_lost(&err), "unknown wait outcome at deadline must return lost-line error, got: {err:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "slow reconnected wait must stop at absolute recovery deadline (0.25s), took {:?}",
+        started.elapsed()
+    );
+    stalled_wait.await.unwrap();
+
+    // 6. Stalled get/read collection on terminal.run stops at deadline and preserves known address + observed wait outcome.
+    let (tx8, mut rx8) = mpsc::unbounded_channel();
+    let line8 = Line::new(tx8, &json!({}));
+    core.lock().lines.insert(m.id.clone(), LineState::Connected(line8.clone()));
+    let c8 = core.clone();
+    let m8 = m.clone();
+    let stalled_collect = tokio::spawn(async move {
+        let _ = rx8.recv().await.expect("first run");
+        let (tx9, mut rx9) = mpsc::unbounded_channel();
+        let line9 = Line::new(tx9, &json!({}));
+        c8.lock().lines.insert(m8.id.clone(), LineState::Connected(line9.clone()));
+        line8.close();
+        c8.changed.notify_waiters();
+
+        let list_frame = rx9.recv().await.expect("list");
+        let list_req: Value = serde_json::from_slice(&list_frame[wire::HEADER..]).unwrap();
+        line9.take_reply(json!({"id": list_req["id"], "result": {"terminals": [{"address": "t8", "state": "live"}]}}));
+
+        let wait_frame = rx9.recv().await.expect("wait");
+        let wait_req: Value = serde_json::from_slice(&wait_frame[wire::HEADER..]).unwrap();
+        line9.take_reply(json!({"id": wait_req["id"], "result": {"ended": true, "reason": "exit", "exit_code": 7}}));
+
+        // Stall terminal.get past the 0.25s deadline.
+        let _ = rx9.recv().await.expect("get");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    });
+    let started = std::time::Instant::now();
+    let res = route::forward(&core, &m, "terminal.run", json!({"argv": ["sh"], "wait": true, "timeout": 0.25}))
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "stalled collection must stop at absolute recovery deadline, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(res["address"], "box/t8");
+    assert_eq!(res["state"], "finished");
+    assert_eq!(res["exit_code"], 7);
+    assert_eq!(res["wait"]["reason"], "exit");
+    assert_eq!(res["wait"]["exit_code"], 7);
+    stalled_collect.await.unwrap();
 
     drop(core);
     let _ = std::fs::remove_dir_all(root);
