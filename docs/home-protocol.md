@@ -14,9 +14,10 @@ New Homes use ML-DSA-65 for the CA and leaf certificates. The pinned CA stays
 the same across restarts and leaf renewals. Iroh endpoint IDs and membership
 signatures still use Ed25519.
 
-A locally observed key-exchange mismatch reports `that device needs hc update`.
-The core keeps its working peer lines and continues its usual retries. The
-Home status response can show a control dial mismatch as `control_error`.
+To diagnose a key-exchange mismatch, look for `that device needs hc update`
+in the receiving process's log. Check `home.log` for the Home service or
+`core.log` for a member core. The core keeps its working peer lines and
+continues its usual retries.
 
 ## Enrollment
 
