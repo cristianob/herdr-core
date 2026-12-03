@@ -446,11 +446,6 @@ pub struct ReadParams {
     #[arg(long, default_value_t = 0)]
     #[serde(default)]
     pub lines: usize,
-    /// Skip scrolling full-screen apps (used by recovered `terminal.run` reads).
-    #[arg(skip)]
-    #[schemars(skip)]
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub no_stitch: bool,
 }
 
 #[derive(Serialize, JsonSchema)]

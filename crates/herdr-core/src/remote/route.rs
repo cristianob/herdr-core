@@ -329,12 +329,6 @@ pub(super) async fn line(core: &Core, m: &Machine) -> Result<Arc<Line>, RpcError
 /// Sends a call to `m` and returns the reply with addresses as this core sees them.
 /// How long a call there may take: `machine_timeout`, plus the wait it asks
 /// for when it waits (`wait`, a waited `run` or `send`), and template readiness.
-/// The user's requested wait timeout (without transport or template allowances).
-fn user_wait_timeout(config: &crate::config::Config, params: &Value) -> Duration {
-    let wait = params["timeout"].as_f64().unwrap_or_else(|| config.wait_timeout.unwrap_or(180.0));
-    Duration::from_secs_f64(wait.clamp(0.0, 86_400.0))
-}
-
 pub(super) fn deadline_for(core: &Core, method: &str, params: &Value) -> Duration {
     let config = crate::config::load(&core.paths.config).unwrap_or_default();
     if method == "machine.exec" {
@@ -342,10 +336,17 @@ pub(super) fn deadline_for(core: &Core, method: &str, params: &Value) -> Duratio
         let secs = params["timeout"].as_f64().unwrap_or(crate::exec::DEFAULT_TIMEOUT).clamp(0.0, 600.0);
         return config.machine_timeout() + Duration::from_secs_f64(secs) + Duration::from_secs(5);
     }
+    let waits =
+        method == "terminal.wait" || (params["wait"] == true && matches!(method, "terminal.run" | "terminal.send"));
+    let wait = match params["timeout"].as_f64() {
+        Some(secs) => secs,
+        None => config.wait_timeout.unwrap_or(180.0),
+    };
     // Only the remote core knows whether argv names one of its templates.
     let ready = if method == "terminal.run" { crate::templates::ready_timeout() } else { Duration::ZERO };
-    let wait = if waits(method, params) { user_wait_timeout(&config, params) } else { Duration::ZERO };
-    config.machine_timeout() + ready + wait
+    config.machine_timeout()
+        + ready
+        + if waits { Duration::from_secs_f64(wait.clamp(0.0, 86_400.0)) } else { Duration::ZERO }
 }
 
 fn waits(method: &str, params: &Value) -> bool {
@@ -360,111 +361,56 @@ pub(super) fn line_lost(e: &RpcError) -> bool {
 /// again, until its own deadline. A run is found again by a label it was
 /// started with; its output is read once it is done.
 async fn forward_waiting(core: &Core, m: &Machine, method: &str, mut params: Value) -> Result<Value, RpcError> {
-    let config = crate::config::load(&core.paths.config).unwrap_or_default();
-    let deadline = tokio::time::Instant::now() + user_wait_timeout(&config, &params);
+    let deadline = tokio::time::Instant::now() + deadline_for(core, method, &params);
     let mark = (method == "terminal.run").then(crate::platform::random_hex);
     if let Some(mark) = &mark {
         params["labels"]["hc.run"] = mark.clone().into();
     }
-    // Output waits subscribe only to future bytes on the remote side, so an
-    // interrupted output wait cannot check the missing interval; report line loss.
     let first = match forward_once(core, m, method, params.clone()).await {
-        Err(e) if line_lost(&e) && method != "terminal.send" && params["output"].is_null() => e,
+        Err(e) if line_lost(&e) && method != "terminal.send" => e,
         done => return done,
     };
     let caller = params["caller"].clone();
     let mut target = params["terminal"].as_str().map(String::from);
-    let mut listed: Option<Value> = None;
     loop {
         if tokio::time::Instant::now() >= deadline || !core.lock().machines.iter().any(|x| x.id == m.id) {
             return Err(first);
         }
-        let connected = tokio::select! {
+        tokio::select! {
             biased;
             () = crate::server::request_cancelled() => return Err(crate::server::cancelled()),
-            connected = tokio::time::timeout_at(deadline, line(core, m)) => connected,
-        };
-        let Ok(connected) = connected else {
-            return Err(first);
-        };
-        if connected.is_err() {
-            let until = (tokio::time::Instant::now() + Duration::from_millis(200)).min(deadline);
-            tokio::time::sleep_until(until).await;
+            () = dialed(core, &m.id) => {}
+        }
+        if line(core, m).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         }
         if target.is_none()
             && let Some(mark) = &mark
         {
-            let Ok(found) = tokio::time::timeout_at(
-                deadline,
-                forward_once(core, m, "terminal.list", json!({"all": true, "labels": {"hc.run": mark}})),
-            )
-            .await
-            else {
-                return Err(first);
-            };
-            listed = found.ok().and_then(|r| r["terminals"].as_array()?.first().cloned());
-            target = listed.as_ref().and_then(|t| t["address"].as_str().map(String::from));
+            let found = forward_once(core, m, "terminal.list", json!({"all": true, "labels": {"hc.run": mark}})).await;
+            target = found.ok().and_then(|r| r["terminals"][0]["address"].as_str().map(String::from));
             if target.is_none() {
                 return Err(first); // it never started there
             }
         }
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Err(first);
-        }
-        // Leave a small slice inside `deadline` so a normal timeout reply and result
-        // collection finish before the absolute recovery deadline cuts them off.
-        const COLLECT_MARGIN: Duration = Duration::from_millis(50);
-        let left = deadline.saturating_duration_since(now).saturating_sub(COLLECT_MARGIN).as_secs_f64();
-        let (local, wait) = if method == "terminal.wait" {
-            let mut retry = params.clone();
-            retry["timeout"] = left.into();
-            (String::new(), retry)
-        } else {
-            let Some(terminal) = target.clone() else { return Err(first) };
-            let local = terminal.split_once('/').map_or(terminal.as_str(), |(_, t)| t).to_string();
-            (local.clone(), json!({"terminal": local, "timeout": left, "caller": caller}))
-        };
-        let r = match tokio::time::timeout_at(deadline, forward_once(core, m, "terminal.wait", wait)).await {
-            Ok(Err(e)) if line_lost(&e) => continue,
-            Ok(other) => other?,
-            Err(_) => return Err(first),
+        let Some(terminal) = target.clone() else { return Err(first) };
+        let local = terminal.split_once('/').map_or(terminal.as_str(), |(_, t)| t).to_string();
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now()).as_secs_f64();
+        let wait = json!({"terminal": local, "timeout": left, "caller": caller});
+        let r = match forward_once(core, m, "terminal.wait", wait).await {
+            Err(e) if line_lost(&e) => continue,
+            other => other?,
         };
         return Ok(match method {
             "terminal.run" => {
-                let mut record = match tokio::time::timeout_at(
-                    deadline,
-                    forward_once(core, m, "terminal.get", json!({"terminal": local})),
-                )
-                .await
-                {
-                    Ok(Ok(rec)) => rec,
-                    _ => {
-                        let mut fallback = listed.unwrap_or_else(
-                            || json!({"address": target.as_deref().unwrap_or(&local), "state": "live"}),
-                        );
-                        if r["reason"] == "exit" {
-                            fallback["state"] = "finished".into();
-                            for k in ["exit_code", "signal"] {
-                                if !r[k].is_null() {
-                                    fallback[k] = r[k].clone();
-                                }
-                            }
-                        }
-                        fallback
-                    }
-                };
-                let read = json!({"terminal": local, "lines": crate::api::FINISHED_LINES, "no_stitch": true});
-                let text = tokio::time::timeout_at(deadline, forward_once(core, m, "terminal.read", read))
-                    .await
-                    .ok()
-                    .and_then(|res| res.ok())
-                    .and_then(|res| res["text"].as_str().map(String::from))
-                    .unwrap_or_default();
+                let mut record = forward_once(core, m, "terminal.get", json!({"terminal": local})).await?;
+                let read = json!({"terminal": local, "lines": crate::api::FINISHED_LINES});
+                let text =
+                    forward_once(core, m, "terminal.read", read).await.map(|r| r["text"].clone()).unwrap_or_default();
                 let id = crate::terminals::parse_id(&local).unwrap_or_default();
                 record["wait"] = r;
-                record["output"] = crate::api::tail(text, id).into();
+                record["output"] = crate::api::tail(text.as_str().unwrap_or_default().to_string(), id).into();
                 record
             }
             "terminal.send" => json!({"status": r["status"], "turn": r["turn"], "wait": r}),

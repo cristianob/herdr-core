@@ -410,12 +410,10 @@ async fn terminal_label(core: Ctx<'_>, p: LabelParams) -> Result<Public, RpcErro
 async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadResult, RpcError> {
     let id = resolve(core, &p.terminal)?;
     core.saw(p.caller.as_deref(), id);
-    // A full-screen app keeps its history to itself: scroll it to read it (unless
-    // `no_stitch` asked for screen-only output on a live full-screen program).
+    // A full-screen app keeps its history to itself: scroll it to read it.
     let full_screen = core.lock().screens.get(&id).is_some_and(|s| s.alt_screen());
-    let req_lines = if full_screen && p.no_stitch { 0 } else { p.lines };
-    if full_screen && req_lines > 0 {
-        let lines = req_lines.min(FINISHED_LINES);
+    if full_screen && p.lines > 0 {
+        let lines = p.lines.min(FINISHED_LINES);
         let result = match core.stitch(id, lines).await {
             Some((text, complete, why)) => {
                 ReadResult { text, complete, how: "stitched".into(), why: why.map(Into::into) }
@@ -439,7 +437,7 @@ async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadResult, RpcEr
     let result = {
         let st = core.lock();
         let t = st.reg.terminals.get(&id).expect("resolved");
-        let lines = if t.is_live() { req_lines } else { req_lines.min(FINISHED_LINES) };
+        let lines = if t.is_live() { p.lines } else { p.lines.min(FINISHED_LINES) };
         let rows = t.rows as usize;
         let exact = t.screen == "exact";
         let text = core.screen_text(&st, id);
@@ -449,16 +447,16 @@ async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadResult, RpcEr
         let start = all.len().saturating_sub(rows + lines);
         // Asked for more than is kept, and more was printed than is kept: some is gone.
         let kept = all.len().saturating_sub(rows).min(lines);
-        if req_lines > kept && t.printed > (kept + rows) as u64 {
+        if p.lines > kept && t.printed > (kept + rows) as u64 {
             complete = false;
         }
-        if req_lines > 0 && !t.is_live() && t.full_screen {
+        if p.lines > 0 && !t.is_live() && t.full_screen {
             complete = false;
         }
         ReadResult {
             text: all[start..].join("\n"),
             complete,
-            how: if req_lines == 0 { "screen" } else { "history" }.into(),
+            how: if p.lines == 0 { "screen" } else { "history" }.into(),
             why: None,
         }
     };
