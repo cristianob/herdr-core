@@ -34,16 +34,13 @@ struct ReplyStart {
     draft_ended: bool,
 }
 
-type HeldSegment = (Option<(usize, u32)>, Vec<u8>);
-
 /// A person's typing, as it affects agent input to one terminal.
 #[derive(Default)]
 pub struct Gate {
     last_human: Option<Instant>,
-    /// An agent's input is going in right now: viewer input waits, tagged by source
-    /// `(conn_ptr, channel)` so a detached/revoked viewer's held bytes can be dropped.
+    /// An agent's input is going in right now: viewer input waits.
     busy: bool,
-    held: Vec<HeldSegment>,
+    held: Vec<u8>,
     held_human: bool,
     draft: usize,
     pasting: bool,
@@ -78,7 +75,7 @@ impl Gate {
                 let elapsed = at.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 crate::runtime::now_ms().saturating_sub(elapsed)
             }),
-            held: self.held.iter().flat_map(|(_, b)| b.iter().copied()).collect(),
+            held: self.held.clone(),
             held_human: self.held_human,
             draft: self.draft,
             pasting: self.pasting,
@@ -91,7 +88,7 @@ impl Gate {
         let elapsed = Duration::from_millis(crate::runtime::now_ms().saturating_sub(saved.last_human_ms));
         Self {
             last_human: Instant::now().checked_sub(elapsed),
-            held: if saved.held.is_empty() { Vec::new() } else { vec![(None, saved.held)] },
+            held: saved.held,
             held_human: saved.held_human,
             draft: saved.draft,
             pasting: saved.pasting,
@@ -294,15 +291,8 @@ impl Gate {
             Vec::new()
         } else {
             self.held_human = false;
-            std::mem::take(&mut self.held).into_iter().flat_map(|(_, b)| b).collect()
+            std::mem::take(&mut self.held)
         }
-    }
-
-    /// Drops buffered bytes from a viewer that detached (e.g. a revoked Home viewer)
-    /// while preserving surviving local/other-viewer bytes in order.
-    pub fn drop_viewer(&mut self, conn: &Arc<Conn>, channel: Option<u32>) {
-        let key = Arc::as_ptr(conn) as usize;
-        self.held.retain(|(src, _)| !matches!(src, Some((k, ch)) if *k == key && channel.is_none_or(|c| c == *ch)));
     }
 
     /// Viewer bytes: straight through, or held while an agent types.
@@ -318,16 +308,7 @@ impl Gate {
         }
         if self.busy {
             self.held_human |= human && !bytes.is_empty();
-            if !bytes.is_empty() {
-                let src = if human { viewer.map(|(c, ch)| (Arc::as_ptr(c) as usize, ch)) } else { None };
-                if let Some((last_src, buf)) = self.held.last_mut()
-                    && *last_src == src
-                {
-                    buf.extend_from_slice(bytes);
-                } else {
-                    self.held.push((src, bytes.to_vec()));
-                }
-            }
+            self.held.extend_from_slice(bytes);
             Vec::new()
         } else {
             bytes.to_vec()

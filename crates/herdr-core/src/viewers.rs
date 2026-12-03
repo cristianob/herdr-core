@@ -369,26 +369,15 @@ impl Core {
         let mut st = self.lock();
         self.unsubscribe(&mut st, conn, channel);
         let mut touched = Vec::new();
-        let mut detached = Vec::new();
         for (id, vs) in st.viewers.iter_mut() {
-            let mut any_left = false;
             let mut typing_left = false;
             vs.retain(|v| {
                 let leaves = Arc::ptr_eq(&v.conn, conn) && channel.is_none_or(|c| c == v.channel);
-                any_left |= leaves;
                 typing_left |= leaves && !v.observe;
                 !leaves
             });
-            if any_left {
-                detached.push(*id);
-            }
             if typing_left {
                 touched.push(*id);
-            }
-        }
-        for id in detached {
-            if let Some(gate) = st.gates.get_mut(&id) {
-                gate.drop_viewer(conn, channel);
             }
         }
         st.viewers.retain(|_, vs| !vs.is_empty());
