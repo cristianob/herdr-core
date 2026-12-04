@@ -14,18 +14,6 @@ pub(crate) use service::{restart_with, running_version};
 
 pub(crate) const FEATURE: &str = "home";
 
-pub(crate) fn require_enabled(enabled: bool) -> Result<(), crate::rpc::RpcError> {
-    if enabled {
-        Ok(())
-    } else {
-        Err(crate::rpc::RpcError::new(
-            "home_disabled",
-            "Home is disabled",
-            "set home = true under [experimental] in herdr-core/config.toml and restart the core",
-        ))
-    }
-}
-
 pub(crate) async fn peer_closed(peer: Option<&Peer>) {
     match peer {
         Some(peer) => peer.closed().await,

@@ -1,7 +1,5 @@
-use crate::paths::{Paths, read_state};
 use crate::runtime::{Core, State};
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 /// A core that dialed in, as this core remembers it (kept across restarts).
@@ -43,12 +41,4 @@ pub(crate) fn forget_home_peers(core: &Core, st: &mut State, permitted: &std::co
         }
     }
     save_peers(core, st);
-}
-
-pub(crate) fn load_peers(paths: &Paths, home_enabled: bool) -> io::Result<BTreeMap<String, Peer>> {
-    let mut peers: BTreeMap<String, Peer> = read_state(&paths.state.join("peers.json"))?;
-    if !home_enabled {
-        peers.retain(|_, peer| !peer.home);
-    }
-    Ok(peers)
 }

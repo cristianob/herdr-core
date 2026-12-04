@@ -995,8 +995,6 @@ pub fn join(paths: &Paths, mut args: Join) -> io::Result<Value> {
 
 #[doc(hidden)]
 pub fn join_client(paths: &Paths, invite: &str, name: Option<&str>) -> io::Result<Value> {
-    let config = crate::config::load(&paths.config).map_err(|e| error(e.message))?;
-    super::require_enabled(config.experimental.home).map_err(|e| error(e.message))?;
     let invite = Invite::decode(invite)?;
     super::member::join_client(paths, name.map(str::to_owned), invite)
 }

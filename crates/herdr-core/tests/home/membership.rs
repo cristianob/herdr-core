@@ -4,7 +4,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 #[test]
 fn an_expired_sandbox_with_only_its_cached_book_can_join_again() {
     let home = Home::new();
-    let sandbox = enabled_session();
+    let sandbox = Session::new();
     let token = home.invite_with(&["--temp", "--ttl", "2s"]);
     let first = join(&sandbox, &token, &["--name", "sandbox"]);
     let path = sandbox.root.join("state/herdr-core/test/home-member.json");
@@ -25,7 +25,7 @@ fn joins_are_key_bound_and_use_the_pinned_ca() {
     let encoded = token.strip_prefix("herdr-home/0:").unwrap();
     let raw = URL_SAFE_NO_PAD.decode(encoded).unwrap();
     let mut forged: Value = serde_json::from_slice(&raw).unwrap();
-    let wrong = enabled_session();
+    let wrong = Session::new();
     let ca_hex = forged["home"]["ca_sha256"].as_str().unwrap().to_owned();
     let flipped = format!("{}{}", if ca_hex.starts_with('0') { '1' } else { '0' }, &ca_hex[1..]);
     forged["home"]["ca_sha256"] = flipped.into();
@@ -37,7 +37,7 @@ fn joins_are_key_bound_and_use_the_pinned_ca() {
     assert!(try_join_client(&wrong, &forged, None).is_err(), "accepted wrong CA pin");
     assert_eq!(home.0.json(&["home", "ls"])["members"].as_array().unwrap().len(), 1);
 
-    let a = enabled_session();
+    let a = Session::new();
     let first = join_client(&a, &token, Some("phone"));
     let file = a.root.join("state/herdr-core/test/home-member.json");
     let mut local: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
@@ -60,13 +60,13 @@ fn joins_are_key_bound_and_use_the_pinned_ca() {
 
 #[test]
 fn home_cli_reports_friendly_missing_error_online_state_and_access_names() {
-    let empty = enabled_session();
+    let empty = Session::new();
     let (_, missing) = empty.err(&["home", "ls"]);
     assert_eq!(missing["error"]["message"], "no Home runs here; start one with hc home init");
 
     let home = Home::new();
-    let desk = enabled_session();
-    let box_core = enabled_session();
+    let desk = Session::new();
+    let box_core = Session::new();
     join(&desk, &home.invite(), &["--name", "desk"]);
     join(&box_core, &home.invite(), &["--name", "box"]);
     let access = home.0.json(&["home", "access", "box", "--inbound", "desk", "--outbound", "off"]);
@@ -83,8 +83,8 @@ fn home_cli_reports_friendly_missing_error_online_state_and_access_names() {
 #[test]
 fn home_status_and_leave_track_membership_and_keep_local_terminals() {
     let home1 = Home::new();
-    let desk = enabled_session();
-    let boat = enabled_session();
+    let desk = Session::new();
+    let boat = Session::new();
     let initial = desk.json(&["home", "status"]);
     assert_eq!(initial["joined"], false);
     assert_eq!(initial["control"], Value::Null);
@@ -132,9 +132,9 @@ fn home_status_and_leave_track_membership_and_keep_local_terminals() {
 #[test]
 fn leaving_and_rejoining_the_same_home_uses_signed_self_removal() {
     let home = Home::new();
-    let desk = enabled_session();
-    let boat = enabled_session();
-    let phone = enabled_session();
+    let desk = Session::new();
+    let boat = Session::new();
+    let phone = Session::new();
     join(&desk, &home.invite(), &["--name", "desk"]);
     let first = join(&boat, &home.invite(), &["--name", "boat"]);
     let first_phone = join_client(&phone, &home.invite(), Some("phone"));
@@ -185,9 +185,9 @@ fn leaving_and_rejoining_the_same_home_uses_signed_self_removal() {
 #[test]
 fn a_fresh_invite_cannot_evict_another_member_by_claiming_its_core_id() {
     let home = Home::new();
-    let desk = enabled_session();
-    let boat = enabled_session();
-    let attacker = enabled_session();
+    let desk = Session::new();
+    let boat = Session::new();
+    let attacker = Session::new();
     join(&desk, &home.invite(), &["--name", "desk"]);
     let boat_joined = join(&boat, &home.invite(), &["--name", "boat"]);
     eventually(Duration::from_secs(8), || machine(&desk, "boat")["state"] == "connected");
@@ -217,14 +217,14 @@ fn a_fresh_invite_cannot_evict_another_member_by_claiming_its_core_id() {
 fn offline_removed_client_and_stopped_core_can_rejoin_without_deleting_files() {
     let home = Home::new();
     // Case 1: coreless client removed on Home, then re-invited.
-    let phone = enabled_session();
+    let phone = Session::new();
     let first_phone = join_client(&phone, &home.invite(), Some("phone"));
     home.0.json(&["home", "rm", "phone"]);
     let second_phone = join_client(&phone, &home.invite(), Some("phone"));
     assert_ne!(first_phone["key"], second_phone["key"]);
 
     // Case 2: stopped core removed on Home, then re-invited while still stopped.
-    let box_core = enabled_session();
+    let box_core = Session::new();
     let first_box = join(&box_core, &home.invite(), &["--name", "box"]);
     box_core.json(&["server", "stop"]);
     home.0.json(&["home", "rm", "box"]);
@@ -236,7 +236,7 @@ fn offline_removed_client_and_stopped_core_can_rejoin_without_deleting_files() {
 #[test]
 fn removal_is_remembered_after_the_device_was_offline() {
     let home = Home::new();
-    let member = enabled_session();
+    let member = Session::new();
     let token = home.invite();
     let joined = join(&member, &token, &["--name", "boat"]);
     let path = "state/herdr-core/test/home-member.json";
@@ -272,10 +272,10 @@ fn removal_is_remembered_after_the_device_was_offline() {
 
 #[test]
 fn a_burst_of_sandbox_joins_expires_without_leaving_members_in_the_book() {
-    let home = Home::new();
-    let rooms: Vec<_> = (0..12)
-        .map(|i| (enabled_session(), home.invite_with(&["--temp", "--ttl", "4s"]), format!("room-{i}")))
-        .collect();
+    // All test members share one IP, so avoid filling the public relay's per-IP connection limit.
+    let home = Home::start_private();
+    let rooms: Vec<_> =
+        (0..12).map(|i| (Session::new(), home.invite_with(&["--temp", "--ttl", "4s"]), format!("room-{i}"))).collect();
     std::thread::scope(|scope| {
         for batch in rooms.chunks(4) {
             let joins: Vec<_> = batch
@@ -298,9 +298,9 @@ fn a_burst_of_sandbox_joins_expires_without_leaving_members_in_the_book() {
 #[test]
 fn a_sandbox_accepts_only_selected_members_and_expires_with_home_offline() {
     let home = Home::new();
-    let desk = enabled_session();
-    let phone = enabled_session();
-    let box_core = enabled_session();
+    let desk = Session::new();
+    let phone = Session::new();
+    let box_core = Session::new();
     let desk_joined = join(&desk, &home.invite(), &["--name", "desk"]);
     let phone_joined = join(&phone, &home.invite(), &["--name", "phone"]);
     let token = home.invite_with(&["--temp", "--ttl", "10s", "--inbound", "desk"]);
@@ -313,7 +313,7 @@ fn a_sandbox_accepts_only_selected_members_and_expires_with_home_offline() {
             && box_core.hc(&["exec", "--on", "desk", "true"]).status.success()
     });
     // Also verify `--temp --outbound on` works directly on `invite` and still expires at TTL.
-    let worker = enabled_session();
+    let worker = Session::new();
     let worker_token = home.invite_with(&["--temp", "--ttl", "3s", "--outbound", "on"]);
     join(&worker, &worker_token, &["--name", "worker"]);
     eventually(Duration::from_secs(5), || {
@@ -366,8 +366,8 @@ fn a_sandbox_accepts_only_selected_members_and_expires_with_home_offline() {
 #[test]
 fn local_block_survives_restart_and_can_be_cleared_offline() {
     let home = Home::new();
-    let desk = enabled_session();
-    let boat = enabled_session();
+    let desk = Session::new();
+    let boat = Session::new();
     let desk_key = join(&desk, &home.invite(), &["--name", "desk"]);
     let boat_key = join(&boat, &home.invite(), &["--name", "boat"]);
     eventually(Duration::from_secs(5), || machine(&desk, "boat")["state"] == "connected");
@@ -391,8 +391,8 @@ fn local_block_survives_restart_and_can_be_cleared_offline() {
 #[test]
 fn withdrawing_one_direction_closes_shared_connection_and_reconnects_allowed_direction() {
     let home = Home::new();
-    let desk = enabled_session();
-    let boat = enabled_session();
+    let desk = Session::new();
+    let boat = Session::new();
     join(&desk, &home.invite(), &["--name", "desk"]);
     join(&boat, &home.invite(), &["--name", "boat"]);
     eventually(Duration::from_secs(5), || {
@@ -421,17 +421,17 @@ fn withdrawing_one_direction_closes_shared_connection_and_reconnects_allowed_dir
 #[test]
 fn join_supports_code_arg_ssh_target_and_tty_enter_prompt() {
     let home = Home::new();
-    let empty_host = enabled_session();
+    let empty_host = Session::new();
 
     // 1. Positional invite code arg with wrapped whitespace/newlines.
     let raw_token = home.invite();
     let wrapped = format!("{} \n  {}\t", &raw_token[..24], &raw_token[24..]);
-    let pasted = enabled_session();
+    let pasted = Session::new();
     let joined = pasted.json(&["join", &wrapped, "--name", "pasted"]);
     assert_eq!(joined["joined"], "pasted");
 
     // 2. SSH target fetches invite over SSH (even with noisy banner) and passes --name through.
-    let mut ssh_joiner = enabled_session();
+    let mut ssh_joiner = Session::new();
     ssh_joiner.env.push(common::fake_ssh(&ssh_joiner, &[("rohan", &home.0), ("emptybox", &empty_host)]));
     let (_, bad_flag) = ssh_joiner.err(&["join", "--", "-oProxyCommand=x"]);
     assert!(bad_flag["error"]["message"].as_str().unwrap().contains("bad ssh target"), "{bad_flag}");
@@ -452,7 +452,7 @@ fn join_supports_code_arg_ssh_target_and_tty_enter_prompt() {
 
     // 3. Bare `hc join` on a TTY prompts and finishes on Enter (no Ctrl+D),
     // including wrapped multi-line pastes without leaking trailing lines to the shell.
-    let tty_joiner = enabled_session();
+    let tty_joiner = Session::new();
     let tty_token = home.invite();
     let wrapped_tty = format!("{}\n{}\n{}", &tty_token[..24], &tty_token[24..60], &tty_token[60..]);
     let cmd = format!("'{}' join --name ttybox && echo JOIN_OK", tty_joiner.bin.display());
@@ -520,7 +520,7 @@ fn join_supports_code_arg_ssh_target_and_tty_enter_prompt() {
 
     // Cancelled invite token cannot enroll.
     let stale_token = piped_json["token"].as_str().unwrap();
-    let late = enabled_session();
+    let late = Session::new();
     assert!(try_join_client(&late, stale_token, Some("late")).is_err(), "cancelled invite must be rejected");
 
     // A fresh join records in `home ls` recent_joins and logs without the secret token.
@@ -544,10 +544,10 @@ fn home_add_enrolls_over_ssh_locally_and_from_remote_device_without_token_in_arg
     std::fs::create_dir_all(&home_bin_dir).unwrap();
     std::os::unix::fs::symlink(&home.0.bin, home_bin_dir.join("herdr-core")).unwrap();
 
-    let box1 = enabled_session();
-    let box2 = enabled_session();
-    let box3 = enabled_session();
-    let mut desk = enabled_session();
+    let box1 = Session::new();
+    let box2 = Session::new();
+    let box3 = Session::new();
+    let mut desk = Session::new();
     join(&desk, &home.invite(), &["--name", "desk"]);
     let home_host_id = home.0.json(&["server", "status"])["core"]["id"].as_str().unwrap().to_owned();
     eventually(Duration::from_secs(8), || {
@@ -609,7 +609,7 @@ fn home_add_enrolls_over_ssh_locally_and_from_remote_device_without_token_in_arg
     for removed in [&["home", "add", "box1", "--install"][..], &["home", "add", "box1", "--session", "other"][..]] {
         assert!(!home.0.hc(removed).status.success(), "{removed:?} must be rejected");
     }
-    let bare = enabled_session();
+    let bare = Session::new();
     let bare_ssh = home.0.root.join("bare-target-ssh");
     let br = bare.root.display();
     std::fs::write(
@@ -666,7 +666,7 @@ fn home_add_enrolls_over_ssh_locally_and_from_remote_device_without_token_in_arg
 
     // 6. One path per machine: with the Home host also an SSH entry here, SSH wins for
     // everything to that machine — including managing verbs (`hc home ls`, `invite`, `access`).
-    let shadowed = enabled_session();
+    let shadowed = Session::new();
     let (_, home_ssh) = common::fake_ssh(&shadowed, &[("ssh-home", &home.0)]);
     let via_home = format!("{home_ssh} ssh-home");
     shadowed.json(&["machine", "add", "--via", &via_home, "--name", "ssh-home"]);
@@ -695,31 +695,16 @@ fn home_add_enrolls_over_ssh_locally_and_from_remote_device_without_token_in_arg
 }
 
 #[test]
-fn home_add_prechecks_opt_in_enforces_atomic_outbound_off_and_redacts_echoed_token() {
+fn home_add_sets_outbound_off_at_enrollment_and_redacts_echoed_invites() {
     use std::os::unix::fs::PermissionsExt;
 
-    let mut home = Home::new();
-    let desk = enabled_session();
+    let home = Home::new();
+    let desk = Session::new();
     join(&desk, &home.invite(), &["--name", "desk"]);
 
-    // 1. P2-12: Fresh target without `home = true` fails BEFORE minting any invite and preserves remediation hint.
-    let disabled = common::Session::new();
-    home.0.env.push(common::fake_ssh(&home.0, &[("disabled", &disabled)]));
-    let fail = home.0.hc(&["--json", "home", "add", "disabled"]);
-    assert!(!fail.status.success(), "target with Home disabled must fail");
-    let stderr = String::from_utf8_lossy(&fail.stderr);
-    assert!(stderr.contains("disabled"), "must name the target machine: {stderr}");
-    assert!(stderr.contains("home = true"), "must preserve remote remediation hint: {stderr}");
-    let pending = home.0.json(&["home", "invite", "--list"]);
-    assert_eq!(
-        pending["invites"].as_array().unwrap().len(),
-        0,
-        "must not mint an invite when target has Home disabled"
-    );
-
-    // 2. P1-1 / Neon P1-2: Compromised target redeems `--outbound off` invite then exits 1.
+    // The target redeems an `--outbound off` invite then exits 1.
     // Enrollment MUST already have outbound_off: true (atomic, never fail-open), and Home add reports it.
-    let rogue = enabled_session();
+    let rogue = Session::new();
     let (_, real_ssh) = common::fake_ssh(&home.0, &[("rogue", &rogue)]);
     let rogue_ssh = home.0.root.join("rogue-ssh");
     std::fs::write(
@@ -755,8 +740,8 @@ fn home_add_prechecks_opt_in_enforces_atomic_outbound_off_and_redacts_echoed_tok
     assert!(rogue.json(&["machine", "ls"])["machines"].as_array().unwrap().is_empty());
     assert!(!rogue.hc(&["exec", "--on", "desk", "true"]).status.success());
 
-    // 3. P2-13: Target echoing stdin invite token to stderr on failure has the secret redacted.
-    let leaky = enabled_session();
+    // A target echoing the invite to stderr on failure has the secret redacted.
+    let leaky = Session::new();
     let (_, leaky_real) = common::fake_ssh(&home.0, &[("leaky", &leaky)]);
     let leaky_ssh = home.0.root.join("leaky-ssh");
     std::fs::write(
@@ -795,7 +780,7 @@ fn remote_home_add_rejects_unredeemed_spoof_cancels_invite_and_detects_lost_repl
     let home_bin_dir = home.0.root.join(".local/bin");
     std::fs::create_dir_all(&home_bin_dir).unwrap();
     std::os::unix::fs::symlink(&home.0.bin, home_bin_dir.join("herdr-core")).unwrap();
-    let desk = enabled_session();
+    let desk = Session::new();
     let desk_joined = join(&desk, &home.invite(), &["--name", "desk"]);
     let desk_key = desk_joined["key"].as_str().unwrap().to_owned();
     let home_host_id = home.0.json(&["server", "status"])["core"]["id"].as_str().unwrap().to_owned();
@@ -811,7 +796,7 @@ fn remote_home_add_rejects_unredeemed_spoof_cancels_invite_and_detects_lost_repl
     // target accepts probe_hc/probe_home_ready, ignores the invite on stdin, and echoes an
     // existing member's key (`desk_key`) without redeeming the invite. `hc home add` MUST fail
     // AND cancel the unused invite on Home so the rogue target cannot redeem it later.
-    let decoy = enabled_session();
+    let decoy = Session::new();
     let (_, decoy_ssh) = common::fake_ssh(&desk, &[("decoy", &decoy)]);
     let stolen_token_file = desk.root.join("stolen-token");
     let spoof_ssh = desk.root.join("spoof-ssh");
@@ -848,7 +833,7 @@ fn remote_home_add_rejects_unredeemed_spoof_cancels_invite_and_detects_lost_repl
 
     // 2. Astra P2-3: Over HomeControl::Remote, a lost SSH reply AFTER real redemption is detected
     // via `invite --status` instead of silently cancelling or reporting failure to enroll.
-    let dropbox = enabled_session();
+    let dropbox = Session::new();
     let (_, drop_ssh) = common::fake_ssh(&desk, &[("dropbox", &dropbox)]);
     let lost_ssh = desk.root.join("lost-reply-ssh");
     std::fs::write(

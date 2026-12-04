@@ -13,18 +13,6 @@ pub(crate) use serde_json::{Value, json};
 pub(crate) use std::net::TcpListener;
 pub(crate) use std::time::{Duration, Instant};
 
-pub(crate) fn set_home(session: &Session, enabled: bool) {
-    let config = session.root.join("config/herdr-core/config.toml");
-    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    std::fs::write(config, format!("[experimental]\nhome = {enabled}\n")).unwrap();
-}
-
-pub(crate) fn enabled_session() -> Session {
-    let session = Session::new();
-    set_home(&session, true);
-    session
-}
-
 pub(crate) fn rpc(session: &Session, method: &str, params: Value) -> Value {
     use std::io::{BufRead, BufReader, Write};
     let mut stream = std::os::unix::net::UnixStream::connect(session.socket()).unwrap();
@@ -43,14 +31,14 @@ impl Home {
     }
 
     pub(crate) fn start(host_flag: &str, host: &str) -> Self {
-        let home = Self(enabled_session());
+        let home = Self(Session::new());
         let port = free_port();
         home.0.json(&["home", "init", host_flag, host, "--port", &port]);
         home
     }
 
     pub(crate) fn start_private() -> Self {
-        let home = Self(enabled_session());
+        let home = Self(Session::new());
         let port = free_port();
         home.0.json(&["home", "init", "--port", &port]);
         home

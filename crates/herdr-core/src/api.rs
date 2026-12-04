@@ -24,11 +24,9 @@ pub const FEATURES: &[&str] = &[
     "automatic_input",
     "restart_environment",
     "put_chunks",
+    crate::home::FEATURE,
 ];
 
-pub(crate) fn features(core: &Core) -> Vec<&'static str> {
-    FEATURES.iter().copied().chain(core.home_enrollment.is_some().then_some(crate::home::FEATURE)).collect()
-}
 pub const FINISHED_LINES: usize = 1000;
 /// Terminal identity variables replaced by the core's defaults unless explicitly overridden.
 pub const IDENTITY_VARS: &[&str] = &["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM"];
@@ -46,26 +44,9 @@ pub(crate) use run::{child_env, not_stopping, tail, terminal_env, terminal_ident
 pub use types::*;
 use waiting::*;
 
-/// The default API as an OpenRPC document (Home hidden until enabled).
+/// The API as an OpenRPC document.
 pub fn openrpc() -> serde_json::Value {
-    openrpc_for(false)
-}
-
-pub fn openrpc_for(home_enabled: bool) -> serde_json::Value {
-    let (mut methods, mut defs) = discover();
-    if !home_enabled {
-        methods.retain(|m| !m["name"].as_str().is_some_and(|name| name.starts_with("home.")));
-        defs.retain(|name, _| !name.starts_with("Home"));
-        if let Some(mv) = defs.get_mut("MachineView") {
-            if let Some(props) = mv.get_mut("properties").and_then(serde_json::Value::as_object_mut) {
-                props.remove("home");
-                props.remove("shadows_home");
-            }
-            if let Some(req) = mv.get_mut("required").and_then(serde_json::Value::as_array_mut) {
-                req.retain(|v| !matches!(v.as_str(), Some("home" | "shadows_home")));
-            }
-        }
-    }
+    let (methods, defs) = discover();
     crate::rpc::openrpc(methods, defs, &version(), GENERATION)
 }
 
@@ -105,13 +86,13 @@ methods! { Ctx<'_>;
         errors ["invalid_params"];
     "home.status" => home_status, Empty => HomeStatusResult,
         "This core's Home enrollment, control connection state, and local blocks.",
-        errors ["denied", "home_disabled", "internal"];
+        errors ["denied", "internal"];
     "home.leave" => home_leave, Empty => HomeLeaveResult,
         "Forget this core's Home enrollment and disconnect Home machines. Local terminals keep running.",
-        errors ["denied", "home_disabled", "unavailable", "internal"];
+        errors ["denied", "unavailable", "internal"];
     "home.block" => home_block, HomeBlockParams => HomeBlockResult,
         "Block or unblock a Home member on this core.",
-        errors ["denied", "home_disabled", "invalid_params", "unavailable", "internal"];
+        errors ["denied", "invalid_params", "unavailable", "internal"];
     "terminal.run" => terminal_run, RunParams => RunResult,
         "Start a program in a new terminal; or, when argv[0] names a template, start its command and send its body plus the rest of argv as the first message once the agent is ready. Returns once it runs (and the first message is sent or not).",
         errors ["invalid_params", "name_taken", "spawn_failed", "unavailable", "invalid_template", "not_found", "machine_unknown", "config", "denied"];
@@ -209,13 +190,6 @@ methods! { Ctx<'_>;
         errors [];
 }
 
-pub async fn dispatch(ctx: Ctx<'_>, method: &str, params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
-    if method.starts_with("home.") {
-        crate::home::require_enabled(ctx.home_enrollment.is_some())?;
-    }
-    dispatch_table(ctx, method, params).await
-}
-
 fn version() -> String {
     env!("CARGO_PKG_VERSION").into()
 }
@@ -245,12 +219,8 @@ async fn hello(core: Ctx<'_>, p: HelloParams) -> Result<HelloResult, RpcError> {
         version: version(),
         core: core.info.clone(),
         framed: p.framed,
-        methods: METHOD_NAMES
-            .iter()
-            .filter(|m| core.home_enrollment.is_some() || !m.starts_with("home."))
-            .map(|m| m.to_string())
-            .collect(),
-        features: features(core.core).into_iter().map(String::from).collect(),
+        methods: METHOD_NAMES.iter().map(|m| m.to_string()).collect(),
+        features: FEATURES.iter().map(|m| m.to_string()).collect(),
         login_session: core.login_session,
         keeps_running_after_logout,
         logout_linger_user,
@@ -753,7 +723,6 @@ async fn machine_add(core: Ctx<'_>, p: MachineAddParams) -> Result<crate::machin
 }
 
 async fn home_status(core: Ctx<'_>, _: Empty) -> Result<HomeStatusResult, RpcError> {
-    crate::home::require_enabled(core.home_enrollment.is_some())?;
     if from_afar(core) {
         return Err(RpcError::new("denied", "inspect Home status from this core's console", ""));
     }
@@ -761,7 +730,6 @@ async fn home_status(core: Ctx<'_>, _: Empty) -> Result<HomeStatusResult, RpcErr
 }
 
 async fn home_leave(core: Ctx<'_>, _: Empty) -> Result<HomeLeaveResult, RpcError> {
-    crate::home::require_enabled(core.home_enrollment.is_some())?;
     if from_afar(core) {
         return Err(RpcError::new("denied", "leave a Home from this core's console", ""));
     }
@@ -769,7 +737,6 @@ async fn home_leave(core: Ctx<'_>, _: Empty) -> Result<HomeLeaveResult, RpcError
 }
 
 async fn home_block(core: Ctx<'_>, p: HomeBlockParams) -> Result<HomeBlockResult, RpcError> {
-    crate::home::require_enabled(core.home_enrollment.is_some())?;
     if from_afar(core) {
         return Err(RpcError::new("denied", "change blocks from this core's console", ""));
     }
@@ -856,6 +823,6 @@ async fn machine_rm(core: Ctx<'_>, p: MachineParams) -> Result<RemoveResult, Rpc
     Ok(RemoveResult { removed: gone.name })
 }
 
-async fn rpc_discover(core: Ctx<'_>, _: Empty) -> Result<serde_json::Value, RpcError> {
-    Ok(openrpc_for(core.home_enrollment.is_some()))
+async fn rpc_discover(_: Ctx<'_>, _: Empty) -> Result<serde_json::Value, RpcError> {
+    Ok(openrpc())
 }

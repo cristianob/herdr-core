@@ -243,6 +243,38 @@ text rewriting needed: only the edit travels.
 Remote paths start at that machine's home unless you set `--cwd`; local
 paths start at your current folder. Prefer explicit paths for remote work.
 
+## Home
+
+A Home shares machines so you can open terminals on them from your other
+devices. Run `hc home init` on the machine that will host it. By default it
+listens on your local network, including Tailscale, on port 7501. For devices
+outside that network, pass `--ip <address>` or `--host <name>` to make it public
+with a relay. Public Homes default to port 443. Use `--port <port>` to change
+either default.
+
+Print a one-use, ten-minute code with `hc home invite`. On the other machine,
+run `hc join` and paste the code, pass the code directly, or use
+`hc join <ssh-host>` to fetch it over SSH. `hc home add <ssh-target>` enrolls
+another machine over SSH and installs Herdr there if needed. Home machines
+appear alongside your other machines in `hc machine ls`. If you already have
+an SSH entry for a Home machine, Herdr uses SSH until you remove that entry
+with `hc machine rm <machine>`.
+
+`hc home ls` shows members and their access. Use `hc home access <member>` to
+see or change who can open terminals there (`--inbound`) and whether that
+member can reach other machines (`--outbound`). Members default to inbound
+everyone and outbound on. Any member with terminal access to the Home
+machine can manage the Home. `hc home rm <member>` removes a member across
+the Home. `hc home block <member>` blocks them on this machine immediately,
+even when the Home is offline. Use `--off` to unblock.
+
+Use `--temp --ttl 30m` with `hc home invite` or `hc home add` to enroll a
+sandbox that expires after 30 minutes. Sandboxes default to outbound off
+and you can override that with `--outbound on`. With outbound off, helpers
+cannot open, read, wait on, or control terminals on other machines. They
+can use `hc send <parent>` to report to the terminal that started them,
+without `--force`. Automatic child notes still go through.
+
 ## Status, recovery, and cleanup
 
 - State is `live` or `finished`. Status comes from the program's OSC 7501

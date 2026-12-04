@@ -399,6 +399,150 @@
         ],
         "type": "object"
       },
+      "HomeBlockResult": {
+        "properties": {
+          "blocked": {
+            "type": "boolean"
+          },
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "blocked"
+        ],
+        "type": "object"
+      },
+      "HomeBlockedMember": {
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      },
+      "HomeLeaveResult": {
+        "properties": {
+          "home_notified": {
+            "description": "Whether the Home accepted the signed self-removal before forgetting the key locally.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "left": {
+            "description": "True if a saved Home enrollment was forgotten; false if already not in a Home.",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "The departed member's name on the Home, when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "left"
+        ],
+        "type": "object"
+      },
+      "HomeShadowedMember": {
+        "properties": {
+          "machine": {
+            "description": "Local SSH machine name colliding on the same core id.",
+            "type": "string"
+          },
+          "member": {
+            "description": "Home member name hidden by the local SSH entry.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "member",
+          "machine"
+        ],
+        "type": "object"
+      },
+      "HomeStatusResult": {
+        "properties": {
+          "address": {
+            "description": "Primary Home server address (`host:port`, when joined).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "blocked": {
+            "description": "Members locally blocked on this core.",
+            "items": {
+              "$ref": "#/components/schemas/HomeBlockedMember"
+            },
+            "type": "array"
+          },
+          "control": {
+            "description": "Control link state: `connected`, `offline`, or `removed`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "control_error": {
+            "description": "An observed compatibility problem with the control link.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "home_id": {
+            "description": "Home endpoint id (when joined).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "joined": {
+            "description": "Whether this core has a saved Home enrollment.",
+            "type": "boolean"
+          },
+          "key": {
+            "description": "This core's member endpoint id (when joined).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "This core's member name in the Home (when known).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shadowed": {
+            "description": "Home members hidden by a local SSH machine with the same core id.",
+            "items": {
+              "$ref": "#/components/schemas/HomeShadowedMember"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "joined",
+          "blocked"
+        ],
+        "type": "object"
+      },
       "IdleOrWorking": {
         "enum": [
           "idle",
@@ -604,6 +748,10 @@
       "MachineView": {
         "description": "A machine as `machine ls` and `ls` show it: its profile and its line now.",
         "properties": {
+          "home": {
+            "description": "This machine is enrolled in the Home.",
+            "type": "boolean"
+          },
           "host": {
             "description": "What that core calls itself (its hostname).",
             "type": "string"
@@ -634,6 +782,13 @@
           },
           "session": {
             "description": "The hc session there (null: its default).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shadows_home": {
+            "description": "When this local SSH entry hides a Home member with the same core id, that member's name.",
             "type": [
               "string",
               "null"
@@ -1717,6 +1872,131 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/StopResult"
+        }
+      }
+    },
+    {
+      "description": "This core's Home enrollment, control connection state, and local blocks.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "home.status",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HomeStatusResult"
+        }
+      }
+    },
+    {
+      "description": "Forget this core's Home enrollment and disconnect Home machines. Local terminals keep running.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "home.leave",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HomeLeaveResult"
+        }
+      }
+    },
+    {
+      "description": "Block or unblock a Home member on this core.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        }
+      ],
+      "name": "home.block",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Home member name or key.",
+          "name": "member",
+          "required": true,
+          "schema": {
+            "description": "Home member name or key.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Allow this member again under the Home's access rules.",
+          "name": "off",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Allow this member again under the Home's access rules.",
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HomeBlockResult"
         }
       }
     },

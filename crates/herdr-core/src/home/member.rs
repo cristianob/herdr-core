@@ -794,15 +794,18 @@ pub(crate) async fn leave(core: &Arc<Core>) -> Result<crate::api::HomeLeaveResul
 }
 
 pub(crate) fn reload(core: &Arc<Core>) -> io::Result<()> {
-    let Some(enrollment) = &core.home_enrollment else { return Ok(()) };
-    let mut sender = enrollment.0.lock().unwrap();
+    let mut sender = core.home_enrollment.0.lock().unwrap();
     if let Some(sender) = sender.as_ref() {
         sender.send_replace(());
         return Ok(());
     }
     let path = core.paths.state.join("home-member.json");
-    let Some(local) = read_state::<Option<Local>>(&path)?.filter(|local| local.snapshot.is_some()) else {
-        return Ok(());
+    let local = match read_state::<Option<Local>>(&path) {
+        Ok(Some(local)) if local.snapshot.is_some() => local,
+        missing => {
+            crate::remote::forget_home_peers(core, &mut core.lock(), &BTreeSet::new());
+            return missing.map(drop);
+        }
     };
     let (tx, mut changes) = tokio::sync::watch::channel(());
     *sender = Some(tx);

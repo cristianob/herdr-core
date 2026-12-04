@@ -634,7 +634,7 @@ pub(super) fn run(location: &Location, args: HomeAddArgs) -> io::Result<Value> {
         Err(e) => return Err(format_remote_err(&target, e)),
     }
 
-    // Verify Home support and explicit opt-in on the target BEFORE minting any invitation.
+    // Verify Home support on the target before minting an invitation.
     machines::probe_home_ready(&paths, reach, None).map_err(|e| format_remote_err(&target, e))?;
 
     let minted = mint_invite(location, &paths, &control, &args, &expected_inbound)?;

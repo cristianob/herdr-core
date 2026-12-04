@@ -186,7 +186,7 @@ macro_rules! methods {
             $crate::rpc::share_definitions(methods, generator.take_definitions(true))
         }
 
-        pub(crate) async fn dispatch_table(ctx: $ctx, method: &str, params: serde_json::Value)
+        pub async fn dispatch(ctx: $ctx, method: &str, params: serde_json::Value)
             -> Result<serde_json::Value, $crate::rpc::RpcError> {
             match method {
                 $($name => {

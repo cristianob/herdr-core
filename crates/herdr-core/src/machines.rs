@@ -413,8 +413,7 @@ fn parse_cli_error(err: &Value) -> RpcError {
     rpc
 }
 
-/// Checks that `hc` on the remote target supports Home and has Home explicitly enabled
-/// before minting an invitation. Preserves the remote remediation hint on failure.
+/// Checks whether the target supports Home before minting an invitation.
 pub fn probe_home_ready(paths: &crate::paths::Paths, to: Reach<'_>, session: Option<&str>) -> Result<(), RpcError> {
     check_target(to)?;
     if let Some(s) = session {

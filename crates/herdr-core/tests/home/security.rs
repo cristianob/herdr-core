@@ -3,8 +3,8 @@ use crate::*;
 #[test]
 fn outbound_off_sandbox_can_send_only_to_parent_and_everything_else_is_refused() {
     let home = Home::new();
-    let owner = enabled_session();
-    let sandbox = enabled_session();
+    let owner = Session::new();
+    let sandbox = Session::new();
     join(&owner, &home.invite(), &["--name", "owner"]);
     join(&sandbox, &home.invite_with(&["--temp", "--ttl", "5m", "--inbound", "owner"]), &["--name", "sandbox"]);
     eventually(Duration::from_secs(10), || machine(&owner, "sandbox")["state"] == "connected");
@@ -95,8 +95,8 @@ fn outbound_off_sandbox_can_send_only_to_parent_and_everything_else_is_refused()
 #[test]
 fn toggling_outbound_off_applies_immediately_without_restarting_cores() {
     let home = Home::new();
-    let a = enabled_session();
-    let b = enabled_session();
+    let a = Session::new();
+    let b = Session::new();
     join(&a, &home.invite(), &["--name", "a"]);
     join(&b, &home.invite(), &["--name", "b"]);
     eventually(Duration::from_secs(10), || machine(&a, "b")["state"] == "connected");
@@ -144,8 +144,8 @@ fn toggling_outbound_off_applies_immediately_without_restarting_cores() {
 #[test]
 fn restored_backup_cannot_resurrect_removed_device() {
     let home = Home::new();
-    let desk = enabled_session();
-    let thief = enabled_session();
+    let desk = Session::new();
+    let thief = Session::new();
     join(&desk, &home.invite(), &["--name", "desk"]);
     join(&thief, &home.invite(), &["--name", "thief"]);
     eventually(Duration::from_secs(8), || {
@@ -224,8 +224,8 @@ fn restored_backup_cannot_resurrect_removed_device() {
 #[test]
 fn parent_wait_children_wakes_immediately_on_remote_sandbox_report() {
     let home = Home::new();
-    let owner = enabled_session();
-    let sandbox = enabled_session();
+    let owner = Session::new();
+    let sandbox = Session::new();
     join(&owner, &home.invite(), &["--name", "owner"]);
     join(&sandbox, &home.invite_with(&["--temp", "--ttl", "5m", "--inbound", "owner"]), &["--name", "sandbox"]);
     eventually(Duration::from_secs(10), || machine(&owner, "sandbox")["state"] == "connected");
@@ -285,8 +285,8 @@ fn parent_wait_children_wakes_immediately_on_remote_sandbox_report() {
 #[test]
 fn policy_narrowing_cancels_inflight_wait_and_drops_pre_narrowing_notes() {
     let home = Home::new();
-    let a = enabled_session();
-    let b = enabled_session();
+    let a = Session::new();
+    let b = Session::new();
     join(&a, &home.invite(), &["--name", "a"]);
     join(&b, &home.invite(), &["--name", "b"]);
     eventually(Duration::from_secs(10), || machine(&a, "b")["state"] == "connected");
@@ -404,8 +404,8 @@ fn policy_narrowing_cancels_inflight_wait_and_drops_pre_narrowing_notes() {
 #[test]
 fn disconnecting_sandbox_mid_paste_gap_does_not_wedge_parent_viewer() {
     let home = Home::new();
-    let owner = enabled_session();
-    let sandbox = enabled_session();
+    let owner = Session::new();
+    let sandbox = Session::new();
     join(&owner, &home.invite(), &["--name", "owner"]);
     join(&sandbox, &home.invite_with(&["--temp", "--ttl", "5m", "--inbound", "owner"]), &["--name", "sandbox"]);
     eventually(Duration::from_secs(10), || machine(&owner, "sandbox")["state"] == "connected");

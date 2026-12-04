@@ -24,7 +24,7 @@ use persistence::RegistryWriter;
 pub struct Core {
     pub info: CoreInfo,
     pub(crate) home: Mutex<Option<Arc<crate::home::Home>>>,
-    pub(crate) home_enrollment: Option<crate::home::Enrollment>,
+    pub(crate) home_enrollment: crate::home::Enrollment,
     pub login_session: Option<platform::LoginSession>,
     pub started: Instant,
     pub stop: Notify,
@@ -232,17 +232,14 @@ impl Core {
             Default::default()
         });
         std::fs::create_dir_all(paths.state.join("screens"))?;
-        let home_on = crate::config::load(&paths.config).is_ok_and(|config| config.experimental.home);
         let mut machines: Vec<crate::machines::Machine> = read_state(&paths.state.join("machines.json"))?;
-        if !home_on {
-            machines.retain(|machine| !machine.is_home());
-        }
-        let peers = crate::remote::load_peers(&paths, home_on)?;
+        machines.retain(|machine| !machine.is_home());
+        let peers = read_state(&paths.state.join("peers.json"))?;
         let (jobs, jobs_rx) = tokio::sync::mpsc::unbounded_channel();
         let core = Arc::new(Core {
             info,
             home: Default::default(),
-            home_enrollment: home_on.then(Default::default),
+            home_enrollment: Default::default(),
             login_session: platform::login_session(),
             started: Instant::now(),
             stop: Notify::new(),

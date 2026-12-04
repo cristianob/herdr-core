@@ -89,13 +89,11 @@ enum Cmd {
         action: MachineCmd,
     },
     /// Run a Home and manage its members.
-    #[command(hide = true)]
     Home {
         #[command(subcommand)]
         action: crate::home::HomeCmd,
     },
     /// Join a Home with an invite code or over SSH.
-    #[command(hide = true)]
     Join(crate::home::Join),
     /// Follow fact changes as they happen (one JSON line each when piped).
     Events(SubscribeParams),
@@ -135,13 +133,6 @@ enum Cmd {
 
 const HELP: &str = include_str!("help.txt");
 const SKILL: &str = include_str!("SKILL.md");
-const HOME_SKILL: &str = "\n## Home sandboxes\n\n\
-On a Home machine with outbound off (the default for `--temp` sandboxes), \
-helpers cannot open, read, get, wait on, or control terminals elsewhere. \
-They can only report back with `hc send <parent>` to the parent terminal \
-that started work on that machine (`--force` is refused; `--wait` and \
-ordinary send's blocked-dialog rule still apply), plus automatic child notes.\n";
-
 /// Every command a person or agent can type (for checking the help names them all).
 pub fn command_names() -> Vec<String> {
     use clap::CommandFactory;
@@ -174,11 +165,6 @@ pub fn main() -> i32 {
         }
         [Some("--skill")] => {
             print!("{SKILL}");
-            if crate::config::load(&crate::paths::config_path(crate::platform::data_dirs().1))
-                .is_ok_and(|config| config.experimental.home)
-            {
-                print!("{HOME_SKILL}");
-            }
             return 0;
         }
         [Some("--licenses")] => {
@@ -193,16 +179,6 @@ pub fn main() -> i32 {
     }
     // Before parsing we can only guess (for how to print a parse error).
     let piped = !std::io::stdout().is_terminal();
-    // Check before clap can print help for a dark command.
-    let mut words = args.iter().filter(|arg| *arg != "--json").map(|arg| arg.to_str());
-    if matches!(
-        (words.next().flatten(), words.next().flatten()),
-        (Some("home" | "join"), _) | (Some("help"), Some("home" | "join"))
-    ) && let Err(err) = crate::config::load(&crate::paths::config_path(crate::platform::data_dirs().1))
-        .and_then(|config| crate::home::require_enabled(config.experimental.home))
-    {
-        return fail(&err, piped || args.iter().any(|arg| arg == "--json"));
-    }
     let cli = match Cli::try_parse_from(std::env::args_os().take(1).chain(args.iter().cloned())) {
         Ok(cli) => cli,
         Err(e) if !e.use_stderr() || !(piped || args.iter().any(|a| a == "--json")) => e.exit(),

@@ -15,8 +15,8 @@ fn assert_hybrid(conn: &iroh::endpoint::Connection) {
 #[test]
 fn cores_attach_from_cached_direct_hints_and_lose_access_on_removal() {
     let home = Home::new();
-    let a = enabled_session();
-    let b = enabled_session();
+    let a = Session::new();
+    let b = Session::new();
     join(&a, &home.invite(), &["--name", "desk"]);
     let second = join(&b, &home.invite(), &["--name", "box"]);
     let status = || machine(&a, "box");
@@ -95,9 +95,9 @@ async fn coreless_client_attaches_over_the_relay_with_no_ip_transport() {
     let service = home.state();
     assert_eq!(service["ca"], before["ca"]);
     assert_ne!(service["cert"], before["cert"]);
-    let server = enabled_session();
+    let server = Session::new();
     let server_key: EndpointId = join(&server, &invite, &["--name", "desk"])["key"].as_str().unwrap().parse().unwrap();
-    let client = enabled_session();
+    let client = Session::new();
     let joined = join_client(&client, &home.invite(), None);
     let state = |session: &Session, file: &str| -> Value {
         serde_json::from_slice(&std::fs::read(session.root.join("state/herdr-core/test").join(file)).unwrap()).unwrap()
@@ -182,7 +182,7 @@ async fn a_same_instance_can_replace_its_stream_and_then_its_connection() {
 
     let home = Home::new();
     let receiver = &home.0;
-    let sender = enabled_session();
+    let sender = Session::new();
     let joined = join(&sender, &home.invite(), &["--name", "sender"]);
     eventually(Duration::from_secs(8), || machine(receiver, "sender")["state"] == "connected");
     let identity = sender.json(&["server", "status"])["core"].clone();
@@ -235,8 +235,8 @@ async fn a_same_instance_can_replace_its_stream_and_then_its_connection() {
 #[test]
 fn a_home_core_cannot_claim_an_existing_ssh_machine() {
     let home = Home::new();
-    let mut desk = enabled_session();
-    let claimant = enabled_session();
+    let mut desk = Session::new();
+    let claimant = Session::new();
     desk.env.push(common::fake_ssh(&desk, &[("sshbox", &claimant)]));
     desk.json(&["machine", "add", "sshbox"]);
     let claimant_id = machine(&desk, "sshbox")["id"].clone();
@@ -280,8 +280,8 @@ fn a_home_core_cannot_claim_an_existing_ssh_machine() {
 #[test]
 fn an_ipv6_home_and_a_member_with_an_occupied_saved_port_still_connect() {
     let home = Home::start("--ip", "::1");
-    let desk = enabled_session();
-    let boat = enabled_session();
+    let desk = Session::new();
+    let boat = Session::new();
     let udp = std::net::UdpSocket::bind("[::1]:0").unwrap();
     let taken = udp.local_addr().unwrap().port();
     boat.json(&["server", "start"]);
@@ -301,8 +301,8 @@ async fn removing_a_member_closes_lines_even_while_it_is_dialing() {
     use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, endpoint::presets};
 
     let home = Home::new();
-    let desk = enabled_session();
-    let client = enabled_session();
+    let desk = Session::new();
+    let client = Session::new();
     let desk_key: EndpointId =
         join(&desk, &home.invite(), &["--name", "desk"])["key"].as_str().unwrap().parse().unwrap();
     let client_key = join_client(&client, &home.invite(), Some("client"))["key"].as_str().unwrap().to_owned();
@@ -349,8 +349,8 @@ async fn removing_a_member_closes_lines_even_while_it_is_dialing() {
 fn relay_off_unreachable_message_and_instant_inbound_shared_connection() {
     let home = Home::start_private();
     assert_eq!(home.state()["addr"]["relay_off"], true);
-    let desk = enabled_session();
-    let mac = enabled_session();
+    let desk = Session::new();
+    let mac = Session::new();
     let desk_joined = join(&desk, &home.invite(), &["--name", "desk"]);
     join(&mac, &home.invite(), &["--name", "mac"]);
     eventually(Duration::from_secs(10), || {

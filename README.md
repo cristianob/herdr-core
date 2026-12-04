@@ -148,6 +148,14 @@ Use the address returned by your run, not the example's `box/t3`.
 Programs and files stay on that machine. Your local core brings its terminals into the same list.
 [Machines](docs/machines.md) covers SSH, custom connections, remote files, and reconnecting.
 
+## Share machines with Home
+
+Run `hc home init` on one machine to share terminals across your LAN or
+Tailscale network. Run `hc home invite` there and paste the one-use code into
+`hc join` on another device. You can also use `hc home add <ssh-target>` to
+enroll a machine over SSH. See the [Home commands](docs/commands.md#hc-home)
+for access settings, temporary sandboxes, and public hosting.
+
 ## Status comes from the program
 
 An agent can say it is working, done, blocked, or in error through OSC 7501, the Program Status Protocol.

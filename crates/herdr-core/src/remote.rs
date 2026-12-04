@@ -36,8 +36,8 @@ mod route;
 mod run;
 mod viewers;
 pub use peers::Peer;
+pub(crate) use peers::forget_home_peers;
 use peers::save_peers;
-pub(crate) use peers::{forget_home_peers, load_peers};
 pub use route::*;
 use route::{deadline_for, line, line_lost, localize_in, map_addresses};
 use run::forward_once;
@@ -315,8 +315,7 @@ async fn supervise(core: Arc<Core>, id: String) {
             st.lines.insert(id.clone(), state);
             core.changed.notify_waiters();
         };
-        let hello =
-            json!({"framed": true, "core": core.info, "calls_you": m.name, "features": crate::api::features(&core)});
+        let hello = json!({"framed": true, "core": core.info, "calls_you": m.name, "features": crate::api::FEATURES});
         let dialed = if m.is_home() {
             match core.home() {
                 Some(home) => home.dial(&core, &m, hello).await,

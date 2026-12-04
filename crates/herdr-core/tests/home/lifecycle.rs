@@ -1,113 +1,30 @@
 use crate::*;
 
 #[test]
-fn home_commands_require_opt_in_without_starting_a_core_or_home() {
+fn a_core_that_never_joined_advertises_home_without_starting_it() {
     let session = Session::new();
-    for args in [
-        &["home", "init", "--ip", "127.0.0.1"][..],
-        &["home", "serve"],
-        &["home", "invite"],
-        &["home", "ls"],
-        &["home", "access", "boat"],
-        &["home", "block", "boat"],
-        &["home", "status"],
-        &["home", "leave"],
-        &["home", "rm", "boat"],
-        &["home", "stop"],
-        &["join"],
-        &["home", "--help"],
-        &["help", "home"],
-        &["--json", "join", "--help"],
-    ] {
-        let (_, reply) = session.err(args);
-        assert_eq!(reply["error"]["kind"], "home_disabled", "{args:?}: {reply}");
-        assert!(reply["error"]["hint"].as_str().unwrap().contains("[experimental]"));
-    }
-    assert!(!session.connect_ok());
-    assert!(!session.root.join("state/herdr-home").exists());
-    assert!(!session.root.join("state/herdr-core/test").exists());
+    session.json(&["server", "start"]);
 
-    // With Home off, nothing about Home appears in help text, --skill, machine add help, schema, or hello.methods.
-    for help_args in [&["--help"][..], &["machine", "add", "--help"][..]] {
-        let out = session.hc(help_args);
-        assert!(out.status.success(), "{help_args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
-        assert!(!text.contains("home") && !text.contains("join"), "Home leaked into {help_args:?}:\n{text}");
-    }
-    let skill_off = session.hc(&["--skill"]);
-    assert!(skill_off.status.success());
-    let skill_off_text = String::from_utf8_lossy(&skill_off.stdout).to_lowercase();
-    for needle in ["home sandboxes", "home machine", "hc home", "hc join"] {
-        assert!(!skill_off_text.contains(needle), "Home leaked into --skill ({needle})");
-    }
-    assert!(
-        try_join_client(&session, "herdr-home/0:invalid", None).is_err(),
-        "join_client must refuse when Home is disabled"
-    );
-    assert!(!session.root.join("state/herdr-core/test/home-member.json").exists());
-    let schema = session.json(&["schema"]);
-    let schema_text = schema.to_string().to_lowercase();
-    assert!(!schema_text.contains("\"home.") && !schema_text.contains("shadows_home"), "Home leaked into schema");
-    let methods = rpc(&session, "hello", json!({}))["result"]["methods"].as_array().unwrap().clone();
-    assert!(
-        !methods.iter().any(|m| m.as_str().is_some_and(|s| s.starts_with("home."))),
-        "Home methods leaked into hello with Home off: {methods:?}"
-    );
-    // Even with missing/empty params, home.* RPCs return home_disabled before param validation.
-    assert_eq!(rpc(&session, "home.block", json!({}))["error"]["data"]["kind"], "home_disabled");
+    let hello = rpc(&session, "hello", json!({}));
+    assert!(hello["result"]["features"].as_array().unwrap().contains(&json!("home")));
+    assert!(hello["result"]["methods"].as_array().unwrap().contains(&json!("home.status")));
+    assert_eq!(session.json(&["machine", "ls"])["machines"], json!([]));
     session.json(&["server", "stop"]);
 
-    // With Home on, `hc home serve` is hidden from help while Home RPC methods and --skill sandbox text appear.
-    set_home(&session, true);
-    let skill_on = session.hc(&["--skill"]);
-    assert!(skill_on.status.success());
-    assert!(String::from_utf8_lossy(&skill_on.stdout).contains("## Home sandboxes"));
-    let home_help = session.hc(&["home", "--help"]);
-    assert!(home_help.status.success(), "{}", String::from_utf8_lossy(&home_help.stderr));
-    let home_help_text = String::from_utf8_lossy(&home_help.stdout);
+    assert!(!session.root.join("state/herdr-home").exists());
+    assert!(!session.root.join("run/herdr-core/home").exists());
+    let state = session.root.join("state/herdr-core/test");
     assert!(
-        !home_help_text.lines().any(|l| l.trim_start().starts_with("serve")),
-        "serve must be hidden:\n{home_help_text}"
+        !std::fs::read_dir(state)
+            .unwrap()
+            .any(|entry| { entry.unwrap().file_name().to_string_lossy().starts_with("home-") })
     );
-    let enabled_schema = session.json(&["schema"]);
-    assert!(enabled_schema.to_string().contains("\"home.status\""));
-    let enabled_methods = rpc(&session, "hello", json!({}))["result"]["methods"].as_array().unwrap().clone();
-    assert!(enabled_methods.contains(&json!("home.status")), "{enabled_methods:?}");
 }
-
-#[test]
-fn a_disabled_core_ignores_saved_enrollment_and_does_not_advertise_home() {
-    let home = Home::new();
-    let member = enabled_session();
-    join(&member, &home.invite(), &["--name", "boat"]);
-    let features = || rpc(&member, "hello", json!({}))["result"]["features"].as_array().unwrap().clone();
-    assert!(features().contains(&json!("home")));
-    assert_eq!(rpc(&member, "home.reload", json!({}))["result"], Value::Null);
-    member.json(&["server", "stop"]);
-    let state = member.root.join("state/herdr-core/test");
-    let saved = std::fs::read(state.join("home-member.json")).unwrap();
-    std::fs::remove_file(state.join("home-udp.json")).ok();
-    set_home(&member, false);
-    member.json(&["server", "start"]);
-    assert!(!features().contains(&json!("home")));
-    for (method, params) in [
-        ("home.reload", json!({})),
-        ("home.block", json!({"member":"boat"})),
-        ("home.status", json!({})),
-        ("home.leave", json!({})),
-    ] {
-        assert_eq!(rpc(&member, method, params)["error"]["data"]["kind"], "home_disabled");
-    }
-    assert_eq!(member.json(&["machine", "ls"])["machines"], json!([]));
-    assert!(!state.join("home-udp.json").exists());
-    assert_eq!(std::fs::read(state.join("home-member.json")).unwrap(), saved);
-}
-
 #[test]
 fn home_outlives_its_launching_terminal_and_recreates_its_socket_directory() {
     use std::process::Stdio;
 
-    let home = Home(enabled_session());
+    let home = Home(Session::new());
     let port = free_port();
     let launched = home.0.json(&[
         "run",
@@ -141,7 +58,7 @@ fn home_outlives_its_launching_terminal_and_recreates_its_socket_directory() {
 
 #[test]
 fn home_init_reports_the_bind_failure_without_waiting_for_startup() {
-    let session = enabled_session();
+    let session = Session::new();
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = occupied.local_addr().unwrap().port().to_string();
     let start = Instant::now();
@@ -185,7 +102,7 @@ fn waiting_home_serve_can_be_inspected_and_stopped_with_hc() {
 #[test]
 fn hc_update_on_a_waiting_home_keeps_it_retrying_until_the_port_frees() {
     use std::process::Stdio;
-    let mut session = enabled_session();
+    let mut session = Session::new();
     let copy = session.root.join(".local/bin/herdr-core");
     std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
     std::fs::copy(common::BIN, &copy).unwrap();
@@ -225,7 +142,7 @@ fn hc_update_on_a_waiting_home_keeps_it_retrying_until_the_port_frees() {
 #[test]
 fn a_new_address_preserves_home_and_member_keys() {
     let home = Home::new();
-    let member = enabled_session();
+    let member = Session::new();
     let joined = join(&member, &home.invite(), &["--name", "boat"]);
     let original = home.state();
 
@@ -281,7 +198,7 @@ fn a_new_address_preserves_home_and_member_keys() {
 
 #[test]
 fn private_home_init_defaults_to_private_ips_no_relay_and_rejects_removed_flags() {
-    let home = Home(enabled_session());
+    let home = Home(Session::new());
     let port = free_port();
     let init = home.0.json(&["home", "init", "--port", &port]);
     assert_eq!(init["relay_off"], true, "{init}");
@@ -319,7 +236,7 @@ fn private_home_init_defaults_to_private_ips_no_relay_and_rejects_removed_flags(
 
 #[test]
 fn hc_update_restarts_a_running_home_on_the_new_binary() {
-    let mut session = enabled_session();
+    let mut session = Session::new();
     let copy = session.root.join(".local/bin/herdr-core");
     std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
     std::fs::copy(common::BIN, &copy).unwrap();
@@ -347,7 +264,7 @@ fn hc_update_restarts_a_running_home_on_the_new_binary() {
 
 #[test]
 fn leaving_the_home_on_the_home_machine_still_allows_restart_and_update() {
-    let mut session = enabled_session();
+    let mut session = Session::new();
     let copy = session.root.join(".local/bin/herdr-core");
     std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
     std::fs::copy(common::BIN, &copy).unwrap();
@@ -360,7 +277,7 @@ fn leaving_the_home_on_the_home_machine_still_allows_restart_and_update() {
     assert_eq!(before["book"]["host"], owner_key, "fresh Home sets book.host to designated member key");
 
     // A joining member receives the signed book with `host` identifying the Home machine's member key.
-    let client = enabled_session();
+    let client = Session::new();
     join_client(&client, &home.invite(), None);
     let client_payload = load(&client, "state/herdr-core/test/home-member.json")["snapshot"]["book"]["payload"]
         .as_str()
@@ -494,7 +411,7 @@ fn home_and_core_starts_isolate_agent_environment() {
     };
 
     // 1. `hc home init` (private Home) isolates both Home service and designated core.
-    let mut home_session = enabled_session();
+    let mut home_session = Session::new();
     let installed = home_session.root.join(".local/bin/herdr-core");
     std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
     std::fs::copy(common::BIN, &installed).unwrap();
@@ -516,13 +433,13 @@ fn home_and_core_starts_isolate_agent_environment() {
     assert_core_clean(&home.0, "server restart core");
 
     // 3. `hc join` isolates the member core it starts.
-    let mut member = enabled_session();
+    let mut member = Session::new();
     setup_polluted(&mut member);
     join(&member, &home.invite(), &["--name", "member"]);
     assert_core_clean(&member, "join core");
 
     // 4. `hc home add` isolates the target core it starts even when SSH target shell has agent vars.
-    let mut target = enabled_session();
+    let mut target = Session::new();
     setup_polluted(&mut target);
     let polluted_ssh = home.0.root.join("polluted-ssh");
     let tr = target.root.display();

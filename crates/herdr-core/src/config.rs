@@ -35,14 +35,6 @@ pub struct Config {
     /// timeout on top), and to send anything at all before its line is
     /// given up and dialed again (default 30).
     pub machine_timeout: Option<f64>,
-    #[serde(default)]
-    pub experimental: Experimental,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-pub struct Experimental {
-    pub home: bool,
 }
 
 fn seconds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
