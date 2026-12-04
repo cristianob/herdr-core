@@ -924,10 +924,20 @@ mod tests {
         let mut st = core.lock();
         st.output_seq.insert(1, 5);
         // Output advanced to 5 after capture took seq 4: must not cache stale text.
-        cache_capture(&mut st, 1, 4, Capture { rows: vec!["old".into()], screen: 1, top: true });
+        cache_capture(
+            &mut st,
+            1,
+            4,
+            Capture { rows: vec!["old".into()], screen: 1, top: true, exact: 1, stopped: None },
+        );
         assert!(!st.stitched.contains_key(&1));
         // Matching seq 5 caches cleanly.
-        cache_capture(&mut st, 1, 5, Capture { rows: vec!["cur".into()], screen: 1, top: true });
+        cache_capture(
+            &mut st,
+            1,
+            5,
+            Capture { rows: vec!["cur".into()], screen: 1, top: true, exact: 1, stopped: None },
+        );
         assert_eq!(st.stitched.get(&1).map(|(seq, _)| *seq), Some(5));
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
